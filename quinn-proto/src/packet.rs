@@ -62,6 +62,17 @@ impl PartialDecode {
         self.buf.get_ref()
     }
 
+    /// XRAY-PATCH §20: the packet in an allocation of its own, so a queued packet does not
+    /// hold on to the whole receive batch (up to 64 KiB with GRO) it was split from
+    pub(crate) fn into_owned(self) -> Self {
+        let mut buf = io::Cursor::new(BytesMut::from(&self.buf.get_ref()[..]));
+        buf.set_position(self.buf.position());
+        Self {
+            plain_header: self.plain_header,
+            buf,
+        }
+    }
+
     pub(crate) fn initial_header(&self) -> Option<&ProtectedInitialHeader> {
         self.plain_header.as_initial()
     }
@@ -304,6 +315,7 @@ impl Header {
                     start,
                     header_len: w.len() - start,
                     pn: Some((number.len(), true)),
+                    short_len: false,
                 }
             }
             Long {
@@ -323,6 +335,7 @@ impl Header {
                     start,
                     header_len: w.len() - start,
                     pn: Some((number.len(), true)),
+                    short_len: false,
                 }
             }
             Retry {
@@ -338,6 +351,7 @@ impl Header {
                     start,
                     header_len: w.len() - start,
                     pn: None,
+                    short_len: false,
                 }
             }
             Short {
@@ -358,6 +372,7 @@ impl Header {
                     start,
                     header_len: w.len() - start,
                     pn: Some((number.len(), false)),
+                    short_len: false,
                 }
             }
             VersionNegotiate {
@@ -373,6 +388,7 @@ impl Header {
                     start,
                     header_len: w.len() - start,
                     pn: None,
+                    short_len: false,
                 }
             }
         }
@@ -465,23 +481,48 @@ pub(crate) struct PartialEncode {
     pub(crate) header_len: usize,
     // Packet number length, payload length needed
     pn: Option<(usize, bool)>,
+    /// XRAY-PATCH 24: the payload length takes one byte.
+    short_len: bool,
 }
 
 impl PartialEncode {
+    /// XRAY-PATCH 24: writes the payload length of a long-header packet
+    /// ending `buffer` (tag included) in one byte when it fits (< 64), as
+    /// nginx does, instead of quinn's fixed two.
+    pub(crate) fn shorten_length(&mut self, buffer: &mut Vec<u8>) {
+        let Some((pn_len, true)) = self.pn else {
+            return;
+        };
+        let len = buffer.len() - self.start - self.header_len + pn_len;
+        if len >= 64 {
+            return;
+        }
+        buffer.remove(self.start + self.header_len - pn_len - 2);
+        self.header_len -= 1;
+        self.short_len = true;
+    }
+
     pub(crate) fn finish(
         self,
         buf: &mut [u8],
         header_crypto: &dyn crypto::HeaderKey,
         crypto: Option<(u64, &dyn crypto::PacketKey)>,
     ) {
-        let Self { header_len, pn, .. } = self;
+        let Self {
+            header_len,
+            pn,
+            short_len,
+            ..
+        } = self;
         let (pn_len, write_len) = match pn {
             Some((pn_len, write_len)) => (pn_len, write_len),
             None => return,
         };
 
         let pn_pos = header_len - pn_len;
-        if write_len {
+        if write_len && short_len {
+            buf[pn_pos - 1] = (buf.len() - header_len + pn_len) as u8;
+        } else if write_len {
             let len = buf.len() - header_len + pn_len;
             assert!(len < 2usize.pow(14)); // Fits in reserved space
             let mut slice = &mut buf[pn_pos - 2..pn_pos];
@@ -699,6 +740,17 @@ impl PacketNumber {
             Self::U32(n as u32)
         } else {
             panic!("packet number too large to encode")
+        }
+    }
+
+    /// neqo's encoding of `n` before any acknowledgement: the bytes `n + 1`
+    /// takes (quinn's takes those of `2n`), ferrum patch 22
+    pub(crate) fn unacknowledged_like_neqo(n: u64) -> Self {
+        match 8 - (n + 1).leading_zeros() / 8 {
+            0 | 1 => Self::U8(n as u8),
+            2 => Self::U16(n as u16),
+            3 => Self::U24(n as u32),
+            _ => Self::U32(n as u32),
         }
     }
 

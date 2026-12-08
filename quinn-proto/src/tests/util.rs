@@ -42,6 +42,9 @@ pub(super) struct Pair {
     /// Number of spin bit flips
     pub(super) spins: u64,
     last_spin: bool,
+    /// When set, records each datagram the client sends: whether it starts
+    /// with a long header, and its ECN codepoint
+    pub(super) client_ecn: Option<Vec<(bool, Option<EcnCodepoint>)>>,
 }
 
 impl Pair {
@@ -85,6 +88,7 @@ impl Pair {
             spins: 0,
             last_spin: false,
             congestion_experienced: false,
+            client_ecn: None,
         }
     }
 
@@ -151,6 +155,9 @@ impl Pair {
                 let spin = buffer[0] & packet::SPIN_BIT != 0;
                 self.spins += (spin == self.last_spin) as u64;
                 self.last_spin = spin;
+            }
+            if let Some(log) = &mut self.client_ecn {
+                log.push((buffer[0] & packet::LONG_HEADER_FORM != 0, packet.ecn));
             }
             if let Some(ref socket) = self.client.socket {
                 socket.send_to(&buffer, packet.destination).unwrap();
@@ -456,7 +463,7 @@ impl TestEndpoint {
         min_opt(self.timeout, next_inbound)
     }
 
-    fn is_idle(&self) -> bool {
+    pub(super) fn is_idle(&self) -> bool {
         self.connections.values().all(|x| x.is_idle())
     }
 

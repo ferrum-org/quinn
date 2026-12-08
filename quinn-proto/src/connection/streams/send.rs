@@ -19,6 +19,10 @@ pub(super) struct Send {
     pub(super) data_blocked_limit: Option<u64>,
     /// The reason the peer wants us to stop, if `STOP_SENDING` was received
     pub(super) stop_reason: Option<VarInt>,
+    /// XRAY-PATCH: everything up to `max_data` had been sent when the peer
+    /// last raised it: the peer's credit limits this stream, and packets end
+    /// at `TransportConfig::stream_packet_boundary`.
+    pub(super) credit_limited: bool,
 }
 
 impl Send {
@@ -32,6 +36,7 @@ impl Send {
             connection_blocked: false,
             data_blocked_limit: None,
             stop_reason: None,
+            credit_limited: false,
         })
     }
 
@@ -133,6 +138,7 @@ impl Send {
             return false;
         }
         let was_blocked = self.pending.offset() == self.max_data;
+        self.credit_limited = was_blocked && !self.pending.has_unsent_data();
         self.max_data = offset;
         was_blocked
     }

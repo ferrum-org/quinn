@@ -8,7 +8,7 @@ use super::state::get_or_insert_recv;
 use super::{ClosedStream, Retransmits, ShouldTransmit, StreamId, StreamsState};
 use crate::connection::assembler::{Assembler, Chunk, IllegalOrderedRead};
 use crate::connection::streams::state::StreamRecv;
-use crate::{TransportError, VarInt, frame};
+use crate::{Duration, Instant, TIMER_GRANULARITY, TransportError, VarInt, frame};
 
 #[derive(Debug, Default)]
 pub(super) struct Recv {
@@ -18,6 +18,9 @@ pub(super) struct Recv {
     sent_max_stream_data: u64,
     pub(super) end: u64,
     pub(super) stopped: bool,
+    /// XRAY-PATCH: the auto-tuned window, 0 until it grows past the configured one.
+    window: u64,
+    tuning: WindowTuning,
 }
 
 impl Recv {
@@ -28,6 +31,8 @@ impl Recv {
             sent_max_stream_data: initial_max_data,
             end: 0,
             stopped: false,
+            window: 0,
+            tuning: WindowTuning::default(),
         })
     }
 
@@ -38,6 +43,8 @@ impl Recv {
         self.sent_max_stream_data = initial_max_data;
         self.end = 0;
         self.stopped = false;
+        self.window = 0;
+        self.tuning = WindowTuning::default();
     }
 
     /// Process a STREAM frame
@@ -110,6 +117,7 @@ impl Recv {
     /// `false` the new window should only be transmitted if a previous transmission
     /// had failed.
     pub(super) fn max_stream_data(&mut self, stream_receive_window: u64) -> (u64, ShouldTransmit) {
+        let stream_receive_window = stream_receive_window.max(self.window);
         let max_stream_data = self.assembler.bytes_read() + stream_receive_window;
 
         // Only announce a window update if it's significant enough
@@ -122,6 +130,21 @@ impl Recv {
         let diff = max_stream_data - self.sent_max_stream_data;
         let transmit = self.can_send_flow_control() && diff >= (stream_receive_window / 8);
         (max_stream_data, ShouldTransmit(transmit))
+    }
+
+    /// XRAY-PATCH: auto-tunes the window up to `max` (see [`WindowTuning`]); returns it.
+    pub(super) fn tune_window(
+        &mut self,
+        configured: u64,
+        max: u64,
+        now: Instant,
+        rtt: Duration,
+    ) -> u64 {
+        let window = configured.max(self.window);
+        self.window = self
+            .tuning
+            .tune(self.assembler.bytes_read(), window, max, now, rtt);
+        self.window
     }
 
     /// Records that a `MAX_STREAM_DATA` announcing a certain window was sent
@@ -260,16 +283,17 @@ impl<'a> Chunks<'a> {
         streams: &'a mut StreamsState,
         pending: &'a mut Retransmits,
     ) -> Result<Self, ReadableError> {
+        streams.materialize_remote(id);
+        let initial = streams.initial_recv_max_data(id);
         let mut entry = match streams.recv.entry(id) {
             Entry::Occupied(entry) => entry,
             Entry::Vacant(_) => return Err(ReadableError::ClosedStream),
         };
 
-        let mut recv =
-            match get_or_insert_recv(streams.stream_receive_window)(entry.get_mut()).stopped {
-                true => return Err(ReadableError::ClosedStream),
-                false => entry.remove().unwrap().into_inner(), // this can't fail due to the previous get_or_insert_with
-            };
+        let mut recv = match get_or_insert_recv(initial)(entry.get_mut()).stopped {
+            true => return Err(ReadableError::ClosedStream),
+            false => entry.remove().unwrap().into_inner(), // this can't fail due to the previous get_or_insert_with
+        };
 
         recv.assembler.ensure_ordering(ordered)?;
         Ok(Self {
@@ -366,6 +390,11 @@ impl<'a> Chunks<'a> {
             should_transmit |= max_stream_data.0;
             if max_stream_data.0 {
                 self.pending.max_stream_data.insert(self.id);
+                // XRAY-PATCH: auto-tune the window the update announces.
+                if self.streams.tune_stream_window(&mut rs) {
+                    self.pending.max_data = true;
+                    should_transmit = true;
+                }
             }
             // Return the stream to storage for future use
             self.streams
@@ -375,6 +404,10 @@ impl<'a> Chunks<'a> {
 
         // Issue connection-level flow control credit for any data we read regardless of state
         let max_data = self.streams.add_read_credits(self.read);
+        if max_data.0 {
+            // XRAY-PATCH: auto-tune the connection window too.
+            self.streams.tune_receive_window();
+        }
         self.pending.max_data |= max_data.0;
         should_transmit |= max_data.0;
         ShouldTransmit(should_transmit)
@@ -384,6 +417,53 @@ impl<'a> Chunks<'a> {
 impl Drop for Chunks<'_> {
     fn drop(&mut self) {
         let _ = self.finalize_inner();
+    }
+}
+
+/// XRAY-PATCH: quic-go's receive window auto-tuning (`maybeAdjustWindowSize`),
+/// run whenever a window update is due: once more than half the window was
+/// read in an epoch, the window doubles (up to `max`) if that took less than
+/// 4 RTTs times the fraction read, and a new epoch starts.
+#[derive(Debug, Default)]
+pub(super) struct WindowTuning {
+    epoch_start: Option<Instant>,
+    epoch_offset: u64,
+}
+
+impl WindowTuning {
+    /// The new window for `read` bytes read so far.
+    pub(super) fn tune(
+        &mut self,
+        read: u64,
+        window: u64,
+        max: u64,
+        now: Instant,
+        rtt: Duration,
+    ) -> u64 {
+        let Some(start) = self.epoch_start else {
+            self.restart(now, read);
+            return window;
+        };
+        let in_epoch = read - self.epoch_offset;
+        if in_epoch <= window / 2 {
+            return window;
+        }
+        let fraction = in_epoch as f64 / window as f64;
+        // Reads and window updates wait on timers too: a loopback RTT far
+        // below their granularity would never let the window grow.
+        let rtt = rtt.max(TIMER_GRANULARITY);
+        let grown = if now.saturating_duration_since(start) < rtt.mul_f64(4.0 * fraction) {
+            window.saturating_mul(2).min(max).max(window)
+        } else {
+            window
+        };
+        self.restart(now, read);
+        grown
+    }
+
+    pub(super) fn restart(&mut self, now: Instant, read: u64) {
+        self.epoch_start = Some(now);
+        self.epoch_offset = read;
     }
 }
 

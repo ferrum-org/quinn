@@ -12,17 +12,17 @@ use std::{
 };
 
 use bytes::{Buf, BufMut};
-use rand::{Rng, RngExt, seq::SliceRandom as _};
+use rand::{seq::SliceRandom as _, Rng, RngExt};
 use thiserror::Error;
 
 use crate::{
-    LOC_CID_COUNT, MAX_CID_SIZE, MAX_STREAM_COUNT, RESET_TOKEN_SIZE, ResetToken, Side,
-    TIMER_GRANULARITY, TransportError, VarInt,
     cid_generator::ConnectionIdGenerator,
     cid_queue::CidQueue,
     coding::{BufExt, BufMutExt, UnexpectedEnd},
-    config::{EndpointConfig, ServerConfig, TransportConfig},
+    config::{ClientShape, EndpointConfig, ServerConfig, ServerShape, TransportConfig},
     shared::ConnectionId,
+    Duration, ResetToken, Side, TransportError, VarInt, LOC_CID_COUNT, MAX_CID_SIZE,
+    MAX_STREAM_COUNT, RESET_TOKEN_SIZE, TIMER_GRANULARITY,
 };
 
 // Apply a given macro to a list of all the transport parameters having integer types, along with
@@ -110,6 +110,15 @@ macro_rules! make_struct {
             /// This field is initialized only for outgoing `TransportParameters` instances and
             /// is set to `None` for `TransportParameters` received from a peer.
             pub(crate) write_order: Option<[u8; TransportParameterId::SUPPORTED.len()]>,
+
+            /// Whose encoding a client's parameters take (ferrum patch 7)
+            pub(crate) client_shape: ClientShape,
+            /// Whose encoding a server's parameters take (ferrum patch 23)
+            pub(crate) server_shape: ServerShape,
+            /// The random parts of a [`ClientShape::Chrome`] encoding
+            pub(crate) chrome: Option<ChromeDraw>,
+            /// The GREASE version of a [`ClientShape::Firefox`] encoding
+            pub(crate) firefox_grease_version: Option<u32>,
         }
 
         // We deliberately don't implement the `Default` trait, since that would be public, and
@@ -133,6 +142,10 @@ macro_rules! make_struct {
                     preferred_address: None,
                     grease_transport_parameter: None,
                     write_order: None,
+                    client_shape: ClientShape::Quinn,
+                    server_shape: ServerShape::Quinn,
+                    chrome: None,
+                    firefox_grease_version: None,
                 }
             }
         }
@@ -150,7 +163,7 @@ impl TransportParameters {
         server_config: Option<&ServerConfig>,
         rng: &mut impl Rng,
     ) -> Self {
-        Self {
+        let params = Self {
             initial_src_cid: Some(initial_src_cid),
             initial_max_streams_bidi: config.max_concurrent_bidi_streams,
             initial_max_streams_uni: config.max_concurrent_uni_streams,
@@ -167,9 +180,12 @@ impl TransportParameters {
                 CidQueue::LEN as u32
             }
             .into(),
-            max_datagram_frame_size: config
-                .datagram_receive_buffer_size
-                .map(|x| (x.min(u16::MAX.into()) as u16).into()),
+            max_datagram_frame_size: config.datagram_receive_buffer_size.map(|x| {
+                match config.max_datagram_frame_size {
+                    Some(size) => VarInt::from_u64(size).unwrap_or(VarInt::MAX),
+                    None => (x.min(u16::MAX.into()) as u16).into(),
+                }
+            }),
             grease_quic_bit: endpoint_config.grease_quic_bit,
             min_ack_delay: Some(
                 VarInt::from_u64(u64::try_from(TIMER_GRANULARITY.as_micros()).unwrap()).unwrap(),
@@ -181,7 +197,103 @@ impl TransportParameters {
                 order
             }),
             ..Self::default()
+        };
+        let mut params = match server_config {
+            None => params.shaped(config, rng),
+            Some(_) => params.server_shaped(config),
+        };
+        // ferrum patch 40: the connection keeps to these.
+        if let Some((delay, exponent)) = config.local_ack_delay {
+            params.max_ack_delay = VarInt(delay.as_millis() as u64);
+            params.ack_delay_exponent = VarInt(exponent.into());
         }
+        params
+    }
+
+    /// The values an nginx server advertises (ferrum patch 23).
+    fn server_shaped(mut self, config: &TransportConfig) -> Self {
+        if config.server_shape == ServerShape::Nginx {
+            self.server_shape = ServerShape::Nginx;
+            self.grease_transport_parameter = None;
+            self.grease_quic_bit = false;
+            self.min_ack_delay = None;
+            self.write_order = None;
+            self.active_connection_id_limit = VarInt(2);
+        }
+        self
+    }
+
+    /// The values a quic-go or Chrome-parroting client advertises
+    /// (`connection.go` and `chrome_parrot.go` of apernet/quic-go); each is
+    /// at most what quinn honours.
+    fn shaped(mut self, config: &TransportConfig, rng: &mut impl Rng) -> Self {
+        self.client_shape = config.client_shape;
+        match config.client_shape {
+            ClientShape::Quinn => return self,
+            ClientShape::QuicGo => {
+                // `protocol.MaxPacketBufferSize`, `MaxAckDelayInclGranularity`,
+                // `MaxActiveConnectionIDs` and `wire.MaxDatagramSize`.
+                self.max_udp_payload_size = VarInt(1452);
+                self.max_ack_delay = VarInt(26);
+                self.active_connection_id_limit = VarInt(4);
+                self.max_datagram_frame_size = (config.datagram_receive_buffer_size.is_some()
+                    && !config.omit_max_datagram_frame_size)
+                    .then(|| {
+                        (config.max_datagram_frame_size).map_or(VarInt(16383), |s| {
+                            VarInt::from_u64(s).unwrap_or(VarInt::MAX)
+                        })
+                    });
+                let id = 27 + 31 * u64::from(rng.random::<u8>());
+                let len = usize::from(rng.random::<u8>() % 16);
+                self.grease_transport_parameter =
+                    Some(ReservedTransportParameter::new(id, len, rng));
+            }
+            ClientShape::Chrome | ClientShape::Chrome120 => {
+                self.max_udp_payload_size = VarInt(1472);
+                self.max_ack_delay = VarInt(25);
+                self.ack_delay_exponent = VarInt(3);
+                self.active_connection_id_limit = VarInt(2);
+                self.max_datagram_frame_size = Some(VarInt(65536));
+                // An id that fills a whole 8-byte varint.
+                const N_MIN: u64 = ((1 << 30) - 27 + 30) / 31;
+                const N_MAX: u64 = ((1 << 62) - 1 - 27) / 31;
+                let id = 31 * rng.random_range(N_MIN..N_MAX) + 27;
+                let len = rng.random_range(0..16);
+                self.grease_transport_parameter =
+                    Some(ReservedTransportParameter::new(id, len, rng));
+                let mut order: [u8; CHROME_PARAMS] = std::array::from_fn(|i| i as u8);
+                order.shuffle(rng);
+                // A reserved `0x?a?a?a?a` version.
+                let grease_version = rng.random::<u32>() & 0xf0f0_f0f0 | 0x0a0a_0a0a;
+                self.chrome = Some(ChromeDraw {
+                    order,
+                    grease_version,
+                    grease_version_first: rng.random(),
+                });
+            }
+            ClientShape::Firefox | ClientShape::Firefox148 => {
+                // neqo's defaults as Firefox 156 sends them (ferrum patch 22);
+                // the connection honours each (`FIREFOX_PEER_STREAM_DATA`,
+                // `FIREFOX_MAX_ACK_DELAY`, `FIREFOX_CID_LIMIT`).
+                self.initial_max_stream_data_bidi_remote = self
+                    .initial_max_stream_data_bidi_remote
+                    .min(VarInt(FIREFOX_PEER_STREAM_DATA));
+                self.initial_max_stream_data_uni = self
+                    .initial_max_stream_data_uni
+                    .min(VarInt(FIREFOX_PEER_STREAM_DATA));
+                self.max_ack_delay = VarInt(FIREFOX_MAX_ACK_DELAY.as_millis() as u64);
+                self.active_connection_id_limit = VarInt(FIREFOX_CID_LIMIT as u64);
+                self.max_datagram_frame_size = config
+                    .datagram_receive_buffer_size
+                    .map(|_| VarInt(u16::MAX.into()));
+                self.grease_transport_parameter = None;
+                // neqo `set_versions`: a reserved `0x?a?a?a?a` version.
+                self.firefox_grease_version = Some(rng.random::<u32>() & 0xf0f0_f0f0 | 0x0a0a_0a0a);
+            }
+        }
+        self.min_ack_delay = None;
+        self.grease_quic_bit = false;
+        self
     }
 
     /// Check that these parameters are legal when resuming from
@@ -211,6 +323,34 @@ impl TransportParameters {
     pub(crate) fn issue_cids_limit(&self) -> u64 {
         self.active_connection_id_limit.0.min(LOC_CID_COUNT)
     }
+}
+
+/// The parameters of a [`ClientShape::Chrome`] encoding.
+const CHROME_PARAMS: usize = 13;
+
+/// neqo's `initial_max_stream_data_bidi_remote` and `_uni` (1 MiB): the
+/// credit a [`ClientShape::Firefox`] client gives each stream its peer opens
+/// until it reads from it.
+pub(crate) const FIREFOX_PEER_STREAM_DATA: u64 = 1 << 20;
+/// neqo's `max_ack_delay`, which a [`ClientShape::Firefox`] client keeps.
+pub(crate) const FIREFOX_MAX_ACK_DELAY: Duration = Duration::from_millis(20);
+/// neqo's `active_connection_id_limit`: the peer's connection IDs a
+/// [`ClientShape::Firefox`] client keeps.
+pub(crate) const FIREFOX_CID_LIMIT: usize = 8;
+
+/// The random parts of a [`ClientShape::Chrome`] encoding, drawn per
+/// connection
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) struct ChromeDraw {
+    order: [u8; CHROME_PARAMS],
+    grease_version: u32,
+    grease_version_first: bool,
+}
+
+fn write_varint_param<W: BufMut>(w: &mut W, id: u64, value: VarInt) {
+    w.write_var(id);
+    w.write_var(value.size() as u64);
+    w.write(value);
 }
 
 /// A server's preferred address
@@ -307,6 +447,15 @@ impl From<UnexpectedEnd> for Error {
 impl TransportParameters {
     /// Encode `TransportParameters` into buffer
     pub fn write<W: BufMut>(&self, w: &mut W) {
+        if self.server_shape == ServerShape::Nginx {
+            return self.write_nginx(w);
+        }
+        match self.client_shape {
+            ClientShape::Quinn => {}
+            ClientShape::QuicGo => return self.write_quic_go(w),
+            ClientShape::Chrome | ClientShape::Chrome120 => return self.write_chrome(w),
+            ClientShape::Firefox | ClientShape::Firefox148 => return self.write_firefox(w),
+        }
         for idx in self
             .write_order
             .as_ref()
@@ -400,6 +549,281 @@ impl TransportParameters {
                     apply_params!(write_params);
                 }
             }
+        }
+    }
+
+    /// quic-go `Marshal` for a client: GREASE first, then a fixed order.
+    fn write_quic_go<W: BufMut>(&self, w: &mut W) {
+        if let Some(grease) = self.grease_transport_parameter {
+            grease.write(w);
+        }
+        for (id, value) in [
+            (
+                TransportParameterId::InitialMaxStreamDataBidiLocal,
+                self.initial_max_stream_data_bidi_local,
+            ),
+            (
+                TransportParameterId::InitialMaxStreamDataBidiRemote,
+                self.initial_max_stream_data_bidi_remote,
+            ),
+            (
+                TransportParameterId::InitialMaxStreamDataUni,
+                self.initial_max_stream_data_uni,
+            ),
+            (TransportParameterId::InitialMaxData, self.initial_max_data),
+            (
+                TransportParameterId::InitialMaxStreamsBidi,
+                self.initial_max_streams_bidi,
+            ),
+            (
+                TransportParameterId::InitialMaxStreamsUni,
+                self.initial_max_streams_uni,
+            ),
+            (TransportParameterId::MaxIdleTimeout, self.max_idle_timeout),
+        ] {
+            write_varint_param(w, id as u64, value);
+        }
+        if self.max_udp_payload_size.0 > 0 {
+            write_varint_param(
+                w,
+                TransportParameterId::MaxUdpPayloadSize as u64,
+                self.max_udp_payload_size,
+            );
+        }
+        if self.max_ack_delay.0 != 25 {
+            write_varint_param(
+                w,
+                TransportParameterId::MaxAckDelay as u64,
+                self.max_ack_delay,
+            );
+        }
+        if self.ack_delay_exponent.0 != 3 {
+            write_varint_param(
+                w,
+                TransportParameterId::AckDelayExponent as u64,
+                self.ack_delay_exponent,
+            );
+        }
+        if self.disable_active_migration {
+            w.write_var(TransportParameterId::DisableActiveMigration as u64);
+            w.write_var(0);
+        }
+        if self.active_connection_id_limit.0 != 2 {
+            write_varint_param(
+                w,
+                TransportParameterId::ActiveConnectionIdLimit as u64,
+                self.active_connection_id_limit,
+            );
+        }
+        let cid = self
+            .initial_src_cid
+            .unwrap_or_else(|| ConnectionId::new(&[]));
+        w.write_var(TransportParameterId::InitialSourceConnectionId as u64);
+        w.write_var(cid.len() as u64);
+        w.put_slice(&cid);
+        if let Some(size) = self.max_datagram_frame_size {
+            write_varint_param(w, TransportParameterId::MaxDatagramFrameSize as u64, size);
+        }
+    }
+
+    /// apernet/quic-go `marshalChrome`: Chrome's set, in a random order.
+    fn write_chrome<W: BufMut>(&self, w: &mut W) {
+        let Some(chrome) = self.chrome else { return };
+        for index in chrome.order {
+            let varint = |id: TransportParameterId, value| (id as u64, Some(value));
+            let (id, value) = match index {
+                0 => varint(TransportParameterId::MaxIdleTimeout, self.max_idle_timeout),
+                1 => varint(
+                    TransportParameterId::MaxUdpPayloadSize,
+                    self.max_udp_payload_size,
+                ),
+                2 => varint(TransportParameterId::InitialMaxData, self.initial_max_data),
+                3 => varint(
+                    TransportParameterId::InitialMaxStreamDataBidiLocal,
+                    self.initial_max_stream_data_bidi_local,
+                ),
+                4 => varint(
+                    TransportParameterId::InitialMaxStreamDataBidiRemote,
+                    self.initial_max_stream_data_bidi_remote,
+                ),
+                5 => varint(
+                    TransportParameterId::InitialMaxStreamDataUni,
+                    self.initial_max_stream_data_uni,
+                ),
+                6 => varint(
+                    TransportParameterId::InitialMaxStreamsBidi,
+                    self.initial_max_streams_bidi,
+                ),
+                7 => varint(
+                    TransportParameterId::InitialMaxStreamsUni,
+                    self.initial_max_streams_uni,
+                ),
+                8 => {
+                    let cid = self
+                        .initial_src_cid
+                        .unwrap_or_else(|| ConnectionId::new(&[]));
+                    w.write_var(TransportParameterId::InitialSourceConnectionId as u64);
+                    w.write_var(cid.len() as u64);
+                    w.put_slice(&cid);
+                    continue;
+                }
+                9 => {
+                    // version_information (RFC 9368): version 1 chosen; it
+                    // and a GREASE version available.
+                    let mut available = [1, chrome.grease_version];
+                    if chrome.grease_version_first {
+                        available.swap(0, 1);
+                    }
+                    w.write_var(if self.client_shape == ClientShape::Chrome120 {
+                        0xff73db
+                    } else {
+                        0x11
+                    });
+                    w.write_var(12);
+                    w.put_u32(1);
+                    available.iter().for_each(|v| w.put_u32(*v));
+                    continue;
+                }
+                10 => (
+                    TransportParameterId::MaxDatagramFrameSize as u64,
+                    self.max_datagram_frame_size,
+                ),
+                11 => {
+                    if self.client_shape == ClientShape::Chrome120 {
+                        w.write_var(0x4752);
+                        w.write_var(4);
+                        w.put_u32(1);
+                    } else {
+                        // google_connection_options: `ORIG`.
+                        w.write_var(0x3128);
+                        w.write_var(4);
+                        w.put_slice(b"ORIG");
+                    }
+                    continue;
+                }
+                _ => {
+                    if let Some(grease) = self.grease_transport_parameter {
+                        grease.write(w);
+                    }
+                    continue;
+                }
+            };
+            if let Some(value) = value {
+                write_varint_param(w, id, value);
+            }
+        }
+    }
+
+    /// neqo's encoding (Firefox 156, ferrum patch 22): its set in its fixed
+    /// order. `version_information` offers a GREASE version, QUIC v2 and
+    /// v1; `reset_stream_at` (0x1d) and the draft `min_ack_delay`
+    /// (0xff02de1a, 1 ms) are advertised but never used by quinn, and peers
+    /// only act on them when asked to.
+    /// nginx 1.30's server parameters in its order (captured 2026-11-02:
+    /// nginx 1.30.6, OpenSSL 3.0.13 QUIC), then `max_datagram_frame_size`,
+    /// which nginx lacks and Hysteria's UDP needs.
+    fn write_nginx<W: BufMut>(&self, w: &mut W) {
+        use TransportParameterId as Id;
+        for (id, value) in [
+            (Id::InitialMaxData, self.initial_max_data),
+            (Id::InitialMaxStreamsUni, self.initial_max_streams_uni),
+            (Id::InitialMaxStreamsBidi, self.initial_max_streams_bidi),
+            (
+                Id::InitialMaxStreamDataBidiLocal,
+                self.initial_max_stream_data_bidi_local,
+            ),
+            (
+                Id::InitialMaxStreamDataBidiRemote,
+                self.initial_max_stream_data_bidi_remote,
+            ),
+            (
+                Id::InitialMaxStreamDataUni,
+                self.initial_max_stream_data_uni,
+            ),
+            (Id::MaxIdleTimeout, self.max_idle_timeout),
+            // nginx's NGX_QUIC_MAX_UDP_PAYLOAD_SIZE, whatever the socket's.
+            (Id::MaxUdpPayloadSize, VarInt(65527)),
+            (Id::ActiveConnectionIdLimit, self.active_connection_id_limit),
+            (Id::MaxAckDelay, self.max_ack_delay),
+            (Id::AckDelayExponent, self.ack_delay_exponent),
+        ] {
+            write_varint_param(w, id as u64, value);
+        }
+        for (id, cid) in [
+            (Id::OriginalDestinationConnectionId, self.original_dst_cid),
+            (Id::InitialSourceConnectionId, self.initial_src_cid),
+            (Id::RetrySourceConnectionId, self.retry_src_cid),
+        ] {
+            if let Some(cid) = cid {
+                w.write_var(id as u64);
+                w.write_var(cid.len() as u64);
+                w.put_slice(&cid);
+            }
+        }
+        if let Some(ref token) = self.stateless_reset_token {
+            w.write_var(Id::StatelessResetToken as u64);
+            w.write_var(16);
+            w.put_slice(token);
+        }
+        if self.disable_active_migration {
+            w.write_var(Id::DisableActiveMigration as u64);
+            w.write_var(0);
+        }
+        if let Some(size) = self.max_datagram_frame_size {
+            write_varint_param(w, Id::MaxDatagramFrameSize as u64, size);
+        }
+    }
+
+    fn write_firefox<W: BufMut>(&self, w: &mut W) {
+        use TransportParameterId as Id;
+        for (id, value) in [
+            (Id::MaxIdleTimeout, self.max_idle_timeout),
+            (Id::InitialMaxData, self.initial_max_data),
+            (
+                Id::InitialMaxStreamDataBidiLocal,
+                self.initial_max_stream_data_bidi_local,
+            ),
+            (
+                Id::InitialMaxStreamDataBidiRemote,
+                self.initial_max_stream_data_bidi_remote,
+            ),
+            (
+                Id::InitialMaxStreamDataUni,
+                self.initial_max_stream_data_uni,
+            ),
+            (Id::InitialMaxStreamsBidi, self.initial_max_streams_bidi),
+            (Id::InitialMaxStreamsUni, self.initial_max_streams_uni),
+            (Id::MaxAckDelay, self.max_ack_delay),
+            (Id::ActiveConnectionIdLimit, self.active_connection_id_limit),
+        ] {
+            write_varint_param(w, id as u64, value);
+        }
+        let cid = self
+            .initial_src_cid
+            .unwrap_or_else(|| ConnectionId::new(&[]));
+        w.write_var(Id::InitialSourceConnectionId as u64);
+        w.write_var(cid.len() as u64);
+        w.put_slice(&cid);
+        // version_information (RFC 9368): v1 chosen; GREASE, v2 and v1
+        // available.
+        w.write_var(0x11);
+        let historical = self.client_shape == ClientShape::Firefox148;
+        w.write_var(if historical { 12 } else { 16 });
+        w.put_u32(1);
+        w.put_u32(self.firefox_grease_version.unwrap_or(0x0a0a_0a0a));
+        if !historical {
+            w.put_u32(0x6b33_43cf);
+        }
+        w.put_u32(1);
+        if !historical {
+            // reset_stream_at: empty.
+            w.write_var(0x1d);
+            w.write_var(0);
+        }
+        // min_ack_delay (draft-ietf-quic-ack-frequency's 0xff02de1a): 1000 us.
+        write_varint_param(w, 0xff02_de1a, VarInt(1000));
+        if let Some(size) = self.max_datagram_frame_size {
+            write_varint_param(w, Id::MaxDatagramFrameSize as u64, size);
         }
     }
 
@@ -577,6 +1001,17 @@ impl ReservedTransportParameter {
             id,
             payload,
             payload_len,
+        }
+    }
+
+    /// A parameter `id` with `len` random bytes.
+    fn new(id: u64, len: usize, rng: &mut impl Rng) -> Self {
+        let mut payload = [0u8; Self::MAX_PAYLOAD_LEN];
+        rng.fill_bytes(&mut payload[..len]);
+        Self {
+            id: VarInt::from_u64(id).expect("a reserved id below 2^62"),
+            payload,
+            payload_len: len,
         }
     }
 
@@ -939,5 +1374,280 @@ mod test {
         };
         high_limit.validate_resumption_from(&low_limit).unwrap();
         low_limit.validate_resumption_from(&high_limit).unwrap_err();
+    }
+
+    fn wire_parameters(params: &TransportParameters) -> Vec<(u64, Vec<u8>)> {
+        let mut buf = Vec::new();
+        params.write(&mut buf);
+        let mut input = buf.as_slice();
+        let mut result = Vec::new();
+        while input.has_remaining() {
+            let id = input.get_var().unwrap();
+            let len = input.get_var().unwrap() as usize;
+            result.push((id, input[..len].to_vec()));
+            input.advance(len);
+        }
+        result
+    }
+
+    #[test]
+    fn historical_chrome_parameters_preserve_shuffle_and_values() {
+        use rand::{rngs::StdRng, SeedableRng};
+        for seed in 0..32 {
+            let mut config = TransportConfig::default();
+            config.client_shape(ClientShape::Chrome);
+            let modern = TransportParameters::new(
+                &config,
+                &EndpointConfig::default(),
+                &crate::RandomConnectionIdGenerator::new(0),
+                ConnectionId::new(&[]),
+                None,
+                &mut StdRng::seed_from_u64(seed),
+            );
+            config.client_shape(ClientShape::Chrome120);
+            let historical = TransportParameters::new(
+                &config,
+                &EndpointConfig::default(),
+                &crate::RandomConnectionIdGenerator::new(0),
+                ConnectionId::new(&[]),
+                None,
+                &mut StdRng::seed_from_u64(seed),
+            );
+            let mut expected = wire_parameters(&modern);
+            assert_eq!(expected.len(), 13);
+            for (id, value) in &mut expected {
+                match *id {
+                    0x11 => {
+                        assert_eq!(value.len(), 12);
+                        assert_eq!(&value[..4], &1u32.to_be_bytes());
+                        let available: Vec<_> = value[4..]
+                            .chunks_exact(4)
+                            .map(|v| u32::from_be_bytes(v.try_into().unwrap()))
+                            .collect();
+                        assert!(available.contains(&1));
+                        assert!(available.iter().any(|v| v & 0x0f0f_0f0f == 0x0a0a_0a0a));
+                        *id = 0xff73db;
+                    }
+                    0x3128 => {
+                        assert_eq!(value, b"ORIG");
+                        *id = 0x4752;
+                        *value = 1u32.to_be_bytes().to_vec();
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(wire_parameters(&historical), expected);
+        }
+    }
+
+    #[test]
+    fn historical_firefox_parameters_have_exact_order_and_versions() {
+        use rand::{rngs::StdRng, SeedableRng};
+        for datagrams in [false, true] {
+            for seed in 0..32 {
+                let mut config = TransportConfig::default();
+                config
+                    .client_shape(ClientShape::Firefox148)
+                    .datagram_receive_buffer_size(datagrams.then_some(256 * 1024));
+                let params = TransportParameters::new(
+                    &config,
+                    &EndpointConfig::default(),
+                    &crate::RandomConnectionIdGenerator::new(3),
+                    ConnectionId::new(&[1, 2, 3]),
+                    None,
+                    &mut StdRng::seed_from_u64(seed),
+                );
+                let wire = wire_parameters(&params);
+                let mut ids = vec![1, 4, 5, 6, 7, 8, 9, 11, 14, 15, 17, 0xff02_de1a];
+                if datagrams {
+                    ids.push(0x20);
+                }
+                assert_eq!(wire.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ids);
+                let versions = &wire[10].1;
+                assert_eq!(versions.len(), 12);
+                assert_eq!(&versions[..4], &1u32.to_be_bytes());
+                assert_eq!(&versions[8..], &1u32.to_be_bytes());
+                let grease = u32::from_be_bytes(versions[4..8].try_into().unwrap());
+                assert_eq!(grease & 0x0f0f_0f0f, 0x0a0a_0a0a);
+                assert_eq!(wire[11].1, vec![0x43, 0xe8]);
+                if datagrams {
+                    assert_eq!(wire[12].1, vec![0x80, 0x00, 0xff, 0xff]);
+                }
+                // All other values are identical to modern Firefox's.
+                let mut modern = params;
+                modern.client_shape = ClientShape::Firefox;
+                let mut expected = wire_parameters(&modern);
+                expected.retain(|(id, _)| *id != 0x1d);
+                expected[10].1 = versions.clone();
+                assert_eq!(wire, expected);
+            }
+        }
+    }
+
+    /// XRAY-PATCH §22: Firefox 156's parameters, byte for byte but the
+    /// GREASE version (its capture: `results/ff156-quic-reference.txt`).
+    #[test]
+    fn firefox_parameters_are_firefox_156s() {
+        use rand::{rngs::StdRng, SeedableRng};
+        let mut config = TransportConfig::default();
+        config
+            .client_shape(ClientShape::Firefox)
+            .max_idle_timeout(Some(VarInt::from_u32(30_000).into()))
+            .receive_window(VarInt::from_u32(25_165_824))
+            .stream_receive_window(VarInt::from_u32(12_582_912))
+            .max_concurrent_bidi_streams(100u32.into())
+            .max_concurrent_uni_streams(100u32.into())
+            .datagram_receive_buffer_size(Some(256 * 1024));
+        let cid_gen = crate::RandomConnectionIdGenerator::new(3);
+        let cid = ConnectionId::new(&[0x8c, 0x31, 0x1a]);
+        for seed in 0..32 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let params = TransportParameters::new(
+                &config,
+                &EndpointConfig::default(),
+                &cid_gen,
+                cid,
+                None,
+                &mut rng,
+            );
+            let mut buf = Vec::new();
+            params.write(&mut buf);
+            let head = hex::decode_hex(
+                "010480007530 040481800000 050480c00000 060480100000 070480100000 08024064 \
+                 09024064 0b0114 0e0108 0f038c311a 111000000001",
+            );
+            let tail = hex::decode_hex("6b3343cf00000001 1d00 c0000000ff02de1a0243e8 20048000ffff");
+            assert_eq!(buf.len(), 86, "Firefox's 86 bytes");
+            assert_eq!(buf[..head.len()], head[..]);
+            assert_eq!(buf[head.len() + 4..], tail[..]);
+            let grease = u32::from_be_bytes(buf[head.len()..head.len() + 4].try_into().unwrap());
+            assert_eq!(grease & 0x0f0f_0f0f, 0x0a0a_0a0a, "{grease:08x}");
+            // A quinn server reads them as advertised.
+            let read = TransportParameters::read(Side::Server, &mut &buf[..]).unwrap();
+            assert_eq!(read.initial_max_stream_data_bidi_remote, VarInt(1 << 20));
+            assert_eq!(read.max_datagram_frame_size, Some(VarInt(65535)));
+            assert_eq!(read.min_ack_delay, None, "the draft-07 id only");
+        }
+        // Without datagrams the parameter is left out.
+        config.datagram_receive_buffer_size(None);
+        let params = TransportParameters::new(
+            &config,
+            &EndpointConfig::default(),
+            &cid_gen,
+            cid,
+            None,
+            &mut StdRng::seed_from_u64(1),
+        );
+        let mut buf = Vec::new();
+        params.write(&mut buf);
+        assert_eq!(buf.len(), 80);
+    }
+
+    /// XRAY-PATCH §23/33: with nginx's default limits (the Hysteria
+    /// listener's `NGINX_*`), the parameters up to the connection IDs are
+    /// byte for byte nginx 1.30.6's defaults (captured 2026-11-04,
+    /// `listen ... quic` and nothing else set).
+    #[test]
+    fn nginx_default_limits_encode_like_the_capture() {
+        use rand::{rngs::StdRng, SeedableRng};
+        const CAPTURED: &str = "0404808300000901030802408005048001000006048001000007048001000001\
+                                04800124f803048000fff70e01020b01190a0103";
+        let mut config = TransportConfig::default();
+        config
+            .server_shape(ServerShape::Nginx)
+            .stream_receive_window(VarInt::from_u32(65_536))
+            .receive_window(VarInt::from_u32(65_536 * 131))
+            .max_concurrent_bidi_streams(VarInt::from_u32(128))
+            .max_concurrent_uni_streams(3u32.into())
+            .max_idle_timeout(Some(VarInt::from_u32(75_000).into()))
+            .raised_stream_receive_window(Some(VarInt::from_u32(8 << 20)));
+        let cid_gen = crate::RandomConnectionIdGenerator::new(20);
+        let params = TransportParameters::new(
+            &config,
+            &EndpointConfig::default(),
+            &cid_gen,
+            ConnectionId::new(&[7; 20]),
+            None,
+            &mut StdRng::seed_from_u64(3),
+        )
+        .server_shaped(&config);
+        let mut buf = Vec::new();
+        params.write(&mut buf);
+        let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+        let captured: String = CAPTURED.split_whitespace().collect();
+        assert_eq!(hex[..captured.len()], captured);
+    }
+
+    /// XRAY-PATCH §23: an nginx-shaped server's parameters in nginx 1.30's
+    /// order and values (its capture), `max_datagram_frame_size` last; no
+    /// GREASE, `grease_quic_bit` or `min_ack_delay`.
+    #[test]
+    fn nginx_server_parameters_follow_nginx() {
+        use rand::{rngs::StdRng, SeedableRng};
+        let mut config = TransportConfig::default();
+        config
+            .server_shape(ServerShape::Nginx)
+            .max_concurrent_uni_streams(3u32.into())
+            .datagram_receive_buffer_size(Some(256 * 1024))
+            .max_datagram_frame_size(Some(1200));
+        let cid_gen = crate::RandomConnectionIdGenerator::new(20);
+        let mut params = TransportParameters::new(
+            &config,
+            &EndpointConfig::default(),
+            &cid_gen,
+            ConnectionId::new(&[7; 20]),
+            None,
+            &mut StdRng::seed_from_u64(3),
+        )
+        .server_shaped(&config);
+        params.original_dst_cid = Some(ConnectionId::new(&[9; 8]));
+        params.stateless_reset_token = Some([5; 16].into());
+        let mut buf = Vec::new();
+        params.write(&mut buf);
+        let mut ids = Vec::new();
+        let mut r = &buf[..];
+        while r.has_remaining() {
+            let id = r.get_var().unwrap();
+            let len = r.get_var().unwrap() as usize;
+            ids.push(id);
+            r.advance(len);
+        }
+        assert_eq!(
+            ids,
+            [
+                0x04, 0x09, 0x08, 0x05, 0x06, 0x07, 0x01, 0x03, 0x0e, 0x0b, 0x0a, 0x00, 0x0f, 0x02,
+                0x20
+            ]
+        );
+        let read = TransportParameters::read(Side::Client, &mut &buf[..]).unwrap();
+        assert_eq!(read.initial_max_streams_uni, VarInt(3));
+        assert_eq!(read.max_udp_payload_size, VarInt(65527));
+        assert_eq!(read.active_connection_id_limit, VarInt(2));
+        assert_eq!(read.max_ack_delay, VarInt(25));
+        assert_eq!(read.ack_delay_exponent, VarInt(3));
+        assert_eq!(read.max_datagram_frame_size, Some(VarInt(1200)));
+        assert!(read.min_ack_delay.is_none() && !read.grease_quic_bit);
+        // quinn's own server shape is unchanged: GREASE, grease_quic_bit.
+        let quinn = TransportParameters::new(
+            &TransportConfig::default(),
+            &EndpointConfig::default(),
+            &cid_gen,
+            ConnectionId::new(&[7; 20]),
+            None,
+            &mut StdRng::seed_from_u64(3),
+        )
+        .server_shaped(&TransportConfig::default());
+        assert_eq!(quinn.server_shape, ServerShape::Quinn);
+        assert!(quinn.grease_transport_parameter.is_some());
+    }
+
+    mod hex {
+        pub(super) fn decode_hex(s: &str) -> Vec<u8> {
+            let s: String = s.split_whitespace().collect();
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        }
     }
 }

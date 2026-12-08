@@ -8,8 +8,8 @@ use qlog::streamer::QlogStreamer;
 #[cfg(feature = "qlog")]
 use crate::QlogStream;
 use crate::{
-    Duration, INITIAL_MTU, MAX_UDP_PAYLOAD, VarInt, VarIntBoundsExceeded, congestion,
-    connection::qlog::QlogSink,
+    congestion, connection::qlog::QlogSink, Duration, VarInt, VarIntBoundsExceeded, INITIAL_MTU,
+    MAX_UDP_PAYLOAD,
 };
 
 /// Parameters governing the core QUIC state machine
@@ -28,10 +28,15 @@ pub struct TransportConfig {
     pub(crate) max_concurrent_bidi_streams: VarInt,
     pub(crate) max_concurrent_uni_streams: VarInt,
     pub(crate) max_idle_timeout: Option<VarInt>,
+    pub(crate) handshake_idle_timeout: Option<Duration>,
     pub(crate) stream_receive_window: VarInt,
     pub(crate) receive_window: VarInt,
+    pub(crate) max_stream_receive_window: VarInt,
+    pub(crate) max_receive_window: VarInt,
+    pub(crate) raised_stream_receive_window: Option<VarInt>,
     pub(crate) send_window: u64,
     pub(crate) send_fairness: bool,
+    pub(crate) stream_packet_boundary: Option<u64>,
 
     pub(crate) packet_threshold: u32,
     pub(crate) time_threshold: f32,
@@ -48,6 +53,12 @@ pub struct TransportConfig {
     pub(crate) allow_spin: bool,
     pub(crate) datagram_receive_buffer_size: Option<usize>,
     pub(crate) datagram_send_buffer_size: usize,
+    pub(crate) client_shape: ClientShape,
+    pub(crate) server_shape: ServerShape,
+    pub(crate) omit_max_datagram_frame_size: bool,
+    pub(crate) assume_peer_max_datagram_frame_size: Option<u64>,
+    pub(crate) max_datagram_frame_size: Option<u64>,
+    pub(crate) local_ack_delay: Option<(Duration, u8)>,
     #[cfg(test)]
     pub(crate) deterministic_packet_numbers: bool,
 
@@ -103,6 +114,15 @@ impl TransportConfig {
         self
     }
 
+    /// quic-go `HandshakeIdleTimeout` (5 s by default): until the handshake
+    /// completes, the idle timeout is this (not `max_idle_timeout`) and the
+    /// handshake ends twice this after the connection started (XRAY-PATCH
+    /// §19). `None`: quinn's `max_idle_timeout` throughout.
+    pub fn handshake_idle_timeout(&mut self, value: Option<Duration>) -> &mut Self {
+        self.handshake_idle_timeout = value;
+        self
+    }
+
     /// Maximum number of bytes the peer may transmit without acknowledgement on any one stream
     /// before becoming blocked.
     ///
@@ -124,6 +144,34 @@ impl TransportConfig {
     /// stream while another is blocked.
     pub fn receive_window(&mut self, value: VarInt) -> &mut Self {
         self.receive_window = value;
+        self
+    }
+
+    /// XRAY-PATCH: lets the stream receive window auto-tune up to `value`, as
+    /// quic-go's `MaxStreamReceiveWindow` (no tuning unless it is larger than
+    /// [`stream_receive_window()`](Self::stream_receive_window)).
+    pub fn max_stream_receive_window(&mut self, value: VarInt) -> &mut Self {
+        self.max_stream_receive_window = value;
+        self
+    }
+
+    /// XRAY-PATCH 33: hold the advertised limits until the application raises
+    /// them. `stream_receive_window` is then both each stream's credit and its
+    /// window, and neither window auto-tunes; the first
+    /// [`Connection::set_receive_window`](crate::Connection::set_receive_window)
+    /// makes `value` the stream window (applied once a stream is read, its
+    /// credit staying the advertised one) and turns auto-tuning on up to
+    /// the configured ceilings. An nginx-shaped Hysteria server keeps nginx's
+    /// 64 KiB per stream until the client authenticates.
+    pub fn raised_stream_receive_window(&mut self, value: Option<VarInt>) -> &mut Self {
+        self.raised_stream_receive_window = value;
+        self
+    }
+
+    /// XRAY-PATCH: lets the connection receive window auto-tune up to `value`,
+    /// as quic-go's `MaxConnectionReceiveWindow`.
+    pub fn max_receive_window(&mut self, value: VarInt) -> &mut Self {
+        self.max_receive_window = value;
         self
     }
 
@@ -159,6 +207,24 @@ impl TransportConfig {
         self
     }
 
+    /// XRAY-PATCH: while the peer's credit limits a stream (all of it was
+    /// sent when MAX_STREAM_DATA last arrived), end a packet's new data of it
+    /// at every multiple of `value` bytes of stream offset (`None` or 0:
+    /// packets are filled).
+    ///
+    /// quic-go sends a stream's data as the application wrote it, so a Go
+    /// relay's packets end at its 32 KiB copy-buffer boundaries. A quic-go
+    /// receiver grants credit after reading a quarter of its window (2 MiB of
+    /// Hysteria's 8 MiB): with packets ending on such boundaries its reads land
+    /// exactly on that threshold, every credit is exactly a quarter window and
+    /// arrives as the last packet of a credit-limited burst does. Packets that
+    /// straddle the threshold make the read overshoot it, and a credit then
+    /// waits for the first packet of the next burst.
+    pub fn stream_packet_boundary(&mut self, value: Option<u64>) -> &mut Self {
+        self.stream_packet_boundary = value.filter(|&v| v > 0);
+        self
+    }
+
     /// Maximum reordering in packet number space before FACK style loss detection considers a
     /// packet lost. Should not be less than 3, per RFC5681.
     pub fn packet_threshold(&mut self, value: u32) -> &mut Self {
@@ -184,9 +250,8 @@ impl TransportConfig {
     ///
     /// Must be at least 1200, which is the default, and known to be safe for typical internet
     /// applications. Larger values are more efficient, but increase the risk of packet loss due to
-    /// exceeding the network path's IP MTU. If the provided value is higher than what the network
-    /// path actually supports, packet loss will eventually trigger black hole detection and bring
-    /// it down to [`TransportConfig::min_mtu`].
+    /// exceeding the network path's IP MTU. Like quic-go (XRAY-PATCH §18), nothing lowers it when
+    /// the path turns out not to carry it.
     pub fn initial_mtu(&mut self, value: u16) -> &mut Self {
         self.initial_mtu = value.max(INITIAL_MTU);
         self
@@ -296,6 +361,54 @@ impl TransportConfig {
         self
     }
 
+    /// Whose first flight a client sends: its transport parameters, first
+    /// Initial packet number and Initial destination connection ID (ferrum
+    /// patch 7)
+    pub fn client_shape(&mut self, shape: ClientShape) -> &mut Self {
+        self.client_shape = shape;
+        self
+    }
+
+    /// Whose transport parameters a server sends (ferrum patch 23)
+    pub fn server_shape(&mut self, shape: ServerShape) -> &mut Self {
+        self.server_shape = shape;
+        self
+    }
+
+    /// quic-go `OmitMaxDatagramFrameSize`: a [`ClientShape::QuicGo`] client
+    /// receives datagrams without advertising `max_datagram_frame_size`
+    pub fn omit_max_datagram_frame_size(&mut self, omit: bool) -> &mut Self {
+        self.omit_max_datagram_frame_size = omit;
+        self
+    }
+
+    /// quic-go `AssumePeerMaxDatagramFrameSize`: the `max_datagram_frame_size`
+    /// taken for a peer that advertised none (ferrum patch 8)
+    pub fn assume_peer_max_datagram_frame_size(&mut self, size: Option<u64>) -> &mut Self {
+        self.assume_peer_max_datagram_frame_size = size;
+        self
+    }
+
+    /// quic-go `MaxDatagramFrameSize`: the `max_datagram_frame_size` advertised
+    /// while datagrams are enabled, instead of the receive buffer size (a
+    /// server or a [`ClientShape::Quinn`] client) or quic-go's 16383
+    /// ([`ClientShape::QuicGo`]). Only the advertisement: incoming frames are
+    /// still bounded by [`Self::datagram_receive_buffer_size`] (ferrum patch 11)
+    pub fn max_datagram_frame_size(&mut self, size: Option<u64>) -> &mut Self {
+        self.max_datagram_frame_size = size;
+        self
+    }
+
+    /// The `max_ack_delay` and `ack_delay_exponent` advertised, and kept:
+    /// ACKs are sent within that delay and their delay field is encoded with
+    /// that exponent, instead of quinn's 25 ms and 3 (ferrum patch 40). The
+    /// delay must be under 2^14 ms and the exponent at most 20 (RFC 9000
+    /// section 18.2)
+    pub fn local_ack_delay(&mut self, value: Option<(Duration, u8)>) -> &mut Self {
+        self.local_ack_delay = value;
+        self
+    }
+
     /// Maximum number of outgoing application datagram bytes to buffer
     ///
     /// While datagrams are sent ASAP, it is possible for an application to generate data faster
@@ -365,8 +478,8 @@ impl Default for TransportConfig {
     fn default() -> Self {
         const EXPECTED_RTT: u32 = 100; // ms
         const MAX_STREAM_BANDWIDTH: u32 = 12500 * 1000; // bytes/s
-        // Window size needed to avoid pipeline
-        // stalls
+                                                        // Window size needed to avoid pipeline
+                                                        // stalls
         const STREAM_RWND: u32 = MAX_STREAM_BANDWIDTH / 1000 * EXPECTED_RTT;
 
         Self {
@@ -374,14 +487,21 @@ impl Default for TransportConfig {
             max_concurrent_uni_streams: 100u32.into(),
             // 30 second default recommended by RFC 9308 § 3.2
             max_idle_timeout: Some(VarInt(30_000)),
+            // XRAY-PATCH §19: quic-go's DefaultHandshakeIdleTimeout
+            handshake_idle_timeout: Some(Duration::from_secs(5)),
             stream_receive_window: STREAM_RWND.into(),
             receive_window: VarInt::MAX,
+            max_stream_receive_window: VarInt(0),
+            max_receive_window: VarInt(0),
+            raised_stream_receive_window: None,
             send_window: (8 * STREAM_RWND).into(),
             send_fairness: true,
+            stream_packet_boundary: None,
 
             packet_threshold: 3,
             time_threshold: 9.0 / 8.0,
-            initial_rtt: Duration::from_millis(333), // per spec, intentionally distinct from EXPECTED_RTT
+            // XRAY-PATCH §16: quic-go's DefaultInitialRTT (RFC 9002 says 333 ms)
+            initial_rtt: Duration::from_millis(100),
             initial_mtu: INITIAL_MTU,
             min_mtu: INITIAL_MTU,
             mtu_discovery_config: Some(MtuDiscoveryConfig::default()),
@@ -394,6 +514,12 @@ impl Default for TransportConfig {
             allow_spin: true,
             datagram_receive_buffer_size: Some(STREAM_RWND as usize),
             datagram_send_buffer_size: 1024 * 1024,
+            client_shape: ClientShape::Quinn,
+            server_shape: ServerShape::Quinn,
+            omit_max_datagram_frame_size: false,
+            assume_peer_max_datagram_frame_size: None,
+            max_datagram_frame_size: None,
+            local_ack_delay: None,
             #[cfg(test)]
             deterministic_packet_numbers: false,
 
@@ -412,10 +538,15 @@ impl fmt::Debug for TransportConfig {
             max_concurrent_bidi_streams,
             max_concurrent_uni_streams,
             max_idle_timeout,
+            handshake_idle_timeout,
             stream_receive_window,
             receive_window,
+            max_stream_receive_window,
+            max_receive_window,
+            raised_stream_receive_window,
             send_window,
             send_fairness,
+            stream_packet_boundary,
             packet_threshold,
             time_threshold,
             initial_rtt,
@@ -430,6 +561,12 @@ impl fmt::Debug for TransportConfig {
             allow_spin,
             datagram_receive_buffer_size,
             datagram_send_buffer_size,
+            client_shape,
+            server_shape,
+            omit_max_datagram_frame_size,
+            assume_peer_max_datagram_frame_size,
+            max_datagram_frame_size,
+            local_ack_delay,
             #[cfg(test)]
                 deterministic_packet_numbers: _,
             congestion_controller_factory: _,
@@ -441,10 +578,15 @@ impl fmt::Debug for TransportConfig {
         s.field("max_concurrent_bidi_streams", max_concurrent_bidi_streams)
             .field("max_concurrent_uni_streams", max_concurrent_uni_streams)
             .field("max_idle_timeout", max_idle_timeout)
+            .field("handshake_idle_timeout", handshake_idle_timeout)
             .field("stream_receive_window", stream_receive_window)
             .field("receive_window", receive_window)
+            .field("max_stream_receive_window", max_stream_receive_window)
+            .field("max_receive_window", max_receive_window)
+            .field("raised_stream_receive_window", raised_stream_receive_window)
             .field("send_window", send_window)
             .field("send_fairness", send_fairness)
+            .field("stream_packet_boundary", stream_packet_boundary)
             .field("packet_threshold", packet_threshold)
             .field("time_threshold", time_threshold)
             .field("initial_rtt", initial_rtt)
@@ -462,6 +604,15 @@ impl fmt::Debug for TransportConfig {
             .field("allow_spin", allow_spin)
             .field("datagram_receive_buffer_size", datagram_receive_buffer_size)
             .field("datagram_send_buffer_size", datagram_send_buffer_size)
+            .field("client_shape", client_shape)
+            .field("server_shape", server_shape)
+            .field("omit_max_datagram_frame_size", omit_max_datagram_frame_size)
+            .field(
+                "assume_peer_max_datagram_frame_size",
+                assume_peer_max_datagram_frame_size,
+            )
+            .field("max_datagram_frame_size", max_datagram_frame_size)
+            .field("local_ack_delay", local_ack_delay)
             // congestion_controller_factory not debug
             .field("enable_segmentation_offload", enable_segmentation_offload);
         if cfg!(feature = "qlog") {
@@ -470,6 +621,57 @@ impl fmt::Debug for TransportConfig {
 
         s.finish_non_exhaustive()
     }
+}
+
+/// Whose first flight a client sends (ferrum patch 7)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ClientShape {
+    /// quinn's own
+    #[default]
+    Quinn,
+    /// quic-go's: its transport parameter values and order, Initial
+    /// destination connection IDs of 8 to 20 bytes
+    QuicGo,
+    /// apernet/quic-go `ChromeParrot`: Chrome's parameter set in a random
+    /// order, the first Initial numbered 1, 8-byte Initial destination
+    /// connection IDs, and QUICHE's ClientHello head/tail layout and
+    /// randomized CRYPTO/PING/PADDING frames (ferrum patch 38)
+    Chrome,
+    /// Chrome 120's transport parameters with Chrome-family framing.
+    Chrome120,
+    /// Firefox 156 (neqo): its parameter set and order, a random first
+    /// Initial packet number, 8 to 20-byte Initial destination connection
+    /// IDs, the ClientHello's CRYPTO data cut in the middle of the SNI, and
+    /// Initial datagrams zero-padded after the packet (ferrum patch 22);
+    /// neqo's ECN marks (patch 27)
+    Firefox,
+    /// Firefox 148's transport parameters with Firefox-family framing.
+    Firefox148,
+}
+
+impl ClientShape {
+    /// Whether this shape uses Chrome-family framing.
+    pub fn is_chrome(self) -> bool {
+        matches!(self, Self::Chrome | Self::Chrome120)
+    }
+
+    /// Whether this shape uses Firefox-family framing.
+    pub fn is_firefox(self) -> bool {
+        matches!(self, Self::Firefox | Self::Firefox148)
+    }
+}
+
+/// Whose transport parameters a server advertises (ferrum patch 23)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServerShape {
+    /// quinn's own
+    #[default]
+    Quinn,
+    /// nginx 1.30 (OpenSSL 3 QUIC): its parameter set and order, no GREASE,
+    /// `grease_quic_bit` or `min_ack_delay`, `active_connection_id_limit` 2,
+    /// `max_ack_delay` and `ack_delay_exponent` sent, `max_udp_payload_size`
+    /// 65527; `max_datagram_frame_size` last when datagrams are on
+    Nginx,
 }
 
 /// Parameters for controlling the peer's acknowledgement frequency
@@ -663,31 +865,15 @@ impl Default for QlogConfig {
 ///
 /// Quinn implements MTU discovery through DPLPMTUD (Datagram Packetization Layer Path MTU
 /// Discovery), described in [section 14.3 of RFC
-/// 9000](https://www.rfc-editor.org/rfc/rfc9000.html#section-14.3). This method consists of sending
-/// QUIC packets padded to a particular size (called PMTU probes), and waiting to see if the remote
-/// peer responds with an ACK. If an ACK is received, that means the probe arrived at the remote
-/// peer, which in turn means that the network path's MTU is of at least the packet's size. If the
-/// probe is lost, it is sent another 2 times before concluding that the MTU is lower than the
-/// packet's size.
+/// 9000](https://www.rfc-editor.org/rfc/rfc9000.html#section-14.3): QUIC packets padded to a
+/// particular size (PMTU probes) whose ACK shows the path carries that size.
 ///
-/// MTU discovery runs on a schedule (e.g. every 600 seconds) specified through
-/// [`MtuDiscoveryConfig::interval`]. The first run happens right after the handshake, and
-/// subsequent discoveries are scheduled to run when the interval has elapsed, starting from the
-/// last time when MTU discovery completed.
-///
-/// Since the search space for MTUs is quite big (the smallest possible MTU is 1200, and the highest
-/// is 65527), Quinn performs a binary search to keep the number of probes as low as possible. The
-/// lower bound of the search is equal to [`TransportConfig::initial_mtu`] in the
-/// initial MTU discovery run, and is equal to the currently discovered MTU in subsequent runs. The
-/// upper bound is determined by the minimum of [`MtuDiscoveryConfig::upper_bound`] and the
-/// `max_udp_payload_size` transport parameter received from the peer during the handshake.
-///
-/// # Black hole detection
-///
-/// If, at some point, the network path no longer accepts packets of the detected size, packet loss
-/// will eventually trigger black hole detection and reset the detected MTU to 1200. In that case,
-/// MTU discovery will be triggered after [`MtuDiscoveryConfig::black_hole_cooldown`] (ignoring the
-/// timer that was set based on [`MtuDiscoveryConfig::interval`]).
+/// XRAY-PATCH §17/§18: the search is quic-go's `mtuFinder`, once per path after the handshake:
+/// a probe 5 RTTs after the last, halfway between the largest acknowledged size (from
+/// [`TransportConfig::initial_mtu`]) and the largest of the three smallest lost sizes kept
+/// (at first the minimum of [`MtuDiscoveryConfig::upper_bound`] and the peer's
+/// `max_udp_payload_size`), until they are within [`MtuDiscoveryConfig::minimum_change`] + 1.
+/// Like quic-go, there is no black hole detection: the discovered MTU never shrinks.
 ///
 /// # Interaction between peers
 ///
@@ -696,23 +882,11 @@ impl Default for QlogConfig {
 /// independently in order to discover the path's MTU.
 #[derive(Clone, Debug)]
 pub struct MtuDiscoveryConfig {
-    pub(crate) interval: Duration,
     pub(crate) upper_bound: u16,
     pub(crate) minimum_change: u16,
-    pub(crate) black_hole_cooldown: Duration,
 }
 
 impl MtuDiscoveryConfig {
-    /// Specifies the time to wait after completing MTU discovery before starting a new MTU
-    /// discovery run.
-    ///
-    /// Defaults to 600 seconds, as recommended by [RFC
-    /// 8899](https://www.rfc-editor.org/rfc/rfc8899).
-    pub fn interval(&mut self, value: Duration) -> &mut Self {
-        self.interval = value;
-        self
-    }
-
     /// Specifies the upper bound to the max UDP payload size that MTU discovery will search for.
     ///
     /// Defaults to 1452, to stay within Ethernet's MTU when using IPv4 and IPv6. The highest
@@ -722,16 +896,6 @@ impl MtuDiscoveryConfig {
     /// only drawback is that MTU discovery might take more time to finish.
     pub fn upper_bound(&mut self, value: u16) -> &mut Self {
         self.upper_bound = value.min(MAX_UDP_PAYLOAD);
-        self
-    }
-
-    /// Specifies the amount of time that MTU discovery should wait after a black hole was detected
-    /// before running again. Defaults to one minute.
-    ///
-    /// Black hole detection can be spuriously triggered in case of congestion, so it makes sense to
-    /// try MTU discovery again after a short period of time.
-    pub fn black_hole_cooldown(&mut self, value: Duration) -> &mut Self {
-        self.black_hole_cooldown = value;
         self
     }
 
@@ -746,9 +910,7 @@ impl MtuDiscoveryConfig {
 impl Default for MtuDiscoveryConfig {
     fn default() -> Self {
         Self {
-            interval: Duration::from_secs(600),
             upper_bound: 1452,
-            black_hole_cooldown: Duration::from_secs(60),
             minimum_change: 20,
         }
     }

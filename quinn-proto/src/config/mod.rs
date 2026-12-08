@@ -28,7 +28,9 @@ use crate::{
 mod transport;
 #[cfg(feature = "qlog")]
 pub use transport::QlogConfig;
-pub use transport::{AckFrequencyConfig, IdleTimeout, MtuDiscoveryConfig, TransportConfig};
+pub use transport::{
+    AckFrequencyConfig, ClientShape, ServerShape, IdleTimeout, MtuDiscoveryConfig, TransportConfig,
+};
 
 /// Global configuration for the endpoint, affecting all connections
 ///
@@ -48,6 +50,8 @@ pub struct EndpointConfig {
     pub(crate) min_reset_interval: Duration,
     /// Optional seed to be used internally for random number generation
     pub(crate) rng_seed: Option<[u8; 32]>,
+    /// Packets of no connection are answered as by nginx (ferrum patch 25)
+    pub(crate) nginx_stateless: bool,
 }
 
 impl EndpointConfig {
@@ -63,6 +67,7 @@ impl EndpointConfig {
             grease_quic_bit: true,
             min_reset_interval: Duration::from_millis(20),
             rng_seed: None,
+            nginx_stateless: false,
         }
     }
 
@@ -157,6 +162,16 @@ impl EndpointConfig {
     /// entropy available).
     pub fn rng_seed(&mut self, seed: Option<[u8; 32]>) -> &mut Self {
         self.rng_seed = seed;
+        self
+    }
+
+    /// Answer packets of no connection as nginx 1.30 does (ferrum patch 25):
+    /// a Version Negotiation packet with the first byte `0xc0` and the
+    /// supported versions alone (no GREASE), whatever the datagram's size,
+    /// and stateless resets of nginx's sizes, one a second per client address
+    /// and port
+    pub fn nginx_stateless(&mut self, value: bool) -> &mut Self {
+        self.nginx_stateless = value;
         self
     }
 }

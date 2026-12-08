@@ -10,10 +10,10 @@ use tracing::{debug, error, trace};
 
 use super::{
     PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit, StreamEvent,
-    StreamHalf, ThinRetransmits,
+    StreamHalf, ThinRetransmits, WindowTuning,
 };
 use crate::{
-    Dir, MAX_STREAM_COUNT, Side, StreamId, TransportError, VarInt,
+    Dir, Duration, Instant, MAX_STREAM_COUNT, Side, StreamId, TransportError, VarInt,
     coding::BufMutExt,
     connection::stats::FrameStats,
     frame::{self, FrameStruct, StreamMetaVec},
@@ -90,6 +90,9 @@ pub struct StreamsState {
     flow_control_adjusted: bool,
     /// Lowest remotely-initiated stream index that haven't actually been opened by the peer
     pub(super) next_remote: [u64; 2],
+    /// XRAY-PATCH §35: lowest remotely-initiated stream index without map entries yet; see
+    /// [`Self::materialize_remote`]
+    next_slot: [u64; 2],
     /// Whether the remote endpoint has opened any streams the application doesn't know about yet,
     /// per directionality
     opened: [bool; 2],
@@ -127,8 +130,25 @@ pub struct StreamsState {
     ///
     /// Note this may be less than `buffered_data` if the user has set a new value.
     pub(super) send_window: u64,
+    /// XRAY-PATCH: the connection keeps this at twice its congestion window, a
+    /// second bound for `buffered_data` (quic-go buffers about one window).
+    pub(crate) congestion_limit: u64,
     /// Configured upper bound for how much unacked data the peer can send us per stream
     pub(super) stream_receive_window: u64,
+    /// XRAY-PATCH: auto-tuning ceilings for the stream and connection receive
+    /// windows (quic-go `MaxStreamReceiveWindow`/`MaxConnectionReceiveWindow`);
+    /// no tuning unless above the configured windows.
+    pub(crate) max_stream_receive_window: u64,
+    pub(crate) max_receive_window: u64,
+    /// XRAY-PATCH: `TransportConfig::stream_packet_boundary`.
+    pub(crate) stream_packet_boundary: Option<u64>,
+    /// XRAY-PATCH: the smoothed RTT, kept by the connection for auto-tuning.
+    pub(crate) rtt: Duration,
+    /// XRAY-PATCH §22: the credit advertised for each stream the peer opens
+    /// (`initial_max_stream_data_bidi_remote` and `_uni`) when below
+    /// `stream_receive_window`; the window applies once the stream is read.
+    peer_stream_initial_max_data: Option<u64>,
+    tuning: WindowTuning,
 
     // Pertinent state from the TransportParameters supplied by the peer
     initial_max_stream_data_uni: VarInt,
@@ -153,7 +173,7 @@ impl StreamsState {
         receive_window: VarInt,
         stream_receive_window: VarInt,
     ) -> Self {
-        let mut this = Self {
+        let this = Self {
             side,
             send: FxHashMap::default(),
             recv: FxHashMap::default(),
@@ -166,6 +186,7 @@ impl StreamsState {
             max_concurrent_remote_count: [max_remote_bi.into(), max_remote_uni.into()],
             flow_control_adjusted: false,
             next_remote: [0, 0],
+            next_slot: [0, 0],
             opened: [false, false],
             next_reported_remote: [0, 0],
             send_streams: 0,
@@ -180,7 +201,14 @@ impl StreamsState {
             data_recvd: 0,
             buffered_data: 0,
             send_window,
+            congestion_limit: u64::MAX,
             stream_receive_window: stream_receive_window.into(),
+            max_stream_receive_window: 0,
+            max_receive_window: 0,
+            stream_packet_boundary: None,
+            rtt: Duration::ZERO,
+            peer_stream_initial_max_data: None,
+            tuning: WindowTuning::default(),
             initial_max_stream_data_uni: 0u32.into(),
             initial_max_stream_data_bidi_local: 0u32.into(),
             initial_max_stream_data_bidi_remote: 0u32.into(),
@@ -188,13 +216,33 @@ impl StreamsState {
             data_blocked_limit: None,
         };
 
-        for dir in Dir::iter() {
-            for i in 0..this.max_remote[dir as usize] {
-                this.insert(true, StreamId::new(!side, dir, i));
-            }
-        }
-
+        // XRAY-PATCH §35: no map entries for the peer's streams until it names one.
         this
+    }
+
+    /// XRAY-PATCH §35: the map entries of the peer's stream `id` and of every lower one it opens
+    /// implicitly, made when a frame of the peer or the application first names one of them.
+    /// Upstream made them up front for every stream the peer may open: on a Hysteria server,
+    /// 1024 of each kind per connection (two 2048-bucket maps, ~86 KB) even while it was idle.
+    pub(super) fn materialize_remote(&mut self, id: StreamId) {
+        let dir = id.dir() as usize;
+        if id.initiator() == self.side || id.index() >= self.max_remote[dir] {
+            return;
+        }
+        while self.next_slot[dir] <= id.index() {
+            let index = self.next_slot[dir];
+            self.insert(true, StreamId::new(!self.side, id.dir(), index));
+            self.next_slot[dir] = index + 1;
+        }
+    }
+
+    /// XRAY-PATCH §35: whether `id` is a stream the peer may open but whose entries are not made
+    /// yet (upstream: present, unopened).
+    pub(super) fn remote_unopened(&self, id: StreamId) -> bool {
+        let dir = id.dir() as usize;
+        id.initiator() != self.side
+            && id.index() >= self.next_slot[dir]
+            && id.index() < self.max_remote[dir]
     }
 
     pub(crate) fn set_params(&mut self, params: &TransportParameters) {
@@ -217,10 +265,7 @@ impl StreamsState {
     fn ensure_remote_streams(&mut self, dir: Dir) {
         let new_count = self.max_concurrent_remote_count[dir as usize]
             .saturating_sub(self.allocated_remote_count[dir as usize]);
-        for i in 0..new_count {
-            let id = StreamId::new(!self.side, dir, self.max_remote[dir as usize] + i);
-            self.insert(true, id);
-        }
+        // XRAY-PATCH §35: their map entries are made when the peer opens them.
         self.allocated_remote_count[dir as usize] += new_count;
         self.max_remote[dir as usize] += new_count;
     }
@@ -267,11 +312,8 @@ impl StreamsState {
             debug!("received illegal STREAM frame");
         })?;
 
-        let rs = match self
-            .recv
-            .get_mut(&id)
-            .map(get_or_insert_recv(self.stream_receive_window))
-        {
+        let initial = self.initial_recv_max_data(id);
+        let rs = match self.recv.get_mut(&id).map(get_or_insert_recv(initial)) {
             Some(rs) => rs,
             None => {
                 trace!("dropping frame for closed stream");
@@ -320,11 +362,8 @@ impl StreamsState {
             debug!("received illegal RESET_STREAM frame");
         })?;
 
-        let rs = match self
-            .recv
-            .get_mut(&id)
-            .map(get_or_insert_recv(self.stream_receive_window))
-        {
+        let initial = self.initial_recv_max_data(id);
+        let rs = match self.recv.get_mut(&id).map(get_or_insert_recv(initial)) {
             Some(stream) => stream,
             None => {
                 trace!("received RESET_STREAM on closed stream");
@@ -369,6 +408,7 @@ impl StreamsState {
     /// Process incoming `STOP_SENDING` frame
     #[allow(unreachable_pub)] // fuzzing only
     pub fn received_stop_sending(&mut self, id: StreamId, error_code: VarInt) {
+        self.materialize_remote(id);
         let max_send_data = self.max_send_data(id);
         let stream = match self
             .send
@@ -634,7 +674,14 @@ impl StreamsState {
             // Now that we know the `StreamId`, we can better account for how many bytes
             // are required to encode it.
             let max_buf_size = max_buf_size - buf.len() - 1 - VarInt::size(id.into());
-            let (offsets, encode_length) = stream.pending.poll_transmit(max_buf_size);
+            // XRAY-PATCH: while the peer's credit limits the stream, this
+            // packet carries no more of its data past a boundary.
+            let boundary = self
+                .stream_packet_boundary
+                .filter(|_| stream.credit_limited);
+            let (offsets, encode_length) = stream.pending.poll_transmit_bounded(max_buf_size, boundary);
+            let at_boundary = boundary.is_some_and(|boundary| offsets.end % boundary == 0)
+                && stream.pending.has_unsent_data();
             let fin = offsets.end == stream.pending.offset()
                 && matches!(stream.state, SendState::DataSent { .. });
             if fin {
@@ -667,6 +714,9 @@ impl StreamsState {
                 buf.put_slice(data);
             }
             stream_frames.push(meta);
+            if at_boundary {
+                break;
+            }
         }
 
         stream_frames
@@ -842,7 +892,11 @@ impl StreamsState {
     pub(crate) fn write_limit(&self) -> u64 {
         (self.max_data - self.data_sent)
             // `send_window` can be set after construction to something *less* than `buffered_data`
-            .min(self.send_window.saturating_sub(self.buffered_data))
+            .min(
+                self.send_window
+                    .min(self.congestion_limit)
+                    .saturating_sub(self.buffered_data),
+            )
     }
 
     /// Yield stream events
@@ -880,9 +934,9 @@ impl StreamsState {
         let mut queued = false;
         for dir in Dir::iter() {
             let diff = self.max_remote[dir as usize] - self.sent_max_remote[dir as usize];
-            // To reduce traffic, only announce updates if at least 1/8 of the flow control window
-            // has been consumed.
-            if diff > self.max_concurrent_remote_count[dir as usize] / 8 {
+            // XRAY-PATCH: announce every freed stream, as quic-go does (upstream waits
+            // for 1/8 of the limit, delaying the peer's next streams).
+            if diff > 0 {
                 pending.max_stream_id[dir as usize] = true;
                 queued = true;
             }
@@ -911,6 +965,7 @@ impl StreamsState {
             if id.index() >= limit {
                 return Err(TransportError::STREAM_LIMIT_ERROR(""));
             }
+            self.materialize_remote(id);
         }
         Ok(())
     }
@@ -960,8 +1015,47 @@ impl StreamsState {
         }
         // bidirectional OR (unidirectional AND remote)
         if bi || remote {
-            let recv = self.free_recv.pop();
+            // XRAY-PATCH §34: the slot of a stream the peer may open starts
+            // empty, its `Recv` is made when the peer opens it (from the
+            // peer's credit, `initial_recv_max_data`). Recycled into the
+            // slot, a freed stream's `Recv` and its assembler's capacity
+            // stayed parked there: a long-lived connection filled all its
+            // `max_concurrent_bidi_streams` slots (1024 on a Hysteria server).
+            let recv = match remote {
+                true => None,
+                false => self.free_recv.pop(),
+            };
             assert!(self.recv.insert(id, recv).is_none());
+        }
+    }
+
+    /// XRAY-PATCH §22: advertise at most `limit` for each stream the peer
+    /// opens, though `stream_receive_window` stays the window.
+    pub(crate) fn limit_peer_stream_credit(&mut self, limit: u64) {
+        self.peer_stream_initial_max_data =
+            Some(limit).filter(|limit| *limit < self.stream_receive_window);
+    }
+
+    /// XRAY-PATCH 33: `window` becomes the stream window, the advertised
+    /// credit stays each new peer stream's, and auto-tuning gets its
+    /// ceilings. Once: a later call finds the window already raised.
+    pub(crate) fn raise_stream_receive_window(&mut self, window: u64, max_stream: u64, max: u64) {
+        if window <= self.stream_receive_window {
+            return;
+        }
+        let advertised = self.stream_receive_window;
+        self.stream_receive_window = window;
+        self.limit_peer_stream_credit(advertised);
+        self.max_stream_receive_window = max_stream;
+        self.max_receive_window = max;
+    }
+
+    /// The `max_stream_data` a new receive half of `id` starts from: what
+    /// the transport parameters gave the peer.
+    pub(super) fn initial_recv_max_data(&self, id: StreamId) -> u64 {
+        match self.peer_stream_initial_max_data {
+            Some(initial) if id.initiator() != self.side => initial,
+            _ => self.stream_receive_window,
         }
     }
 
@@ -995,6 +1089,48 @@ impl StreamsState {
         ShouldTransmit(diff >= (self.receive_window / 8))
     }
 
+    /// XRAY-PATCH: auto-tunes `rs`'s window. quic-go's `EnsureMinimumWindowSize`
+    /// keeps the connection window at 1.5x the stream window; returns whether
+    /// that raised it.
+    pub(super) fn tune_stream_window(&mut self, rs: &mut Recv) -> bool {
+        if self.max_stream_receive_window <= self.stream_receive_window {
+            return false;
+        }
+        let now = Instant::now();
+        let window = rs.tune_window(
+            self.stream_receive_window,
+            self.max_stream_receive_window,
+            now,
+            self.rtt,
+        );
+        let wanted = (window + window / 2).min(self.max_receive_window);
+        if wanted <= self.receive_window {
+            return false;
+        }
+        let read = self.local_max_data.saturating_sub(self.receive_window);
+        self.tuning.restart(now, read);
+        self.set_receive_window(VarInt::from_u64(wanted).unwrap_or(VarInt::MAX))
+    }
+
+    /// XRAY-PATCH: auto-tunes the connection window (bytes read so far are
+    /// `local_max_data - receive_window`).
+    pub(super) fn tune_receive_window(&mut self) {
+        if self.max_receive_window <= self.receive_window {
+            return;
+        }
+        let read = self.local_max_data.saturating_sub(self.receive_window);
+        let window = self.tuning.tune(
+            read,
+            self.receive_window,
+            self.max_receive_window,
+            Instant::now(),
+            self.rtt,
+        );
+        if window > self.receive_window {
+            self.set_receive_window(VarInt::from_u64(window).unwrap_or(VarInt::MAX));
+        }
+    }
+
     /// Update counters for removal of a stream
     pub(super) fn stream_freed(&mut self, id: StreamId, half: StreamHalf) {
         if id.initiator() != self.side {
@@ -1008,13 +1144,24 @@ impl StreamsState {
                 self.ensure_remote_streams(id.dir());
             }
         }
-        if half == StreamHalf::Send {
+        // XRAY-PATCH §37: a peer's stream counts from `accept`; §2's reset can free one before.
+        if half == StreamHalf::Send
+            && (id.initiator() == self.side
+                || id.index() < self.next_reported_remote[Dir::Bi as usize])
+        {
             self.send_streams -= 1;
         }
+        // XRAY-PATCH §36: the maps give back what a burst of streams grew.
+        shrink_stream_map(&mut self.send);
+        shrink_stream_map(&mut self.recv);
     }
 
     pub(super) fn stream_recv_freed(&mut self, id: StreamId, recv: StreamRecv) {
-        self.free_recv.push(recv.free(self.stream_receive_window));
+        // XRAY-PATCH §34: only our own streams reuse a freed `Recv`, and only
+        // as many as were open at once; the peer's are dropped.
+        if id.initiator() == self.side {
+            self.free_recv.push(recv.free(self.stream_receive_window));
+        }
         self.stream_freed(id, StreamHalf::Recv);
     }
 
@@ -1027,6 +1174,21 @@ impl StreamsState {
             Dir::Bi if remote => self.initial_max_stream_data_bidi_local,
             Dir::Bi => self.initial_max_stream_data_bidi_remote,
         }
+    }
+}
+
+/// XRAY-PATCH §36: the entries a stream map keeps once its streams are gone.
+const STREAM_MAP_RETAINED: usize = 32;
+
+/// XRAY-PATCH §36: a stream map at most a quarter full shrinks to twice its
+/// entries. A connection keeps the maps for its life (hours for a
+/// Hysteria client), so 1000 streams opened at once would otherwise leave
+/// two 2048-bucket maps (~86 KB) behind; the hysteresis keeps a map that
+/// shrinks and grows again from rehashing more than once per halving.
+fn shrink_stream_map<V>(map: &mut FxHashMap<StreamId, V>) {
+    let capacity = map.capacity();
+    if capacity > STREAM_MAP_RETAINED && map.len() <= capacity / 4 {
+        map.shrink_to((2 * map.len()).max(STREAM_MAP_RETAINED));
     }
 }
 
@@ -1379,6 +1541,261 @@ mod tests {
             ShouldTransmit(false)
         );
         assert_eq!(client.data_recvd, 4096);
+    }
+
+    /// XRAY-PATCH §34: a long-lived connection whose peer opened many more
+    /// streams than its limit, one after another, keeps no `Recv` in the
+    /// slots of streams the peer has not opened yet (upstream: one in every
+    /// slot, 128 here, 1024 on a Hysteria server).
+    #[test]
+    fn freed_peer_streams_leave_no_recv_in_unopened_slots() {
+        let mut server = make(Side::Server);
+        for i in 0..300 {
+            let id = StreamId::new(Side::Client, Dir::Uni, i);
+            let _ = server
+                .received(
+                    frame::Stream {
+                        id,
+                        offset: 0,
+                        fin: true,
+                        data: Bytes::from_static(&[0; 64]),
+                    },
+                    64,
+                )
+                .unwrap();
+            let mut pending = Retransmits::default();
+            let mut recv = RecvStream {
+                id,
+                state: &mut server,
+                pending: &mut pending,
+            };
+            let mut chunks = recv.read(true).unwrap();
+            assert_eq!(chunks.next(usize::MAX).unwrap().unwrap().bytes.len(), 64);
+            assert!(chunks.next(0).unwrap().is_none());
+            let _ = chunks.finalize();
+            assert!(!server.recv.contains_key(&id));
+        }
+        let held = server.recv.values().filter(|r| r.is_some()).count();
+        assert_eq!(held, 0, "Recv kept in {held} unopened stream slots");
+        // XRAY-PATCH §35: and no entries at all, the streams being freed.
+        assert!(server.recv.is_empty());
+        assert!(server.free_recv.is_empty());
+    }
+
+    /// XRAY-PATCH §36: 120 peer streams open at once, then all read and
+    /// freed: the receive map gives back the capacity they took.
+    #[test]
+    fn stream_maps_give_back_a_burst() {
+        let mut server = make(Side::Server);
+        let ids: Vec<_> = (0..120)
+            .map(|i| StreamId::new(Side::Client, Dir::Uni, i))
+            .collect();
+        for &id in &ids {
+            let _ = server
+                .received(
+                    frame::Stream {
+                        id,
+                        offset: 0,
+                        fin: true,
+                        data: Bytes::from_static(&[0; 64]),
+                    },
+                    64,
+                )
+                .unwrap();
+        }
+        assert_eq!(server.recv.len(), 120);
+        let peak = server.recv.capacity();
+        assert!(peak >= 120);
+        for &id in &ids {
+            let mut pending = Retransmits::default();
+            let mut recv = RecvStream {
+                id,
+                state: &mut server,
+                pending: &mut pending,
+            };
+            let mut chunks = recv.read(true).unwrap();
+            assert_eq!(chunks.next(usize::MAX).unwrap().unwrap().bytes.len(), 64);
+            assert!(chunks.next(0).unwrap().is_none());
+            let _ = chunks.finalize();
+        }
+        assert!(server.recv.is_empty());
+        assert!(
+            server.recv.capacity() <= 2 * STREAM_MAP_RETAINED,
+            "capacity {} after a peak of {peak}",
+            server.recv.capacity()
+        );
+    }
+
+    /// XRAY-PATCH §35: the peer's stream entries are made when a frame first
+    /// names a stream (and the lower ones it opens implicitly), not up front;
+    /// the stream limit and the frames on unopened streams work as before.
+    #[test]
+    fn peer_stream_entries_are_made_when_named() {
+        let mut server = make(Side::Server);
+        assert!(server.recv.is_empty() && server.send.is_empty());
+        let stream = |index, data: &'static [u8]| frame::Stream {
+            id: StreamId::new(Side::Client, Dir::Bi, index),
+            offset: 0,
+            fin: false,
+            data: Bytes::from_static(data),
+        };
+        let _ = server.received(stream(2, b"x"), 1).unwrap();
+        assert_eq!((server.recv.len(), server.send.len()), (3, 3));
+        let state = ConnState::Established;
+        let mut streams = Streams {
+            state: &mut server,
+            conn_state: &state,
+        };
+        for index in 0..3 {
+            assert_eq!(
+                streams.accept(Dir::Bi),
+                Some(StreamId::new(Side::Client, Dir::Bi, index))
+            );
+        }
+        assert_eq!(streams.accept(Dir::Bi), None);
+
+        // STOP_SENDING opens an unopened stream as before...
+        let id = StreamId::new(Side::Client, Dir::Bi, 5);
+        server.received_stop_sending(id, 0u32.into());
+        assert_eq!(server.recv.len(), 6);
+        assert!(server.events.contains(&StreamEvent::Stopped {
+            id,
+            error_code: 0u32.into()
+        }));
+        // ...and past the limit it makes no entries.
+        server.received_stop_sending(StreamId::new(Side::Client, Dir::Bi, 500), 0u32.into());
+        assert_eq!(server.recv.len(), 6);
+        assert_eq!(
+            server.received(stream(128, b"x"), 1).unwrap_err().code,
+            TransportErrorCode::STREAM_LIMIT_ERROR
+        );
+        assert_eq!(server.recv.len(), 6);
+        let _ = server.received(stream(127, b"x"), 1).unwrap();
+        assert_eq!(server.recv.len(), 128);
+    }
+
+    /// XRAY-PATCH §34: the peer's streams freed by RESET_STREAM, by `stop`
+    /// and then their FIN, or by `stop` and then RESET_STREAM leave no `Recv`
+    /// behind either.
+    #[test]
+    fn reset_and_stopped_peer_streams_leave_no_recv() {
+        let mut server = make(Side::Server);
+        let reset = |id| frame::ResetStream {
+            id,
+            error_code: 0u32.into(),
+            final_offset: 32u32.into(),
+        };
+        for i in 0..300 {
+            let id = StreamId::new(Side::Client, Dir::Uni, i);
+            let data = frame::Stream {
+                id,
+                offset: 0,
+                fin: false,
+                data: Bytes::from_static(&[0; 32]),
+            };
+            let _ = server.received(data, 32).unwrap();
+            let mut pending = Retransmits::default();
+            match i % 3 {
+                0 => {
+                    let _ = server.received_reset(reset(id)).unwrap();
+                    let mut recv = RecvStream {
+                        id,
+                        state: &mut server,
+                        pending: &mut pending,
+                    };
+                    assert_eq!(recv.received_reset().unwrap(), Some(0u32.into()));
+                }
+                1 => {
+                    let mut recv = RecvStream {
+                        id,
+                        state: &mut server,
+                        pending: &mut pending,
+                    };
+                    recv.stop(0u32.into()).unwrap();
+                    let fin = frame::Stream {
+                        id,
+                        offset: 32,
+                        fin: true,
+                        data: Bytes::from_static(&[0; 16]),
+                    };
+                    let _ = server.received(fin, 16).unwrap();
+                }
+                _ => {
+                    let mut recv = RecvStream {
+                        id,
+                        state: &mut server,
+                        pending: &mut pending,
+                    };
+                    recv.stop(0u32.into()).unwrap();
+                    let _ = server.received_reset(reset(id)).unwrap();
+                }
+            }
+            assert!(!server.recv.contains_key(&id), "stream {i} kept its slot");
+        }
+        let held = server.recv.values().filter(|r| r.is_some()).count();
+        assert_eq!(held, 0, "Recv kept in {held} unopened stream slots");
+        assert!(server.free_recv.is_empty());
+    }
+
+    /// XRAY-PATCH §34: our own streams still reuse a freed `Recv`, and the
+    /// pool never holds more than were open at once.
+    #[test]
+    fn own_streams_reuse_at_most_their_peak() {
+        fn peer_finishes(client: &mut StreamsState, id: StreamId) {
+            let fin = frame::Stream {
+                id,
+                offset: 0,
+                fin: true,
+                data: Bytes::from_static(&[0; 16]),
+            };
+            let _ = client.received(fin, 16).unwrap();
+            let mut pending = Retransmits::default();
+            let mut recv = RecvStream {
+                id,
+                state: client,
+                pending: &mut pending,
+            };
+            let mut chunks = recv.read(true).unwrap();
+            assert_eq!(chunks.next(usize::MAX).unwrap().unwrap().bytes.len(), 16);
+            assert!(chunks.next(0).unwrap().is_none());
+            let _ = chunks.finalize();
+        }
+        let mut client = make(Side::Client);
+        client.set_params(&TransportParameters {
+            initial_max_streams_bidi: 64u32.into(),
+            ..TransportParameters::default()
+        });
+        let state = ConnState::Established;
+        let open = |client: &mut StreamsState| {
+            Streams {
+                state: client,
+                conn_state: &state,
+            }
+            .open(Dir::Bi)
+            .unwrap()
+        };
+
+        let burst: Vec<_> = (0..8).map(|_| open(&mut client)).collect();
+        for &id in &burst {
+            peer_finishes(&mut client, id);
+        }
+        assert_eq!(client.free_recv.len(), 8);
+        let again: Vec<_> = (0..8).map(|_| open(&mut client)).collect();
+        assert!(client.free_recv.is_empty());
+        for id in &again {
+            assert!(matches!(
+                client.recv.get(id),
+                Some(Some(StreamRecv::Free(_)))
+            ));
+        }
+        for &id in &again {
+            peer_finishes(&mut client, id);
+        }
+        for _ in 0..20 {
+            let id = open(&mut client);
+            peer_finishes(&mut client, id);
+            assert_eq!(client.free_recv.len(), 8);
+        }
     }
 
     #[test]
@@ -2083,7 +2500,8 @@ mod tests {
         for _ in 0..2 {
             client.set_max_concurrent(Dir::Uni, 200u32.into());
             client.set_max_concurrent(Dir::Bi, 201u32.into());
-            assert_eq!(client.recv.len(), 200 + 201);
+            // XRAY-PATCH §35: no entries until the peer opens a stream.
+            assert!(client.recv.is_empty() && client.send.is_empty());
             assert_eq!(client.max_remote[Dir::Uni as usize], 200);
             assert_eq!(client.max_remote[Dir::Bi as usize], 201);
         }
@@ -2310,6 +2728,62 @@ mod tests {
         // Assert that only `smaller_send_window` bytes are accepted
         assert_eq!(stream.write(&data), Ok(smaller_send_window as usize));
         assert_eq!(stream.write(&data), Err(WriteError::Blocked));
+    }
+
+    /// XRAY-PATCH `stream_packet_boundary`: once the peer's credit limits a
+    /// stream (all of it was sent when MAX_STREAM_DATA arrived), a packet's
+    /// new data of it ends at each boundary, with its length encoded so
+    /// padding may follow; before that packets are filled.
+    #[test]
+    fn stream_packet_boundary_ends_the_packet_data() {
+        let mut server = make(Side::Server);
+        server.stream_packet_boundary = Some(100);
+        server.set_params(&TransportParameters {
+            initial_max_streams_bidi: 1u32.into(),
+            initial_max_data: 1000u32.into(),
+            initial_max_stream_data_bidi_remote: 150u32.into(),
+            ..TransportParameters::default()
+        });
+        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+        let id = Streams {
+            state: &mut server,
+            conn_state: &state,
+        }
+        .open(Dir::Bi)
+        .unwrap();
+        let mut write = |server: &mut StreamsState, data: &[u8]| {
+            SendStream {
+                id,
+                state: server,
+                pending: &mut pending,
+                conn_state: &state,
+            }
+            .write(data)
+            .unwrap()
+        };
+        let mut send_all = |server: &mut StreamsState| {
+            let mut ends = Vec::new();
+            while server.can_send_stream_data() {
+                let mut buf = Vec::with_capacity(1000);
+                let meta = server.write_stream_frames(&mut buf, 1000, true);
+                assert_eq!(meta.len(), 1, "one frame per packet");
+                // PADDING after the frame stays padding.
+                buf.extend_from_slice(&[0; 16]);
+                let Some(Ok(frame::Frame::Stream(frame))) =
+                    frame::Iter::new(buf.into()).unwrap().next()
+                else {
+                    panic!("not a STREAM frame");
+                };
+                assert_eq!(frame.offset + frame.data.len() as u64, meta[0].offsets.end);
+                ends.push(meta[0].offsets.end);
+            }
+            ends
+        };
+        assert_eq!(write(&mut server, &[0; 250]), 150);
+        assert_eq!(send_all(&mut server), [150], "not credit-limited yet");
+        server.received_max_stream_data(id, 1000).unwrap();
+        assert_eq!(write(&mut server, &[0; 200]), 200);
+        assert_eq!(send_all(&mut server), [200, 300, 350]);
     }
 
     #[test]

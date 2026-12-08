@@ -18,6 +18,12 @@ pub(super) struct Pacer {
     last_mtu: u16,
     tokens: u64,
     prev: Instant,
+    /// XRAY-PATCH §4: the controller's rate (bytes/s) at the last `delay`;
+    /// with one the pacer is Hysteria's `common/pacer.go`, whose budget is
+    /// the next two fields.
+    rate: Option<u64>,
+    budget_at_last_sent: u64,
+    last_sent: Option<Instant>,
 }
 
 impl Pacer {
@@ -30,12 +36,33 @@ impl Pacer {
             last_mtu: mtu,
             tokens: capacity,
             prev: now,
+            rate: None,
+            budget_at_last_sent: 0,
+            last_sent: None,
         }
     }
 
     /// Record that a packet has been transmitted.
-    pub(super) fn on_transmit(&mut self, packet_length: u16) {
-        self.tokens = self.tokens.saturating_sub(packet_length.into())
+    pub(super) fn on_transmit(&mut self, now: Instant, packet_length: u16) {
+        self.tokens = self.tokens.saturating_sub(packet_length.into());
+        if let Some(rate) = self.rate {
+            let budget = self.budget(rate, self.last_mtu, now);
+            self.budget_at_last_sent = budget.saturating_sub(packet_length.into());
+            self.last_sent = Some(now);
+        }
+    }
+
+    /// Go `Pacer.Budget`: refilled at `rate` since the last packet, at most
+    /// `maxBurstSize` (4 ms at the rate, at least 10 packets).
+    fn budget(&self, rate: u64, mtu: u16, now: Instant) -> u64 {
+        let max_burst = (rate as u128 * GO_MAX_BURST_INTERVAL.as_nanos() / 1_000_000_000) as u64;
+        let max_burst = max_burst.max(GO_MAX_BURST_PACKETS * u64::from(mtu));
+        let Some(last_sent) = self.last_sent else {
+            return max_burst;
+        };
+        let elapsed = now.saturating_duration_since(last_sent).as_nanos();
+        let refill = (rate as u128 * elapsed / 1_000_000_000).min(u64::MAX as u128) as u64;
+        self.budget_at_last_sent.saturating_add(refill).min(max_burst)
     }
 
     /// Return how long we need to wait before sending `bytes_to_send`
@@ -44,19 +71,40 @@ impl Pacer {
     /// where `d` is the time before this function should be called again.
     ///
     /// The 5/4 ratio used here comes from the suggestion that N = 1.25 in the draft IETF RFC for
-    /// QUIC.
+    /// QUIC. A controller's own `pacing_rate` (bytes/s, non-zero) selects Go's pacer (XRAY-PATCH §4).
     pub(super) fn delay(
         &mut self,
         smoothed_rtt: Duration,
         bytes_to_send: u64,
         mtu: u16,
         window: u64,
+        pacing_rate: Option<u64>,
         now: Instant,
     ) -> Option<Instant> {
         debug_assert_ne!(
             window, 0,
             "zero-sized congestion control window is nonsense"
         );
+
+        self.rate = pacing_rate;
+        if let Some(rate) = pacing_rate {
+            self.last_mtu = mtu;
+            // Go `HasPacingBudget`, else `TimeUntilSend`: when the next
+            // packet's bytes have accrued, but at least 1 ms after the last.
+            // `bytes_to_send` also counts a packet built but not yet charged,
+            // which leaves now.
+            let budget = self.budget(rate, mtu, now);
+            if budget >= bytes_to_send {
+                return None;
+            }
+            let last_sent = match bytes_to_send > u64::from(mtu) {
+                true => now,
+                false => self.last_sent.unwrap_or(now),
+            };
+            let deficit = (bytes_to_send - budget) as u128;
+            let wait = Duration::from_nanos((deficit * 1_000_000_000).div_ceil(rate as u128) as u64);
+            return Some((now + wait).max(last_sent + GO_MIN_PACING_DELAY));
+        }
 
         if window != self.last_window || mtu != self.last_mtu {
             self.capacity = optimal_capacity(smoothed_rtt, window, mtu);
@@ -144,6 +192,12 @@ fn optimal_capacity(smoothed_rtt: Duration, window: u64, mtu: u16) -> u64 {
 /// more applicable.
 const BURST_INTERVAL_NANOS: u128 = 2_000_000; // 2ms
 
+/// Go `maxBurstPacingDelayMultiplier * MinPacingDelay` and `maxBurstPackets`.
+const GO_MAX_BURST_INTERVAL: Duration = Duration::from_millis(4);
+const GO_MAX_BURST_PACKETS: u64 = 10;
+/// quic-go `MinPacingDelay`.
+const GO_MIN_PACING_DELAY: Duration = Duration::from_millis(1);
+
 /// Allows some usage of GSO, and doesn't slow down the handshake.
 const MIN_BURST_SIZE: u64 = 10;
 
@@ -162,17 +216,17 @@ mod tests {
 
         assert!(
             Pacer::new(rtt, 30000, 1500, new_instant)
-                .delay(Duration::from_micros(0), 0, 1500, 1, old_instant)
+                .delay(Duration::from_micros(0), 0, 1500, 1, None, old_instant)
                 .is_none()
         );
         assert!(
             Pacer::new(rtt, 30000, 1500, new_instant)
-                .delay(Duration::from_micros(0), 1600, 1500, 1, old_instant)
+                .delay(Duration::from_micros(0), 1600, 1500, 1, None, old_instant)
                 .is_none()
         );
         assert!(
             Pacer::new(rtt, 30000, 1500, new_instant)
-                .delay(Duration::from_micros(0), 1500, 1500, 3000, old_instant)
+                .delay(Duration::from_micros(0), 1500, 1500, 3000, None, old_instant)
                 .is_none()
         );
     }
@@ -215,27 +269,27 @@ mod tests {
         assert_eq!(pacer.tokens, pacer.capacity);
         let initial_tokens = pacer.tokens;
 
-        pacer.delay(rtt, mtu as u64, mtu, window * 2, now);
+        pacer.delay(rtt, mtu as u64, mtu, window * 2, None, now);
         assert_eq!(
             pacer.capacity,
             (2 * window as u128 * BURST_INTERVAL_NANOS / rtt.as_nanos()) as u64
         );
         assert_eq!(pacer.tokens, initial_tokens);
 
-        pacer.delay(rtt, mtu as u64, mtu, window / 2, now);
+        pacer.delay(rtt, mtu as u64, mtu, window / 2, None, now);
         assert_eq!(
             pacer.capacity,
             (window as u128 / 2 * BURST_INTERVAL_NANOS / rtt.as_nanos()) as u64
         );
         assert_eq!(pacer.tokens, initial_tokens / 2);
 
-        pacer.delay(rtt, mtu as u64, mtu * 2, window, now);
+        pacer.delay(rtt, mtu as u64, mtu * 2, window, None, now);
         assert_eq!(
             pacer.capacity,
             (window as u128 * BURST_INTERVAL_NANOS / rtt.as_nanos()) as u64
         );
 
-        pacer.delay(rtt, mtu as u64, 20_000, window, now);
+        pacer.delay(rtt, mtu as u64, 20_000, window, None, now);
         assert_eq!(pacer.capacity, 20_000_u64 * MIN_BURST_SIZE);
     }
 
@@ -251,19 +305,19 @@ mod tests {
 
         for _ in 0..packet_capacity {
             assert_eq!(
-                pacer.delay(rtt, mtu as u64, mtu, window, old_instant),
+                pacer.delay(rtt, mtu as u64, mtu, window, None, old_instant),
                 None,
                 "When capacity is available packets should be sent immediately"
             );
 
-            pacer.on_transmit(mtu);
+            pacer.on_transmit(old_instant, mtu);
         }
 
         let pace_duration = Duration::from_nanos((BURST_INTERVAL_NANOS * 4 / 5) as u64);
 
         assert_eq!(
             pacer
-                .delay(rtt, mtu as u64, mtu, window, old_instant)
+                .delay(rtt, mtu as u64, mtu, window, None, old_instant)
                 .expect("Send must be delayed")
                 .duration_since(old_instant),
             pace_duration
@@ -276,6 +330,7 @@ mod tests {
                 mtu as u64,
                 mtu,
                 window,
+                None,
                 old_instant + pace_duration / 2
             ),
             None
@@ -284,12 +339,12 @@ mod tests {
 
         for _ in 0..packet_capacity / 2 {
             assert_eq!(
-                pacer.delay(rtt, mtu as u64, mtu, window, old_instant),
+                pacer.delay(rtt, mtu as u64, mtu, window, None, old_instant),
                 None,
                 "When capacity is available packets should be sent immediately"
             );
 
-            pacer.on_transmit(mtu);
+            pacer.on_transmit(old_instant, mtu);
         }
 
         // Refill all capacity by waiting more than the expected duration
@@ -299,10 +354,45 @@ mod tests {
                 mtu as u64,
                 mtu,
                 window,
+                None,
                 old_instant + pace_duration * 3 / 2
             ),
             None
         );
         assert_eq!(pacer.tokens, pacer.capacity);
+    }
+
+    /// XRAY-PATCH §4: with a controller rate the pacer is Go's: a burst of
+    /// max(4 ms at the rate, 10 packets), then the rate, waking for the next
+    /// packet but never sooner than 1 ms after the last.
+    #[test]
+    fn controller_rate_paces_like_go() {
+        let (rtt, window, mtu) = (Duration::from_millis(50), 1_000_000, 1000);
+        let rate = Some(1_000_000); // 1 packet per ms
+        let start = Instant::now();
+        let mut pacer = Pacer::new(rtt, window, mtu, start);
+        for _ in 0..10 {
+            assert_eq!(pacer.delay(rtt, 1000, mtu, window, rate, start), None);
+            pacer.on_transmit(start, mtu);
+        }
+        let wake = pacer.delay(rtt, 1000, mtu, window, rate, start).unwrap();
+        assert_eq!(wake - start, Duration::from_millis(1));
+        // A packet built but not yet charged needs its bytes too.
+        assert_eq!(
+            pacer.delay(rtt, 2000, mtu, window, rate, start).unwrap() - start,
+            Duration::from_millis(2)
+        );
+        // 5 ms later the budget holds 5 packets.
+        let later = start + Duration::from_millis(5);
+        for _ in 0..5 {
+            assert_eq!(pacer.delay(rtt, 1000, mtu, window, rate, later), None);
+            pacer.on_transmit(later, mtu);
+        }
+        assert!(pacer.delay(rtt, 1000, mtu, window, rate, later).is_some());
+        // Fast rates still wait 1 ms after the last packet.
+        let wake = pacer
+            .delay(rtt, 1000, mtu, window, Some(100_000_000), later)
+            .unwrap();
+        assert_eq!(wake - later, Duration::from_millis(1));
     }
 }

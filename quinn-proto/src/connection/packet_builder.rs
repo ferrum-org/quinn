@@ -2,12 +2,12 @@ use bytes::Bytes;
 use rand::RngExt;
 use tracing::{debug, trace, trace_span};
 
-use super::{Connection, SentFrames, spaces::SentPacket};
+use super::{Connection, SentFrames, release_idle_congestion_list, spaces::SentPacket};
 use crate::{
     ConnectionId, Instant, TransportError, TransportErrorCode,
     connection::ConnectionSide,
     frame::{self, Close, FrameStruct},
-    packet::{FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode, SpaceId},
+    packet::{Header, InitialHeader, LongType, PacketNumber, PartialEncode, SpaceId},
 };
 
 pub(super) struct PacketBuilder {
@@ -86,13 +86,21 @@ impl PacketBuilder {
 
         let span = trace_span!("send", space = ?space_id, pn = exact_number).entered();
 
-        let number = PacketNumber::new(exact_number, space.largest_acked_packet.unwrap_or(0));
+        let number = match space.largest_acked_packet {
+            // XRAY-PATCH §22: neqo's first packet numbers
+            None if conn.side.is_client() && conn.config.client_shape.is_firefox() => {
+                PacketNumber::unacknowledged_like_neqo(exact_number)
+            }
+            largest => PacketNumber::new(exact_number, largest.unwrap_or(0)),
+        };
         let header = match space_id {
             SpaceId::Data if space.crypto.is_some() => Header::Short {
                 dst_cid,
                 number,
                 spin: if conn.spin_enabled {
                     conn.spin
+                } else if conn.spin_zero {
+                    false
                 } else {
                     conn.rng.random()
                 },
@@ -123,10 +131,9 @@ impl PacketBuilder {
                 version,
             }),
         };
+        // XRAY-PATCH 32: the fixed bit is never greased (RFC 9287): quic-go,
+        // Chrome and Firefox never clear it.
         let partial_encode = header.encode(buffer);
-        if conn.peer_params.grease_quic_bit && conn.rng.random() {
-            buffer[partial_encode.start] ^= FIXED_BIT;
-        }
 
         let (sample_size, tag_len) = if let Some(ref crypto) = space.crypto {
             (
@@ -212,6 +219,7 @@ impl PacketBuilder {
         let ack_eliciting = self.ack_eliciting;
         let exact_number = self.exact_number;
         let space_id = self.space;
+        let first_byte = buffer[self.datagram_start];
         let (size, padded) = self.finish(conn, now, buffer);
         let sent = match sent {
             Some(sent) => sent,
@@ -229,12 +237,27 @@ impl PacketBuilder {
             time_sent: now,
             size,
             ack_eliciting,
+            ect0: conn.marks_ect0(first_byte),
             retransmits: sent.retransmits,
             stream_frames: sent.stream_frames,
         };
 
         conn.path
             .sent(exact_number, packet, &mut conn.spaces[space_id]);
+        if space_id == SpaceId::Data {
+            // XRAY-PATCH §36: before this packet's send time is recorded
+            let last = conn.spaces[space_id].time_of_last_ack_eliciting_packet;
+            release_idle_congestion_list(&mut conn.congestion_acked, last, now);
+            release_idle_congestion_list(&mut conn.congestion_lost, last, now);
+            // XRAY-PATCH §14
+            conn.path.congestion.on_packet_sent(
+                now,
+                exact_number,
+                size.into(),
+                conn.path.in_flight.bytes,
+                ack_eliciting,
+            );
+        }
         conn.stats.path.sent_packets += 1;
         conn.reset_keep_alive(now);
         if size != 0 {
@@ -246,7 +269,7 @@ impl PacketBuilder {
                 conn.permit_idle_reset = false;
             }
             conn.set_loss_detection_timer(now);
-            conn.path.pacing.on_transmit(size);
+            conn.path.pacing.on_transmit(now, size);
         }
     }
 
@@ -261,6 +284,22 @@ impl PacketBuilder {
         if pad {
             trace!("PADDING * {}", self.min_size - buffer.len());
             buffer.resize(self.min_size, 0);
+        }
+
+        // XRAY-PATCH §38: QUICHE's Initial chaos consumes only padding,
+        // preserving the packet size and the CRYPTO ranges already tracked
+        // for ACK/loss recovery. Retransmitted ranges are randomized anew.
+        if self.space == SpaceId::Initial
+            && conn.side.is_client()
+            && conn.config.client_shape.is_chrome()
+        {
+            let payload_start = self.partial_encode.start + self.partial_encode.header_len;
+            if let Some(counts) =
+                super::chrome_chaos::protect(&mut buffer[payload_start..], &mut conn.rng)
+            {
+                conn.stats.frame_tx.crypto += counts.added_crypto;
+                conn.stats.frame_tx.ping += counts.added_ping;
+            }
         }
 
         let space = &conn.spaces[self.space];
@@ -280,9 +319,13 @@ impl PacketBuilder {
         );
 
         buffer.resize(buffer.len() + packet_crypto.tag_len(), 0);
-        let encode_start = self.partial_encode.start;
+        let mut partial_encode = self.partial_encode;
+        if conn.nginx_server() {
+            partial_encode.shorten_length(buffer);
+        }
+        let encode_start = partial_encode.start;
         let packet_buf = &mut buffer[encode_start..];
-        self.partial_encode.finish(
+        partial_encode.finish(
             packet_buf,
             header_crypto,
             Some((self.exact_number, packet_crypto)),

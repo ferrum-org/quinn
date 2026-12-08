@@ -1,0 +1,799 @@
+# quinn-proto 0.11.19 local patch
+
+Upstream: https://github.com/quinn-rs/quinn, crates.io quinn-proto 0.11.19,
+MIT/Apache-2.0 licenses retained. Branch `ferrum/quinn-proto-0.11.19` starts
+at upstream commit 8192ed3, the one crates.io quinn-proto 0.11.19 was
+published from; only `quinn-proto` is patched. ferrum applies it
+workspace-wide through its root `[patch.crates-io]`, so every quinn user
+(Hysteria, XHTTP/3, MASQUE, DNS over QUIC) links it. Diff against upstream:
+`git diff 8192ed3 -- quinn-proto ':!quinn-proto/XRAY-PATCH.md'`.
+
+## 1. Idle streams may write past the shared send window
+
+`connection/streams/mod.rs` (`write_source`, `IDLE_STREAM_WRITE`): quinn caps
+the unacknowledged data of *all* streams of a connection at one `send_window`
+(10 MB). Bulk relays keep that window full, so a small write on another stream
+(an echo reply, an HTTP response) waits until bulk data is acknowledged and
+then races the bulk writers for the freed space; with 4 bulk downloads on one
+Hysteria connection that added ~0.3 ms to the echo p50. quic-go has no shared
+budget: each stream buffers its own pending write.
+
+A stream that holds less than 16 KiB of its own data (`pending.buffered()`:
+unacknowledged, or acknowledged but held behind a gap; no FIN pending) may
+now write up to that 16 KiB even when the send window is exhausted, so the
+overshoot is bounded by 16 KiB per open stream; a peer that withholds ACKs
+cannot make us buffer up to its MAX_DATA. The first version allowed it only
+to a stream with *nothing* unacknowledged. A Hysteria server writes the
+TCPResponse (with its 128-1024 byte padding) before the reply, so under loss
+the reply waited for that header's ACK: chaos2 `loss --transport hy2 --pair
+gf` (3 % loss, 150 ms RTT, two downloads on the connection) measured 212
+blocked replies per run, waiting 231 ms p50 / 613 ms p90, and new-request
+p50 0.52 s against quic-go's 0.27 s; with the 16 KiB per-stream bound 0.26 s.
+A bulk stream whose share of a full window is below 16 KiB is topped up to
+16 KiB too, so with N streams writing, up to N x 16 KiB may sit past the
+window (quic-go: each stream holds its pending write, with no shared bound). The peer's connection
+and stream flow control still apply (`max_data - data_sent`, `Send::write`).
+Tests: `xray-quic` `idle_stream_writes_past_a_full_send_window`,
+`unacked_data_stops_the_idle_stream_overshoot`.
+
+## 2. STOP_SENDING is answered with RESET_STREAM at once
+
+`connection/mod.rs` (`Frame::StopSending`): quinn-proto only reports the
+stop to the application, which resets the stream on its next write or when
+it drops the `SendStream`. A relay waiting for its own idle timer kept the
+stream, and so the peer's stream credit (MAX_STREAMS), until then: the
+Hysteria connection-rate benchmark (1024 streams, client stops them after its
+1 s idle timeout) lost ~5% against quic-go, which resets immediately
+(RFC 9000 §3.5: an endpoint that receives STOP_SENDING MUST send
+RESET_STREAM). Once the reset is acknowledged the stream is freed, so a later
+write fails with `ClosedStream` instead of `Stopped`; h3 and the relays treat
+both as the end of the stream. Test: `xray-quic`
+`stop_sending_is_answered_with_reset_stream_at_once`.
+
+## 3. MAX_STREAMS for every freed stream
+
+`connection/streams/state.rs` (`queue_max_stream_id`): upstream announces new
+stream credit only after 1/8 of the limit was freed (128 of Hysteria's 1024
+streams), so a client opening streams at the limit waited ~60 ms on average
+for credit; quic-go queues MAX_STREAMS on every stream it deletes. The frames
+ride in the next packet with whatever else is pending.
+
+## 4. A controller may set the pacing rate
+
+`congestion.rs` (`Controller::pacing_rate`, default `None`) and
+`connection/pacing.rs` (`Pacer::delay`, `Pacer::on_transmit`): upstream
+refills the pacer at 1.25 congestion windows per RTT. Hysteria's Brutal keeps
+a window of twice its rate times the RTT as headroom (Go `brutal.go`), so it
+sent at about 2x the configured rate. When the controller returns a rate, the
+pacer is Hysteria's `common/pacer.go`: the budget refills at that rate since
+the last packet, at most `maxBurstSize` (4 ms at the rate, at least 10
+packets); a packet waits until its bytes have accrued, and at least quic-go's
+`MinPacingDelay` (1 ms) after the last. Measured through Hysteria on a 40 ms
+loopback: 1.03x the configured rate at 16, 80 and 200 Mbit/s, like Go (2.0x
+before). Tests: `xray-quic` `brutal_sends_at_the_configured_rate`,
+`connection::pacing::tests::controller_rate_paces_like_go`.
+
+## 5. Writes buffer at most two congestion windows
+
+`connection/streams/state.rs` (`congestion_limit`, `write_limit`) and
+`connection/mod.rs` (`sync_congestion_limit`, called from `poll` and
+`send_stream`): upstream lets writes queue up to the whole `send_window`
+(10 MB) of unacknowledged data per connection, bounded only by the peer's
+credit (quic-go grants up to 15 MB). A relay that reads its target faster than
+the path drains kept those bytes, plus their buffers, alive: XHTTP/3 and
+Hysteria servers grew 10-29 MiB of live heap on a 20 Mbit/s path with 16
+downloads. quic-go's `Write` returns once the packer took the data, so it holds
+about one window in flight. Writes now stop at twice the congestion window
+(one window in flight, one queued behind it) or `send_window`, whichever is
+smaller. Test: `xray-quic` `writes_buffer_at_most_two_congestion_windows`.
+
+## 6. Receive windows auto-tune like quic-go's
+
+`config/transport.rs` (`max_stream_receive_window`, `max_receive_window`),
+`connection/streams/recv.rs` (`WindowTuning`, `Recv::tune_window`, the calls
+in `Chunks::finalize_inner`), `connection/streams/state.rs`
+(`tune_stream_window`, `tune_receive_window`) and `connection/mod.rs`
+(ceilings copied in `Connection::new`, RTT kept in `recv_stream`): upstream
+windows are fixed, so ferrum advertised 4 MiB per stream and 16 MiB per
+connection where Go's XHTTP/3 and MASQUE (quic-go defaults) advertise 2 MiB
+and 3 MiB and grow them to 6 MiB and 15 MiB while the reader keeps up. A
+fixed window either caps throughput on long paths or lets a slow reader's
+peer park the whole window in memory. quic-go's `maybeAdjustWindowSize`:
+whenever a window update is due and more than half the window was read in
+the current epoch, the window doubles (up to the ceiling) if that took less
+than 4 RTTs times the fraction read; then a new epoch starts. The RTT counts
+as at least the 1 ms timer granularity: with quic-go's rule on a loopback RTT
+the window never grew and XHTTP/3 uploads lost 17% (600 vs 760 MB/s). A stream window
+that grows raises the connection window to 1.5x it (`EnsureMinimumWindowSize`).
+Without a ceiling above the configured window nothing changes. Tests:
+`xray-quic` `a_fast_reader_grows_the_receive_window_to_its_ceiling`,
+`a_slow_reader_keeps_the_initial_receive_window`.
+
+## 7. A client's first flight takes quic-go's or Chrome's shape
+
+`config/transport.rs` (`ClientShape`, `TransportConfig::client_shape`,
+`omit_max_datagram_frame_size`), `transport_parameters.rs`
+(`TransportParameters::shaped`, `write_quic_go`, `write_chrome`,
+`ChromeDraw`), `endpoint.rs` (`connect`'s Initial destination connection ID)
+and `connection/mod.rs` (the client's first Initial packet number): Go's
+XHTTP/3, Hysteria and MASQUE clients are apernet/quic-go, so an observer of
+the (public-key) Initial packets saw quinn's transport parameters, order and
+connection IDs where Go's clients send quic-go's or, with `ChromeParrot`,
+Chrome's. `ClientShape::QuicGo` advertises quic-go's values
+(`max_udp_payload_size` 1452, `max_ack_delay` 26 ms,
+`active_connection_id_limit` 4, `max_datagram_frame_size` 16383 unless
+omitted, no `min_ack_delay` or `grease_quic_bit`) in `Marshal`'s order behind
+its short GREASE parameter, and an Initial destination connection ID of 8 to
+20 bytes (`GenerateConnectionIDForInitial`). `ClientShape::Chrome` is
+`marshalChrome`: Chrome's set (`version_information` with a GREASE version,
+`google_connection_options` `ORIG`, `max_datagram_frame_size` 65536, an
+8-byte-varint GREASE id) shuffled per connection, the first Initial numbered
+1 and an 8-byte destination connection ID. Each advertised value is at most
+what quinn honours. Servers and `ClientShape::Quinn` (the default) are
+unchanged. Test: `xray-server` e2e `quic_initial_go_parity` (Go's and
+ferrum's Initials decrypted and compared).
+
+## 8. A server may assume the peer's datagram frame size
+
+`config/transport.rs` (`assume_peer_max_datagram_frame_size`) and
+`connection/datagrams.rs` (`Datagrams::max_size`): quinn refuses to send a
+datagram to a peer that advertised no `max_datagram_frame_size`. quic-go's
+`AssumePeerMaxDatagramFrameSize` takes the configured size instead, and Go's
+Hysteria server sets it, because quic-go-shaped clients (`disableChromeParrot`,
+patch 7's `omit_max_datagram_frame_size`) omit the parameter. Test:
+`xray-proxy-hysteria` `quic_go_shaped_dialer_udp_round_trips_through_rust_listener`.
+
+## 9. (dropped)
+
+quinn's own BBR is upstream's again: Hysteria runs `xray-quic`'s port of the
+original Hysteria BBR (§14), and nothing else selects quinn's BBR.
+
+## 10. No RTT sample from a receive stamp older than the send time
+
+`connection/mod.rs` (`on_ack_received`): quinn's endpoint driver stamps every
+datagram of one poll with the `now` it took before its first receive syscall,
+and the connection task stamps sends with its own later `now`. An ACK read
+late in a busy poll, or after the thread was descheduled between the stamp
+and the syscall, then carried an RTT of `now - sent < 0`, saturated to 0, and
+`min_rtt` (a lifetime minimum) stayed 0 on loopback: BBR's bandwidth-delay
+term vanished and the window floated on the ack-aggregation estimate alone
+(a Hysteria 2 download kept up to 2.7 MB in flight and lost 8 % of its
+packets at the Go client). Such a sample is now discarded instead of taken as
+0; `xray-quic`'s `SendTask::poll_recv` hands the driver one receive batch per
+poll, so the stamps stay close to the arrivals (quic-go reads the kernel's
+`SO_TIMESTAMP` per packet, which quinn-udp does not expose).
+
+## 11. The advertised datagram frame size may differ from the receive buffer
+
+`config/transport.rs` (`max_datagram_frame_size`) and `transport_parameters.rs`
+(`TransportParameters::new`, `shaped`): quinn advertised its datagram receive
+buffer size (capped at 65535) as `max_datagram_frame_size`, so a server could
+only match Go's Hysteria (quic-go `MaxDatagramFrameSize` 1200) by shrinking
+the whole datagram queue to one frame. The knob sets the advertised value
+alone, for servers and both quinn- and quic-go-shaped clients (`ClientShape::Chrome`
+keeps Chrome's 65536); incoming frames are still bounded by
+`datagram_receive_buffer_size`, as quic-go accepts any frame up to its own
+`MaxDatagramSize` whatever it advertised. Tests: `tests::datagram_advertised_frame_size_is_separate_from_the_receive_buffer`,
+`xray-transport-hysteria` `tuning_advertises_and_assumes_gos_datagram_frame_size`,
+`xray-server` e2e `quic_ticket_go_parity` (Hysteria resumes with Go's client).
+
+## 12. (dropped)
+
+Delivery-rate samples for quinn's BBR are gone with it (§9, §14).
+
+## 13. A port-only migration keeps the path state
+
+`connection/mod.rs` (`migrate`): quinn kept the RTT estimate, congestion
+controller and MTU of a migrating peer only when it was IPv4 with the same
+address. A server on the default `0.0.0.0`, which listens dual-stack on `[::]`,
+sees IPv4 clients as `::ffff:a.b.c.d`, so every NAT rebinding and every
+Hysteria port hop (udphop) restarted the path: RTT back to 333 ms, BBR in
+STARTUP (Brutal at a 10 KiB window until an RTT sample), MTU back to 1200 and
+discovered again. Native IPv6 peers that changed only their port did the
+same. Now any change of the port alone, compared on canonical addresses, keeps
+the path state (RFC 9000 §9.4 allows it; Go's Hysteria server swaps only the
+remote address); the new path is still validated with PATH_CHALLENGE. Tests:
+`tests::port_only_migration_keeps_the_path_state` (fails with the old check);
+upstream's `tests::path_changes_unblock_oversized_datagrams` now migrates to
+a new address, as a port-only change keeps the MTU.
+
+## 14. A controller sees each packet it sent, acked and lost
+
+`congestion.rs` (`Controller::on_packet_sent`, `on_packets_acked_and_lost`,
+`RttSample`), `connection/packet_builder.rs` (`PacketBuilder::finish_and_track`),
+`connection/mod.rs` (`on_ack_received`, `detect_lost_packets`) and
+`connection/paths.rs` (`RttEstimator::sample`): quinn tells a controller only
+aggregate bytes acked and one loss event per ACK, while Hysteria's congestion
+control (Chromium's BBRv1 in `core/internal/congestion/bbr`, and Brutal's
+ack rate) is driven by quic-go's per-packet `OnPacketSent` and
+`OnCongestionEventEx`. Every data-space packet is reported when sent (number,
+size, bytes in flight including it, ack-eliciting), and each ACK reports the
+ack-eliciting data-space packets it acknowledged and declared lost as
+`(number, bytes)` with the bytes in flight before it and the RTT estimate after
+it; losses found by the loss timer are reported alone. Packets of an earlier
+path generation are left out. Two reused `Vec`s per connection hold the lists;
+upstream controllers ignore the hooks. Tests: `xray-quic` `bbr::tests`,
+`brutal::tests`, `tests::bbr_fills_a_bottleneck_with_a_bounded_queue`.
+
+## 15. A credit-limited stream's packets may end at fixed offsets
+
+`config/transport.rs` (`TransportConfig::stream_packet_boundary`, default
+`None`), `connection/send_buffer.rs` (`SendBuffer::poll_transmit_bounded`),
+`connection/streams/send.rs` (`Send::credit_limited`, set in
+`increase_max_data`) and `connection/streams/state.rs` (`write_stream_frames`):
+quinn fills each packet with a stream's buffered data across the
+application's writes, while quic-go sends what the application wrote, so a Go
+relay's packets end at its 32 KiB `io.Copy` boundaries. A quic-go receiver
+sends MAX_STREAM_DATA when a read crosses a quarter of its window (2 MiB of
+Hysteria's 8 MiB). When that credit limits the transfer, behind the original
+server the reads land exactly on the threshold, every credit is exactly 2 MiB
+and it leaves as the last packet of a credit-limited burst arrives. Behind
+quinn, the read overshoots the threshold by part of a packet, the next
+threshold then lies just past the end of a burst, and the credit waits for the
+first packet of the next burst: at 500 Mbit/s and 150 ms every third credit
+took one burst gap longer (231 vs 186 ms) and an original Hysteria client
+downloaded 295 Mbit/s from ferrum against 316 from the original server.
+
+With a boundary, a stream whose data was all sent when the peer last raised
+its MAX_STREAM_DATA (the peer's credit, not the congestion window or the
+application, limits it) carries no new data past a multiple of the boundary
+in one packet (the frame's length is encoded, and the GSO batch ends with that
+shorter packet). Hysteria sets 32 KiB (`xray_quic::GO_COPY_BUFFER`): 317
+Mbit/s. Not credit-limited streams keep full packets: with the boundary on
+every stream a 500 Mbit/s download cost the server 18 instead of 11.6 G
+instructions per GB, as the quic-go client acknowledged 2.4x as many packets.
+Tests: `xray-quic` `credit_limited_stream_packets_end_at_the_boundary`;
+quinn-proto's own `bounded_transmit_stops_at_each_boundary`,
+`stream_packet_boundary_ends_the_packet_data`.
+
+## 16. quic-go's initial RTT and probe timeout
+
+`config/transport.rs` (`initial_rtt` default), `connection/paths.rs`
+(`RttEstimator::pto_base`) and `connection/mod.rs` (`pto_time_and_space`,
+`MAX_PTO`): quinn starts from RFC 9002's 333 ms and its probe timeout before
+an RTT sample is three times that, so an unanswered Initial went again after
+1 s (300 ms with ferrum's 100 ms clients). quic-go (`RTTStats.PTO`) starts
+from 100 ms and probes after twice it before a sample, then doubles each
+time up to 60 s (`maxPTODuration`): Initials at 0, 200, 600, 1400, 3000 ms.
+Every Go Xray QUIC endpoint is quic-go, so the default now is its, for
+servers too (a server's first flight also goes again after 200 ms). Tests:
+`connection::paths::tests::pto_before_a_sample_is_twice_the_initial_rtt`,
+`xray-server` e2e `unanswered_initials_are_sent_again_like_go` (Go's and
+ferrum's XHTTP/3, Hysteria and MASQUE clients timed against a silent port).
+
+## 17. MTU discovery searches like quic-go's
+
+`connection/mtud.rs` (`SearchState`, `MtuDiscovery::next_probe_time`),
+`connection/timer.rs` (`Timer::MtuProbe`) and `connection/mod.rs` (the probe
+in `poll_transmit`): quinn probed at once after the handshake, one probe
+right after the other, tried a lost size three times and ended on the upper
+bound, so its packets grew to 1452 bytes where quic-go's (`mtuFinder`) stop
+at 1441 from 1280 (1439 from Chrome's 1250). The search is now quic-go's:
+a probe 5 RTTs after the search started or the last probe (a timer wakes the
+connection for it, as quic-go's send loop), halfway to the largest of the
+three smallest lost sizes kept (to the smallest after a loss), done within
+`minimum_change + 1` bytes (quic-go's `maxMTUDiff` 20). Tests:
+`connection::mtud::tests::mtu_discovery_probes_like_quic_go`,
+`mtu_discovery_waits_five_rtts_between_probes` (upstream's search tests take
+quic-go's sizes), `xray-server` e2e `hysteria_datagram_sizes_match_go`.
+
+## 18. One MTU search per path, no black hole detection
+
+`connection/mtud.rs` (`MtuDiscovery`, `Phase::Complete`), `connection/mod.rs`
+(`detect_lost_packets`), `config/transport.rs` (`MtuDiscoveryConfig`) and
+`connection/stats.rs`: quinn searched again 600 s after a search ended
+(`interval`) and, when lost packets looked like a smaller path MTU, dropped
+the MTU to `min_mtu` and searched again a minute later (`black_hole_cooldown`).
+quic-go's `mtuFinder` searches once per path and never lowers what it found,
+so neither happens: `interval`, `black_hole_cooldown`, `BlackHoleDetector`
+and `PathStats::black_holes_detected` are gone. Tests:
+`connection::mtud::tests::mtu_discovery_never_runs_again`,
+`tests::connect_never_runs_mtud_again` (upstream's black hole tests removed).
+
+## 19. quic-go's handshake idle timeout
+
+`config/transport.rs` (`handshake_idle_timeout`) and `connection/mod.rs`
+(`reset_idle_timeout`, `handshake_deadline`): quinn applies
+`max_idle_timeout` (at least 3 PTOs) during the handshake too, so a client
+dialing a black hole gave up after its idle timeout (30 s or more), and a
+server kept answering a client that sent one Initial and left for 30 s.
+quic-go uses `HandshakeIdleTimeout` (5 s by default) as the idle timeout
+until the handshake completes, without the PTO floor, and fails it twice
+that after the connection started however many packets arrive; neither side
+sends a CONNECTION_CLOSE. The idle timer now runs to the earlier of the two
+while handshaking, and to the negotiated idle timeout once established.
+Every Go Xray QUIC endpoint is quic-go and only DNS over QUIC sets its own
+(8 s), so quic-go's 5 s is the default, for servers too; `None` keeps
+quinn's behaviour. A server with `ServerShape::Nginx` fails the handshake
+once the idle timeout after the start, not twice: nginx bounds it by
+`client_header_timeout` alone, and the Hysteria listener sets 60 s, its
+default. Tests:
+`tests::server_handshake_deadline_follows_the_shape`,
+`handshake_idle_timeout_ends_an_unanswered_handshake_like_quic_go`,
+`a_server_drops_a_handshake_its_client_left_like_quic_go`,
+`handshake_ends_twice_its_idle_timeout_after_the_start_like_quic_go`,
+`handshake_idle_timeout_gives_way_to_the_idle_timeout_once_connected`,
+`xray-server` e2e `servers_drop_a_silent_handshake_like_go_or_nginx`.
+
+## 20. Packets that arrive before their keys wait for them
+
+`connection/mod.rs` (`is_undecryptable_yet`, `replay_undecryptable`,
+`handle_decode`, `MAX_UNDECRYPTABLE_PACKETS`) and `packet.rs`
+(`PartialDecode::into_owned`): quinn dropped a packet whose keys it did not
+have yet (a client's Handshake packet before the server's Initial with the
+ServerHello) and every 1-RTT packet that reached a server before the
+client's Finished, so a reordered first flight (a Hysteria client's auth
+request or first TCP request overtaking its Finished, a certificate
+datagram overtaking the ServerHello) waited for the peer's probe timeout and
+a retransmission. quic-go (`tryQueueingUndecryptablePacket`) queues up to 32
+such packets per connection until the handshake completes and handles them
+once their keys are there. Now so does quinn: during the handshake a packet
+of a space above the highest one with keys, or any 1-RTT packet (RFC 9001
+§5.7: a server must not process them before the handshake completes), is
+copied out of its receive batch and queued (at most 32, more are dropped);
+after each datagram the queue is handled again while that makes progress.
+Tests: `tests::handshake_1rtt_handling` (upstream's, which asserted the
+loss), `tests::handshake_packets_before_their_keys_are_queued`.
+
+## 21. Received datagrams own their payload
+
+`connection/datagrams.rs` (`DatagramState::received`): a DATAGRAM frame's
+payload is a slice of its packet, which is a slice of one copy of the whole
+receive batch (up to 64 KiB with GRO), while the receive budget counts only
+the payload plus 32 bytes. A peer whose datagrams nobody reads (a Hysteria
+client before auth) could hold about 1.4 KiB per 1-byte datagram of a padded
+packet, some 55 MB under the default 1.25 MB budget, and a whole batch per
+datagram past that. quic-go copies each datagram into its queue. The queued
+payload is now a copy, so the budget bounds what is held.
+Test: `tests::received_datagrams_own_their_payload`.
+
+## 22. A client's first flight may take Firefox's shape
+
+`config/transport.rs` (`ClientShape::Firefox`), `transport_parameters.rs`
+(`shaped`, `write_firefox`, `FIREFOX_*`), `endpoint.rs` (`connect`'s Initial
+destination connection ID, `firefox_initial_cid_len`), `connection/mod.rs`
+(the first Initial packet number, `populate_packet`'s SNI slicing,
+`poll_transmit`'s zero padding and datagram split, the local ACK delay, the
+connection ID queue), `connection/sni_slicing.rs`, `packet.rs`
+(`PacketNumber::unacknowledged_like_neqo`), `connection/packet_builder.rs`,
+`cid_queue.rs` (`CidQueue::with_limit`) and `connection/streams/`
+(`StreamsState::limit_peer_stream_credit`, `initial_recv_max_data`):
+ferrum's Hysteria client with the `firefox` fingerprint sends Firefox 156's
+first flight (neqo, captured from the browser over HTTP/3), where Go's
+clients send Chrome's or quic-go's (patch 7). As neqo does it: its
+transport parameters in its fixed order (`max_idle_timeout`, the windows,
+the stream limits, `max_ack_delay` 20, `active_connection_id_limit` 8,
+`initial_source_connection_id`, `version_information` with a GREASE
+version, QUIC v2 and v1, an empty `reset_stream_at` (0x1d), the draft
+`min_ack_delay` 0xff02de1a of 1 ms, `max_datagram_frame_size` 65535); an
+Initial destination connection ID of `max(8, 5 + (v & v >> 4))` bytes
+(`ConnectionId::generate_initial`); a first Initial numbered
+`(r0 & 31) + (max(r1 - 224, 0) << 5) + 1` (`randomize_first_pn`), encoded
+in the bytes `pn + 1` takes until an ACK; the ClientHello's CRYPTO data cut
+in the middle of the server name (`sni_slicing`, `find_sni`,
+`limit_chunks`): the first packet carries `len / packets` bytes, the part
+from the cut (or the end of the data) first, then the start, and nothing
+else, the rest goes in the next datagram; every datagram carrying an Initial
+is padded with zeros after its last long-header packet to the path MTU
+(`pad_initial`; a short-header packet still gets PADDING frames). Each
+advertised value is honoured: the 1 MiB `initial_max_stream_data_bidi_remote`
+and `_uni` are the credit of each stream the peer opens until it is read
+(then `stream_receive_window` applies, so the peer is not held at 1 MiB),
+the ACK delay is 20 ms, and the queue of the peer's connection IDs keeps 8
+(quinn's server issues 8 to such a client; quinn's 5 would close the
+connection with CONNECTION_ID_LIMIT_ERROR). Servers, the other shapes and
+the default (`ClientShape::Quinn`) are unchanged. Tests:
+`tests::firefox_first_flight_is_neqos`,
+`firefox_slices_a_two_packet_hello_like_neqo`,
+`firefox_peer_streams_get_more_than_their_initial_credit`,
+`firefox_first_packet_numbers_and_initial_cids_vary_like_neqo`,
+`transport_parameters::test::firefox_parameters_are_firefox_156s`,
+`connection::sni_slicing::tests`, `cid_queue::tests::a_firefox_queue_keeps_eight_ids`,
+`endpoint::firefox_tests`; `xray-quic`
+`firefox::tests::firefox_first_flight_is_firefox_160s` (decrypted like an
+observer, against a quinn server).
+
+## 23. A server shaped like nginx
+
+`config/transport.rs` (`ServerShape`, `TransportConfig::server_shape`),
+`transport_parameters.rs` (`server_shaped`, `write_nginx`): a server with
+`ServerShape::Nginx` advertises nginx 1.30's transport parameters (captured
+2026-11-02 from nginx 1.30.6 with OpenSSL 3.0.13 QUIC): its order
+(initial_max_data, streams_uni, streams_bidi, the three stream data limits,
+max_idle_timeout, max_udp_payload_size 65527, active_connection_id_limit
+2, max_ack_delay, ack_delay_exponent, the connection IDs, the stateless
+reset token), with no GREASE parameter, `grease_quic_bit` or
+`min_ack_delay`; `max_datagram_frame_size` comes last when datagrams are on
+(nginx has none; Hysteria's UDP needs it). The values not listed stay the
+transport config's; the Hysteria listener sets nginx's defaults (patch 33).
+quinn's own server shape is unchanged.
+Test: `transport_parameters::test::nginx_server_parameters_follow_nginx`.
+
+## 24. An nginx-shaped server sends no 0.5-RTT data and no ECN
+
+`connection/mod.rs` (`nginx_server`, `space_can_send`, the transmit's
+`ecn`, `on_packet_authenticated`): a server with `ServerShape::Nginx`
+sends nothing in the 1-RTT space before the client's Finished (nginx 1.30
+sends no 0.5-RTT data; quinn sent NEW_CONNECTION_ID and HTTP/3 control
+streams with the handshake flight), never marks its packets ECT(0) and
+ignores the client's ECN marks, so its ACKs carry no ECN counts (nginx
+neither reads nor sets ECN: captured 2026-11-03, every nginx datagram
+Not-ECT, a quinn server's all ECT(0)). Without ECN feedback the client
+stops marking, as with nginx. A long-header packet under 64 bytes gets its
+payload length in one byte (`packet.rs` `PartialEncode::shorten_length`,
+called from `packet_builder.rs`), as nginx writes it; quinn reserves two:
+its ACK-only Initial was 52 bytes to nginx's 51. Other shapes are
+unchanged. Tests: `tests::nginx_server_sends_no_half_rtt_data_and_no_ecn`,
+`tests::nginx_server_writes_small_lengths_in_one_byte`.
+`connection/sni_slicing.rs` is `pub(crate)` so that
+`tests::firefox_slices_a_two_packet_hello_like_neqo` checks the cut with
+it wherever the hello's (varying) extension order puts the name.
+
+## 25. An nginx-shaped endpoint answers packets of no connection like nginx
+
+`config/mod.rs` (`EndpointConfig::nginx_stateless`), `endpoint.rs`
+(`handle`'s version negotiation, `stateless_reset`, `nginx_reset_len`,
+`NginxResetFilter`): an endpoint with `nginx_stateless` answers as nginx
+1.30 does (`ngx_quic_negotiate_version`, `ngx_quic_send_stateless_reset`,
+`ngx_quic_stateless_reset_filter`; the same in nginx 1.30.0 and the
+stable-1.30 branch). Its Version Negotiation packet starts with `0xc0` and
+lists the supported versions alone, for a datagram of any size (quinn:
+`0xc0` with 6 random bits, the GREASE version `0x0a1a2a3a` first, and only
+for a datagram of 1200 bytes or more, RFC 9000 §5.2.2). A stateless reset
+answers a datagram of more than 41 bytes; it is one byte smaller up to 43
+bytes, else `43 + rand16 % (min(len, 1200) - 43)` bytes (quinn: from 22
+bytes, one byte smaller up to 42, else 41 bytes to two under the datagram).
+A client address and port gets at most one reset a wall-clock second: as
+nginx's filter, each second draws a new salt and clears a 64 KiB map, three
+salted hashes of the address each set a bit of it, and an address whose
+three bits were all set already gets none (quinn has no limit per address,
+only the endpoint's `min_reset_interval`, which ferrum sets to zero). The
+filter is checked after the 41-byte minimum, as nginx's. Its map is one for
+the process, as nginx's is one for a worker, so it stays 64 KiB whatever
+the number of endpoints; the hash is SipHash of the `SocketAddr` (nginx:
+SHA-1 of the `sockaddr`). The token stays quinn's (HMAC of the reset key),
+the first byte `01` and 6 random bits, as nginx's. ferrum also sets
+`supported_versions` to v1 on such an endpoint (nginx speaks v1 alone;
+`grease_quic_bit` is off on every ferrum server endpoint, see 32). Other
+endpoints are unchanged. Tests: `tests::nginx_version_negotiation`,
+`tests::nginx_stateless_reset_sizes`, `endpoint::nginx_tests`; `xray-quic`
+`tests::an_nginx_shaped_server_answers_probes_like_nginx`,
+`tests::an_nginx_shaped_server_resets_an_address_once_a_second`.
+
+## 26. An nginx-shaped server keeps the client's connection ID
+
+`connection/mod.rs` (`Frame::NewConnectionId`): quinn's server switches to
+the client's next connection ID as soon as the client's first
+NEW_CONNECTION_ID arrives, and retires the Initial one with
+RETIRE_CONNECTION_ID (upstream: "to enable clientside stateless resets").
+To a client with a non-empty source connection ID (Firefox and ferrum's
+`firefox` fingerprint, 3 bytes; Go's and ferrum's quic-go shape under
+`disableChromeParrot`, 4 bytes) that showed from the first 1-RTT packet on:
+captured 2026-11-03, Firefox's Initial ID was `2e75da`, an nginx-shaped
+ferrum sent all 440 of its short-header packets to the client's next ID
+`af705a`, the first one with RETIRE_CONNECTION_ID(0), and Firefox answered
+with another NEW_CONNECTION_ID; nginx 1.30 sent all 113 to the Initial ID
+and retired nothing. A server with `ServerShape::Nginx` now keeps the
+client's Initial source connection ID, as nginx does
+(`ngx_quic_handle_new_connection_id_frame` only stores a new ID): it
+changes it only when the client's `retire_prior_to` retires it
+(`CidQueue::insert`, with RETIRE_CONNECTION_ID; nginx
+`ngx_quic_retire_client_id`) or on a migration to a new path (nginx
+`ngx_quic_set_path`), both unchanged. The cost: the Initial ID has no
+stateless reset token, so until such a switch the server recognises no
+stateless reset from the client and keeps the connection until its idle
+timeout, as nginx (`ngx_quic_handle_stateless_reset` skips sequence 0).
+(Go's quic-go clients send no stateless resets: Xray sets no
+`StatelessResetKey` on a client's transport.) Chrome-parroting clients, the
+default in Go and ferrum, use an empty connection ID and send no
+NEW_CONNECTION_ID, so nothing changes for them. Other shapes are
+unchanged. Tests: `tests::nginx_server_keeps_the_client_initial_cid` (both
+shapes; quinn, quic-go and Firefox clients),
+`tests::nginx_server_switches_when_the_client_retires_its_initial_cid`,
+`tests::nginx_server_switches_when_the_client_migrates`.
+
+## 27. A Firefox client marks ECN like neqo
+
+`connection/neqo_ecn.rs` (`NeqoEcn`), `connection/paths.rs`
+(`PathData::neqo_ecn`), `connection/mod.rs` (`marks_ect0`,
+`poll_transmit`'s batch size and `ecn`, `on_ack_received`,
+`detect_lost_packets`, `HANDSHAKE_DONE`), `connection/spaces.rs`
+(`SentPacket::ect0`), `connection/packet_builder.rs`: a client with
+`ClientShape::Firefox` marks its datagrams as neqo's ECN validation does
+(`neqo-transport` `ecn.rs`, started at `set_confirmed`): Not-ECT until the
+server's HANDSHAKE_DONE (its Initials, Handshake packets and first 1-RTT
+packets), ECT(0) on the next 10 datagrams (a GSO batch ends at the tenth),
+then Not-ECT until an ACK that raises the largest acknowledged packet is
+validated. An ACK without ECN counts, with fewer new ECT(0) and CE marks
+than the marked packets it newly acknowledges, or with new ECT(1) marks
+stops the marks for good; any other makes the path capable, and every
+datagram after is ECT(0), each such ACK validated the same way (new CE
+marks are a congestion event). Three marked packets lost before one is
+acknowledged also end the test. Captured 2026-11-03 from Firefox 159
+(`network.http.http3.ecn_mark` and `ecn_report` on by default): to nginx
+and to an nginx-shaped server, 10 ECT(0) datagrams right after
+HANDSHAKE_DONE and none before or after; to quinn's server, which reports
+the counts, those 10, 14 to 22 Not-ECT, then ECT(0) to the end. quinn marked
+every datagram from the first Initial and stops at the first ACK without
+counts, so this client's Initials were ECT(0) where Firefox's are Not-ECT
+(the other shapes now mark from the first 1-RTT datagram, see 31).
+A separate patch: patch 22 shapes the first flight, this the whole
+connection, as patch 24 did for the nginx server's ECN. Other shapes and
+servers are unchanged. Tests: `tests::firefox_client_marks_ecn_like_neqo`
+(every client datagram's codepoint, with `Pair::client_ecn`),
+`connection::neqo_ecn::tests`.
+
+## 28. The spin bit follows the shape
+
+`connection/mod.rs` (`Connection::new`: `spin_enabled`, `spin_zero`),
+`connection/packet_builder.rs` (the short header's spin bit): quinn runs
+the latency spin bit (RFC 9000 §17.4) on 7 of 8 connections and writes a
+random bit on the rest; the bit is outside header protection. Only quinn's
+own client shape keeps that. Every server, and a client with
+`ClientShape::QuicGo` or `ClientShape::Chrome`, always send 0, as nginx 1.30
+(`ngx_quic_init_packet` sets only the fixed and key phase bits) and
+apernet/quic-go (`AppendShortHeader`) do; a client with
+`ClientShape::Firefox` sends a random bit in each packet, as Firefox 159 did
+in the 2026-11-03 captures (its client bit changed on 79 of 137 packets).
+Before this, the nginx-shaped server echoed a spinning client's bit and
+randomized its own on 1 of 8 connections: on the fleet's captures 161 to
+240 of about 430 server packets had the bit set against a real Firefox,
+where nginx had 0 of 109; a quinn-shaped server (Hysteria without a
+profile, where Go's is quic-go) spun the same way. Tests:
+`tests::spin_bit_follows_the_shape` (both server shapes).
+
+## 29. A client endpoint answers no packet of an unknown connection
+
+`endpoint.rs` (`stateless_reset`): an endpoint with no server config sends
+no stateless reset, for a short-header packet of an unknown connection ID
+or for an Initial (quinn's client answered both). That is apernet/quic-go's
+transport without a `StatelessResetKey`, which Go Xray's QUIC clients use,
+and what Firefox and Chrome do; such an endpoint already dropped packets of
+an unsupported version. A forged packet to a ferrum client's port drew a
+41 to 98-byte reply within milliseconds where those clients stay silent.
+Endpoints with a server config are unchanged. Tests:
+`tests::client_endpoint_answers_no_unknown_packet`.
+
+## 30. An nginx-shaped server sends exactly 3x before validation
+
+`connection/mod.rs` (`poll_transmit`, before a new datagram): to an address
+it has not validated, a server with `ServerShape::Nginx` cuts its next
+datagram to what is left of three times the bytes received, and does not
+start an Initial in less than 1200 bytes, nor any packet in less than
+`MIN_PACKET_SPACE` plus the tag, as `ngx_quic_path_limit` caps each write.
+It also counts the client's first Initial with its AEAD tag, as nginx counts
+the whole datagram (quinn counted the opened payload, 16 bytes less).
+quinn starts a full datagram while 1 byte of the budget is left
+(quinn-rs/quinn#1082). To one 1252-byte Initial (Firefox with x25519 only)
+nginx 1.31 sent 1200, 1200, 1200 and 156 bytes, 3756 in all, then the rest
+after the client's next datagram; the fleet on c28edb45 sent 1200, 1200,
+1200 and about 441, 4041 bytes (RFC 9000 §8.1 allows 3756). To a 1200-byte
+Initial both send 3600. Tests:
+`tests::nginx_server_sends_exactly_three_times_to_an_unvalidated_address`.
+
+## 31. Long-header packets are Not-ECT
+
+`connection/mod.rs` (`marks_ect0`, `poll_transmit`'s batch, `on_ack_received`),
+`connection/packet_builder.rs` (`SentPacket::ect0`): quinn marked every
+datagram ECT(0) from the client's first Initial and the server's first
+flight on. apernet/quic-go marks no datagram that carries an Initial,
+Handshake or 0-RTT packet (`sentPacketHandler.ECNMode(isShortHeaderPacket)`,
+called with `IsOnlyShortHeaderPacket()` for coalesced datagrams) and runs
+its ECN test on the 1-RTT packets only (`ackhandler/ecn.go`). Now a datagram
+whose first packet has a long header (long-header packets come before a
+datagram's short one) is Not-ECT for every client and server shape; a GSO
+batch of such datagrams ends before a marked 1-RTT one. quinn's own ECN
+validation counts only the packets it marked (RFC 9000 13.4.2.1), and an ACK
+newly acknowledging none of them neither validates nor fails it (an Initial
+ACK from quic-go carries no counts when the Initials were Not-ECT, which had
+turned ECN off for the connection). The Firefox shape (27) and the
+nginx-shaped server (24) were already Not-ECT there. Tests:
+`tests::firefox_client_marks_ecn_like_neqo` (the other client shapes),
+`tests::nginx_server_sends_no_half_rtt_data_and_no_ecn` (quinn's server).
+
+## 32. The fixed bit is never greased
+
+`connection/packet_builder.rs`: quinn cleared the fixed bit on about half of
+its packets once the peer advertised `grease_quic_bit` (RFC 9287). quic-go
+neither advertises nor greases it and drops packets without it, Chrome does
+not grease it and Firefox does not advertise it (patch 22), so ferrum's
+quic-go, Chrome and Firefox client shapes greased toward any quinn-shaped
+peer that offered it, and every quinn-shaped server toward a client that
+offered it. No endpoint clears the bit now; `EndpointConfig::grease_quic_bit`
+still decides what an endpoint advertises and accepts (ferrum's servers set
+it off, `xray-quic` `server_endpoint_config`). Tests:
+`tests::spin_bit_follows_the_shape` (no short-header packet without the
+fixed bit, with quinn's endpoints offering it).
+
+## 33. Limits held at the advertised ones until the application raises them
+
+`config/transport.rs` (`raised_stream_receive_window`), `connection/mod.rs`
+(`Connection::new`, `set_receive_window`), `connection/streams/state.rs`
+(`raise_stream_receive_window`). The transport parameters are fixed at the
+handshake, before a Hysteria client authenticates, so an nginx-shaped server
+must advertise nginx 1.30's defaults (captured 2026-11-04 from nginx 1.30.6,
+`listen ... quic` and nothing else: 64 KiB per stream, 131 x 64 KiB per
+connection, 128 bidirectional and 3 unidirectional streams, 75 s idle),
+which would cap each upload at 64 KiB per round trip. With
+`raised_stream_receive_window` set, `stream_receive_window` is each
+stream's credit and window and neither window auto-tunes, as nginx's stay;
+the first `Connection::set_receive_window` (the listener calls it after
+auth, with `set_max_concurrent_bi_streams`) makes the raised value the
+stream window, keeps the advertised credit for each new peer stream (patch
+22's `limit_peer_stream_credit`: the window applies once the stream is read,
+so a new stream's first round trip still carries at most 64 KiB) and turns
+auto-tuning on up to the configured ceilings. Tests:
+`tests::held_stream_window_grows_only_once_raised`,
+`transport_parameters::test::nginx_default_limits_encode_like_the_capture`
+(byte for byte the captured parameters up to the connection IDs).
+
+## 34. A freed peer stream's receive state is dropped, not parked
+
+`connection/streams/state.rs` (`insert`, `stream_recv_freed`): upstream
+recycles a freed stream's `Recv`, with its assembler's heap capacity, into
+`free_recv`, and the credit the freed stream returns pops it at once into
+the slot of the next stream ID the peer may open. Those slots exist up
+front, one per `max_concurrent_bidi_streams` (1024 on a Hysteria server), so
+a connection that had carried a thousand streams kept a thousand `Recv`s
+parked in unopened slots for as long as it lived: about 0.4 MB per
+connection with small requests, more once its streams had buffered bursts
+or slow uploads. quic-go frees its streams. On the RU bridges, where nearly
+all traffic is long-lived Hysteria connections, the core grew about 9 MB a
+minute after a restart at a steady load and settled near 1.8 GB. A peer's
+stream now starts with an empty slot and gets a fresh `Recv` when it opens,
+from `initial_recv_max_data`, so §22's credit still applies; only our own
+streams reuse freed ones, at most as many as were open at once. Tests:
+`connection::streams::state::tests::freed_peer_streams_leave_no_recv_in_unopened_slots`,
+`reset_and_stopped_peer_streams_leave_no_recv`,
+`own_streams_reuse_at_most_their_peak`.
+
+## 35. The peer's stream entries are made when it opens a stream
+
+`connection/streams/state.rs` (`new`, `ensure_remote_streams`,
+`materialize_remote`, called from `validate_receive_id` and
+`received_stop_sending`): upstream put a `send` and a `recv` map entry in
+place for every stream the peer may open, up front and again for each one the
+freed streams give back. A Hysteria server allows 1024 (Go's
+`MaxIncomingStreams`), so each connection carried two 2048-bucket maps, about
+86 KB, even while idle. The entries of a peer's stream, and of every lower one
+it opens implicitly, are now made when a STREAM, RESET_STREAM,
+MAX_STREAM_DATA or STOP_SENDING frame first names it, or when the application
+first reads, writes, stops or resets it, as quic-go creates its streams. The
+limits and the frames and calls on unopened streams behave as before.
+Tests: `connection::streams::state::tests::peer_stream_entries_are_made_when_named`,
+`remote_stream_capacity`.
+
+## 36. Per-connection buffers give back what a burst grew
+
+`connection/mod.rs` (`poll_transmit`, `release_idle_congestion_list`) and
+`connection/streams/state.rs` (`stream_freed`, `shrink_stream_map`): buffers
+that live as long as the connection kept the capacity of their largest use.
+Hysteria clients keep one connection for hours, so a bridge's connections
+ratcheted up to their peaks.
+
+- The transmit buffer: quinn keeps one `Vec` per connection
+  (`State::send_buffer`), clears it and passes it to every `poll_transmit`,
+  which reserved `max_datagrams * segment_size` bytes *past the bytes already
+  written* once a batch outgrew the capacity. `reserve`'s doubling then left
+  11 segments after the first GSO batch and 19 (~27 KB) after the MTU search
+  raised the segment size, instead of the 10 a batch can hold (14.5 KB at
+  1452 bytes). It now reserves exactly one batch.
+- §14's acked/lost lists (16 bytes per packet): one that a large ACK or loss
+  burst grew shrinks to 64 entries when a packet is sent (an idle server's
+  ACKs of the client's keepalives included) after no ack-eliciting packet
+  went out for 1 s (`IDLE_RELEASE`, `release_idle_congestion_list` in
+  `packet_builder.rs`). Bursts closer together reuse the lists: shrinking
+  them after every large ACK cost two allocations each time.
+- The `send` and `recv` stream maps keep the buckets of the most streams
+  ever open at once (§35 made them start empty): 1000 concurrent streams
+  left two 2048-bucket maps, ~86 KB. A map at most a quarter full now shrinks
+  to twice its entries when a stream is freed, down to 32.
+
+The `xray-quic` BBR sampler's packet queue (`bbr/sampler.rs`,
+`PacketNumberIndexedQueue::release_if_idle`) holds 96 bytes per packet in
+flight and kept 96 KiB after a burst of 50 streams and 192 KiB after one
+download at 9 MB/s over 80 ms RTT; empty, it shrinks to 32 entries on the
+same 1 s idle rule, so request/response bursts do not reallocate it. A
+memory audit (12 Hysteria connections kept open through streams, bursts,
+downloads, uploads, UDP sessions and idle time; RTT 80 ms, 10 MB/s per
+client) measured 256 KB of server heap kept per open connection before and
+57 KB after; downloads ran at 8.6-9.0 MB/s either way. Tests:
+`tests::transmit_buffer_holds_one_batch`,
+`connection::congestion_list_tests::congestion_list_is_given_back_only_when_idle`,
+`connection::streams::state::tests::stream_maps_give_back_a_burst`,
+`xray-quic` `bbr::sampler::tests::indexed_queue_is_given_back_only_when_idle`.
+
+## 37. `send_streams` counts a peer's stream only from `accept`
+
+`connection/streams/mod.rs` (`accept`), `connection/streams/state.rs`
+(`stream_freed`): a peer's bidirectional stream joins `send_streams` when the
+application accepts it, but leaves it when its send half is freed. §2 resets
+a stream at once on STOP_SENDING, so a peer that opened a stream with
+STOP_SENDING (or stopped one not yet accepted) had its send half freed
+before `accept`: the counter went below 0, a panic in debug builds and a
+wrap to `usize::MAX` in release. Now `accept` counts the stream only if its
+send half still exists and `stream_freed` uncounts only streams that are
+ours or already accepted. Test: `tests::stop_opens_bidi`.
+
+## 38. Chrome Initials split and shuffle the ClientHello
+
+`connection/chrome_initial.rs`, `connection/chrome_chaos.rs`,
+`connection/mod.rs` (`populate_packet`) and `connection/packet_builder.rs`
+(`finish`): `ClientShape::Chrome` uses the Initial layout of the pinned Go
+fork, in addition to patch 7's headers and transport parameters. Source:
+apernet/quic-go a10df75c260c (Xray's go.mod pin), `packet_packer_chaos.go`
+(`chromeCryptoSplit`, `appendChaosProtectedPayload`) and `packet_packer.go`
+(`noCoalescing`). Go ports Google QUICHE's
+[`QuicChaosProtector`](https://github.com/google/quiche/blob/417bcfe3af25a4be858e8c3bd2a9d7cb36e44a53/quiche/quic/core/quic_chaos_protector.cc)
+and [`MaybeBuildMultiPacketChaosProtectedInitialPacket`](https://github.com/google/quiche/blob/417bcfe3af25a4be858e8c3bd2a9d7cb36e44a53/quiche/quic/core/quic_packet_creator.cc).
+quinn's CRYPTO writer otherwise sends consecutive ranges.
+
+For a multi-packet hello the first Initial carries a 55-86-byte head and
+the tail, sized from the minimum packet count to leave room for chaos;
+following Initials carry the middle through the normal CRYPTO writer. Like
+Go's `noCoalescing`, each client Initial (ACK-only too) occupies its own
+padded datagram, including when 0-RTT data is queued. Not ported: Go also
+never coalesces Handshake with 1-RTT packets and splits the Handshake ACK
+from the Finished (`splitAckFromCrypto`). Immediately before encryption, a packet with CRYPTO
+and one positive padding run gets 2-10 random split attempts, 2-10 PING
+frames (limited by available padding), random padding runs, and a
+Fisher-Yates shuffle. ACK slots and their exact encoding are retained. The
+extra headers and PING consume only padding: packet size, CRYPTO bytes and
+offsets, and ACK/loss records are preserved. Frame statistics count the
+additional wire frames. Retransmitted ranges are randomized again, and a
+Retry starts from the complete saved hello. Packets without spare padding
+or with other frame types fall back unchanged. Only Chrome clients use
+this; servers, Quinn, QuicGo and Firefox keep their existing layouts. The
+existing `disableChromeParrot` setting disables it.
+
+Tests: `connection::chrome_chaos::tests` (many seeds, varint boundaries,
+ACK/ECN and transactional fallback), `connection::chrome_initial::tests`,
+`tests::chrome` (decrypted one/two-packet flights, frame statistics, loss,
+Retry, 0-RTT, the lone Initial ACK and other client shapes), and `xray-quic`
+`chrome_initial_chaos` (Ferrum's real hybrid ClientHello over a UDP relay,
+including a hello of more than two packets and an application round trip).
+
+## 39. Historical Chrome 120 and Firefox 148 client transport parameters
+
+`ClientShape::Chrome120` and `Firefox148` keep their family's Initial framing,
+connection IDs, packet numbers, padding, coalescing and ECN behavior. Family
+checks use `is_chrome()` / `is_firefox()` so the historical forms do not fall
+back to Quinn's defaults.
+
+Chrome 120 writes draft version-information ID `0xff73db` rather than `0x11`,
+and `0x4752` with a four-byte value of 1 rather than `0x3128 = ORIG`. The 13
+transport parameters remain shuffled. Firefox 148 omits `reset_stream_at`
+and QUIC v2 from version_information, retaining the fixed order and draft
+min_ack_delay. Other parameters and modern profiles are unchanged.
+
+Sources: stable Chrome 120.0.6099.224 and Firefox 148.0 release (Linux,
+BuildID 20260216153405), captured 2026-11-16 with browser updates disabled;
+TLS fixtures `chrome-120-quic.json` and `firefox-148-quic.json` in xray-tls.
+Tests cover historical TP values/order and both families' decrypted Initial
+flights; xray-quic tests cover hello-to-shape mapping and endpoint creation.
+
+## 40. The advertised ACK delay and exponent are kept
+
+`config/transport.rs` (`TransportConfig::local_ack_delay`),
+`transport_parameters.rs` (`TransportParameters::new`), `connection/mod.rs`
+(`Connection::new`'s `ack_frequency`, `try_populate_acks`): quinn advertised
+`max_ack_delay` 25 ms and `ack_delay_exponent` 3 (by omitting them, or, for
+the shapes that write them, as the client shape's values) and always encoded
+its ACK delay with exponent 3. With `local_ack_delay` set to a delay and an
+exponent, the transport parameters carry them, the connection's own ACK
+timer uses the delay, and every ACK frame's delay field is encoded with the
+exponent, so a peer decoding it with the advertised exponent reads the
+real delay. A Hysteria server whose masquerade is an `https` upstream with
+HTTP/3 advertises the upstream's (`xray-transport-hysteria`
+`upstream_shape`); without it nothing changes. Test:
+`tests::local_ack_delay_is_advertised_and_kept`.
+
+## Running the tests
+
+ferrum's CI does not run this crate's tests. Run them here:
+`cargo test -p quinn-proto --lib` (359 tests). Upstream tests whose expectations the
+patches change are adjusted, with a comment naming the patch:
+`stop_stream`, `stop_before_finish` and `stop_opens_bidi` (§2: the stream
+is reset and freed, so a later write fails with `ClosedStream`),
+`data_blocked_not_sent_for_local_send_window` (§1: past the send window the
+stream still takes its 16 KiB).

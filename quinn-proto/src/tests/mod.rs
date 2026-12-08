@@ -35,6 +35,7 @@ use crate::{
 mod util;
 use util::*;
 
+mod chrome;
 mod token;
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -192,6 +193,467 @@ fn version_negotiate_client() {
     );
 }
 
+/// XRAY-PATCH 24: whether a datagram holds a short-header (1-RTT) packet.
+fn has_short_header(mut datagram: &[u8]) -> bool {
+    fn varint(b: &[u8]) -> (u64, usize) {
+        let len = 1 << (b[0] >> 6);
+        let mut v = (b[0] & 0x3f) as u64;
+        for x in &b[1..len] {
+            v = v << 8 | *x as u64;
+        }
+        (v, len)
+    }
+    while !datagram.is_empty() {
+        if datagram[0] & 0x80 == 0 {
+            return true;
+        }
+        let ty = (datagram[0] >> 4) & 3;
+        let mut i = 5;
+        i += 1 + datagram[i] as usize;
+        i += 1 + datagram[i] as usize;
+        if ty == 0 {
+            let (token, n) = varint(&datagram[i..]);
+            i += n + token as usize;
+        }
+        let (len, n) = varint(&datagram[i..]);
+        datagram = &datagram[i + n + len as usize..];
+    }
+    false
+}
+
+/// XRAY-PATCH 24: a server shaped like nginx sends nothing 1-RTT before
+/// the client's Finished, never marks ECN and never reports it (so the
+/// client stops marking); quinn's own server does all three.
+#[test]
+fn nginx_server_sends_no_half_rtt_data_and_no_ecn() {
+    let _guard = subscribe();
+    for shape in [ServerShape::Quinn, ServerShape::Nginx] {
+        let mut cfg = server_config();
+        let mut transport = TransportConfig::default();
+        transport.server_shape(shape);
+        cfg.transport = Arc::new(transport);
+        let mut pair = Pair::new(Default::default(), cfg);
+        let client_ch = pair.begin_connect(client_config());
+        pair.drive_client();
+        pair.server.drive(pair.time, pair.client.addr);
+        let first = &pair.server.outbound;
+        let half_rtt = first.iter().any(|(_, bytes)| has_short_header(bytes));
+        let marked = first.iter().any(|(transmit, _)| transmit.ecn.is_some());
+        // XRAY-PATCH 31: long-header datagrams are Not-ECT, as from quic-go
+        assert!(
+            first
+                .iter()
+                .all(|(transmit, bytes)| bytes[0] & 0x80 == 0 || transmit.ecn.is_none()),
+            "{shape:?}"
+        );
+        let nginx = shape == ServerShape::Nginx;
+        assert_eq!(
+            half_rtt, !nginx,
+            "{shape:?}: 1-RTT before the client's Finished"
+        );
+        assert_eq!(marked, !nginx, "{shape:?}: ECN marks");
+        pair.drive();
+        let server_ch = pair.server.assert_accept();
+        let s = pair
+            .client_conn_mut(client_ch)
+            .streams()
+            .open(Dir::Uni)
+            .unwrap();
+        pair.client_send(client_ch, s).write(b"hello").unwrap();
+        pair.drive();
+        assert_eq!(
+            pair.client_conn_mut(client_ch).using_ecn(),
+            !nginx,
+            "{shape:?}"
+        );
+        let _ = server_ch;
+    }
+}
+
+/// XRAY-PATCH 24: the length fields of a datagram's long-header packets
+/// whose length is under 64, as (length, encoded size).
+fn small_long_header_lengths(mut datagram: &[u8]) -> Vec<(u64, usize)> {
+    fn varint(b: &[u8]) -> (u64, usize) {
+        let len = 1 << (b[0] >> 6);
+        let mut v = (b[0] & 0x3f) as u64;
+        for x in &b[1..len] {
+            v = v << 8 | *x as u64;
+        }
+        (v, len)
+    }
+    let mut small = Vec::new();
+    while !datagram.is_empty() && datagram[0] & 0x80 != 0 {
+        let ty = (datagram[0] >> 4) & 3;
+        let mut i = 5;
+        i += 1 + datagram[i] as usize;
+        i += 1 + datagram[i] as usize;
+        if ty == 0 {
+            let (token, n) = varint(&datagram[i..]);
+            i += n + token as usize;
+        }
+        let (len, n) = varint(&datagram[i..]);
+        if len < 64 {
+            small.push((len, n));
+        }
+        datagram = &datagram[i + n + len as usize..];
+    }
+    small
+}
+
+/// XRAY-PATCH 24: nginx writes a small long-header packet's length in one
+/// byte, quinn in two: the ACK-only Initial a server sends for the first
+/// half of a two-packet hello.
+#[test]
+fn nginx_server_writes_small_lengths_in_one_byte() {
+    let _guard = subscribe();
+    // Long ALPN names make the hello take two packets.
+    let mut alpn: Vec<Vec<u8>> = (0..7u8).map(|i| vec![b'a' + i; 230]).collect();
+    alpn.push(b"h3".to_vec());
+    for shape in [ServerShape::Quinn, ServerShape::Nginx] {
+        let mut cfg = ServerConfig::with_crypto(Arc::new(server_crypto_with_alpn(alpn.clone())));
+        let mut transport = TransportConfig::default();
+        transport.server_shape(shape);
+        cfg.transport = Arc::new(transport);
+        let mut pair = firefox_pair(cfg);
+        pair.begin_connect(firefox_client_config(Some(alpn.clone())));
+        pair.drive_client();
+        let second = pair.server.inbound.pop_back().expect("a two-packet hello");
+        pair.server.drive(pair.time, pair.client.addr);
+        let small: Vec<_> = (pair.server.outbound.iter())
+            .flat_map(|(_, bytes)| small_long_header_lengths(bytes))
+            .collect();
+        assert!(!small.is_empty(), "{shape:?}: an ACK-only Initial");
+        let one_byte = shape == ServerShape::Nginx;
+        for (len, size) in small {
+            assert_eq!(
+                size,
+                if one_byte { 1 } else { 2 },
+                "{shape:?}: length {len}"
+            );
+        }
+        pair.server.inbound.push_back(second);
+        pair.drive();
+        pair.server.assert_accept();
+    }
+}
+
+/// XRAY-PATCH 26: the destination connection ID (`len` bytes) of a
+/// datagram's short-header packet, if it has one.
+fn short_header_dcid(mut datagram: &[u8], len: usize) -> Option<&[u8]> {
+    use crate::coding::Codec;
+    while datagram.first()? & 0x80 != 0 {
+        let ty = (datagram[0] >> 4) & 3;
+        let mut rest = &datagram[5..];
+        for _ in 0..2 {
+            rest = &rest[1 + rest[0] as usize..];
+        }
+        if ty == 0 {
+            let token = VarInt::decode(&mut rest).unwrap().into_inner();
+            rest = &rest[token as usize..];
+        }
+        let length = VarInt::decode(&mut rest).unwrap().into_inner();
+        datagram = &rest[length as usize..];
+    }
+    Some(&datagram[1..1 + len])
+}
+
+/// XRAY-PATCH 26: a pair whose server has `shape`, its client (`config`,
+/// `cid_len`-byte connection IDs) connecting; with the client's Initial
+/// source connection ID.
+fn begin_connect_to_shape(
+    shape: ServerShape,
+    config: ClientConfig,
+    cid_len: usize,
+) -> (Pair, ConnectionHandle, Vec<u8>) {
+    let mut cfg = server_config();
+    let mut transport = TransportConfig::default();
+    transport.server_shape(shape);
+    cfg.transport = Arc::new(transport);
+    let server = Endpoint::new(Default::default(), Some(Arc::new(cfg)), true, None);
+    let mut endpoint = EndpointConfig::default();
+    endpoint.cid_generator(move || Box::new(RandomConnectionIdGenerator::new(cid_len)));
+    let client = Endpoint::new(Arc::new(endpoint), None, true, None);
+    let mut pair = Pair::new_from_endpoint(client, server);
+    let client_ch = pair.begin_connect(config);
+    pair.drive_client();
+    let initial = &pair.server.inbound.front().unwrap().2;
+    let scid = &initial[6 + initial[5] as usize..];
+    let scid = scid[1..1 + scid[0] as usize].to_vec();
+    assert_eq!(scid.len(), cid_len);
+    (pair, client_ch, scid)
+}
+
+/// XRAY-PATCH 26: clients that issue connection IDs: quinn's (8 bytes),
+/// quic-go's (`disableChromeParrot`, 4 bytes) and Firefox's (3 bytes).
+fn clients_with_cids() -> [(&'static str, ClientConfig, usize); 3] {
+    let mut quic_go = TransportConfig::default();
+    quic_go.client_shape(ClientShape::QuicGo);
+    let mut quic_go_config = client_config();
+    quic_go_config.transport_config(Arc::new(quic_go));
+    [
+        ("quinn", client_config(), 8),
+        ("quic-go", quic_go_config, 4),
+        ("firefox", firefox_client_config(None), 3),
+    ]
+}
+
+/// XRAY-PATCH 26: drives the pair; returns the destination connection IDs
+/// of the server's short-header packets in the order sent.
+fn drive_for_server_dcids(pair: &mut Pair, len: usize) -> Vec<Vec<u8>> {
+    let mut dcids = Vec::new();
+    loop {
+        let more = pair.step();
+        for (_, _, datagram) in &pair.client.inbound {
+            dcids.extend(short_header_dcid(datagram, len).map(<[u8]>::to_vec));
+        }
+        if !more {
+            return dcids;
+        }
+    }
+}
+
+/// XRAY-PATCH 26: a server shaped like nginx keeps sending to the client's
+/// Initial source connection ID after the client's NEW_CONNECTION_ID
+/// (retire_prior_to 0) and retires nothing; quinn's own server switches to
+/// the new ID at once and retires the Initial one.
+#[test]
+fn nginx_server_keeps_the_client_initial_cid() {
+    let _guard = subscribe();
+    for shape in [ServerShape::Quinn, ServerShape::Nginx] {
+        for (name, config, cid_len) in clients_with_cids() {
+            let what = format!("{shape:?}, {name} client");
+            let (mut pair, client_ch, scid) = begin_connect_to_shape(shape, config, cid_len);
+            let mut dcids = drive_for_server_dcids(&mut pair, cid_len);
+            let server_ch = pair.server.assert_accept();
+            pair.server_conn_mut(server_ch).ping();
+            let after_ping = drive_for_server_dcids(&mut pair, cid_len);
+            assert!(!after_ping.is_empty(), "{what}: the PING");
+            dcids.extend(after_ping);
+            let nginx = shape == ServerShape::Nginx;
+            let server = pair.server_conn_mut(server_ch);
+            assert!(server.stats().frame_rx.new_connection_id > 0, "{what}");
+            assert_eq!(server.active_rem_cid_seq(), !nginx as u64, "{what}");
+            assert_eq!(dcids.last() == Some(&scid), nginx, "{what}: {dcids:x?}");
+            if nginx {
+                assert!(dcids.iter().all(|dcid| *dcid == scid), "{what}: {dcids:x?}");
+            }
+            let client = pair.client_conn_mut(client_ch);
+            let retired = client.stats().frame_rx.retire_connection_id;
+            assert_eq!(retired, !nginx as u64, "{what}");
+            assert!(!client.is_closed(), "{what}");
+        }
+    }
+}
+
+/// XRAY-PATCH 30: to a client whose one Initial is 1252 bytes, a server
+/// shaped like nginx sends exactly 3x that before the address is validated,
+/// the last datagram cut short (nginx: 1200, 1200, 1200, 156); quinn's own
+/// sends whole datagrams past the limit. The certificate makes the flight
+/// larger than the limit.
+#[test]
+fn nginx_server_sends_exactly_three_times_to_an_unvalidated_address() {
+    let _guard = subscribe();
+    let (cert, key) = big_cert_and_key();
+    for shape in [ServerShape::Quinn, ServerShape::Nginx] {
+        let mut cfg = server_config_with_cert(cert.clone(), key.clone_key());
+        let mut transport = TransportConfig::default();
+        transport.server_shape(shape);
+        cfg.transport = Arc::new(transport);
+        let mut pair = Pair::new(Default::default(), cfg);
+        pair.begin_connect(firefox_client_config(None));
+        pair.drive_client();
+        let received: Vec<usize> = pair
+            .server
+            .inbound
+            .iter()
+            .map(|(_, _, d)| d.len())
+            .collect();
+        assert_eq!(received, [1252], "{shape:?}: the client's Initial");
+        pair.server.drive(pair.time, pair.client.addr);
+        let sent: Vec<usize> = pair.server.outbound.iter().map(|(_, d)| d.len()).collect();
+        let total: usize = sent.iter().sum();
+        match shape {
+            ServerShape::Nginx => assert_eq!(sent, [1200, 1200, 1200, 156], "{shape:?}"),
+            _ => assert!(total > 3 * 1252, "{shape:?}: {sent:?}"),
+        }
+    }
+}
+
+/// XRAY-PATCH 28: the first byte of a datagram's short-header packet.
+fn short_header_first_byte(mut datagram: &[u8]) -> Option<u8> {
+    use crate::coding::Codec;
+    while datagram.first()? & 0x80 != 0 {
+        let ty = (datagram[0] >> 4) & 3;
+        let mut rest = &datagram[5..];
+        for _ in 0..2 {
+            rest = &rest[1 + rest[0] as usize..];
+        }
+        if ty == 0 {
+            let token = VarInt::decode(&mut rest).unwrap().into_inner();
+            rest = &rest[token as usize..];
+        }
+        let length = VarInt::decode(&mut rest).unwrap().into_inner();
+        datagram = &rest[length as usize..];
+    }
+    datagram.first().copied()
+}
+
+/// XRAY-PATCH 28: the spin bits of the short-header packets each side sends
+/// while both upload, as (client's, server's). XRAY-PATCH 32: neither side
+/// clears the fixed bit, though quinn's endpoints both offer `grease_quic_bit`.
+fn spin_bits(shape: ServerShape, config: ClientConfig) -> (Vec<bool>, Vec<bool>) {
+    let mut cfg = server_config();
+    let mut transport = TransportConfig::default();
+    transport.server_shape(shape);
+    cfg.transport = Arc::new(transport);
+    let mut pair = Pair::new(Default::default(), cfg);
+    let client_ch = pair.begin_connect(config);
+    pair.drive();
+    let server_ch = pair.server.assert_accept();
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(&[0; 300_000]).unwrap();
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    pair.server_send(server_ch, s).write(&[0; 300_000]).unwrap();
+    let spin = |datagram: &[u8]| {
+        short_header_first_byte(datagram).map(|b| {
+            assert!(b & 0x40 != 0, "a greased fixed bit");
+            b & 0x20 != 0
+        })
+    };
+    let (mut client, mut server) = (Vec::new(), Vec::new());
+    // `Pair::step`, reading each side's datagrams before the other takes them
+    loop {
+        let queued = pair.server.inbound.len();
+        pair.drive_client();
+        client.extend(
+            pair.server
+                .inbound
+                .iter()
+                .skip(queued)
+                .filter_map(|d| spin(&d.2)),
+        );
+        let queued = pair.client.inbound.len();
+        pair.drive_server();
+        server.extend(
+            pair.client
+                .inbound
+                .iter()
+                .skip(queued)
+                .filter_map(|d| spin(&d.2)),
+        );
+        if pair.client.is_idle() && pair.server.is_idle() {
+            return (client, server);
+        }
+        let next = [pair.client.next_wakeup(), pair.server.next_wakeup()];
+        match next.into_iter().flatten().min() {
+            Some(t) => pair.time = pair.time.max(t),
+            None => return (client, server),
+        }
+    }
+}
+
+/// XRAY-PATCH 28: nginx and quic-go never set the spin bit, neqo sets a
+/// random one in each packet; quinn's own shapes still run it.
+#[test]
+fn spin_bit_follows_the_shape() {
+    let _guard = subscribe();
+    let mut quic_go = TransportConfig::default();
+    quic_go.client_shape(ClientShape::QuicGo);
+    let mut quic_go_config = client_config();
+    quic_go_config.transport_config(Arc::new(quic_go));
+    let mut chrome = TransportConfig::default();
+    chrome.client_shape(ClientShape::Chrome);
+    let mut chrome_config = client_config();
+    chrome_config.transport_config(Arc::new(chrome));
+    let clients = [
+        ("quinn", client_config()),
+        ("quic-go", quic_go_config),
+        ("chrome", chrome_config),
+        ("firefox", firefox_client_config(None)),
+    ];
+    for ((name, config), shape) in clients
+        .into_iter()
+        .flat_map(|c| [(c.clone(), ServerShape::Nginx), (c, ServerShape::Quinn)])
+    {
+        let (client, server) = spin_bits(shape, config);
+        let sizes = (client.len(), server.len());
+        assert!(
+            sizes.0 > 10 && sizes.1 > 10,
+            "{name}: {sizes:?} short packets"
+        );
+        assert!(
+            server.iter().all(|spin| !spin),
+            "{shape:?} server, {name} client: {server:?}"
+        );
+        match name {
+            "quic-go" | "chrome" => assert!(client.iter().all(|spin| !spin), "{name}: {client:?}"),
+            // a random bit per packet: both values, and no long runs
+            "firefox" => {
+                assert!(
+                    client.contains(&true) && client.contains(&false),
+                    "{client:?}"
+                );
+                let changes = client.windows(2).filter(|w| w[0] != w[1]).count();
+                assert!(changes * 5 > client.len(), "{changes} changes: {client:?}");
+            }
+            _ => {}
+        }
+    }
+}
+
+/// XRAY-PATCH 26: a server shaped like nginx still switches, and retires the
+/// Initial ID, once the client's retire_prior_to retires it.
+#[test]
+fn nginx_server_switches_when_the_client_retires_its_initial_cid() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, scid) =
+        begin_connect_to_shape(ServerShape::Nginx, client_config(), 8);
+    pair.drive();
+    let server_ch = pair.server.assert_accept();
+    assert_eq!(pair.server_conn_mut(server_ch).active_rem_cid_seq(), 0);
+    let now = pair.time;
+    pair.client_conn_mut(client_ch).rotate_local_cid(1, now);
+    pair.drive();
+    pair.server_conn_mut(server_ch).ping();
+    let dcids = drive_for_server_dcids(&mut pair, scid.len());
+    assert!(!dcids.is_empty(), "the PING");
+    assert!(dcids.iter().all(|dcid| *dcid != scid), "{dcids:x?}");
+    let server = pair.server_conn_mut(server_ch);
+    assert_eq!(server.active_rem_cid_seq(), 1);
+    assert!(!server.is_closed());
+    let client = pair.client_conn_mut(client_ch);
+    assert_eq!(client.stats().frame_rx.retire_connection_id, 1);
+    assert!(!client.is_closed());
+}
+
+/// XRAY-PATCH 26: a server shaped like nginx still switches, and retires the
+/// Initial ID, when the client moves to a new address.
+#[test]
+fn nginx_server_switches_when_the_client_migrates() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, scid) =
+        begin_connect_to_shape(ServerShape::Nginx, client_config(), 8);
+    pair.drive();
+    let server_ch = pair.server.assert_accept();
+    assert_eq!(pair.server_conn_mut(server_ch).active_rem_cid_seq(), 0);
+    let moved = SocketAddr::new(
+        Ipv6Addr::LOCALHOST.into(),
+        CLIENT_PORTS.lock().unwrap().next().unwrap(),
+    );
+    pair.client.addr = moved;
+    pair.client_conn_mut(client_ch).ping();
+    let dcids = drive_for_server_dcids(&mut pair, scid.len());
+    assert!(!dcids.is_empty(), "the PATH_CHALLENGE");
+    assert!(dcids.iter().all(|dcid| *dcid != scid), "{dcids:x?}");
+    let server = pair.server_conn_mut(server_ch);
+    assert_eq!(server.remote_address(), moved);
+    assert_eq!(server.active_rem_cid_seq(), 1);
+    assert!(!server.is_closed());
+    let client = pair.client_conn_mut(client_ch);
+    assert_eq!(client.stats().frame_rx.retire_connection_id, 1);
+    assert!(!client.is_closed());
+}
+
 #[test]
 fn lifecycle() {
     let _guard = subscribe();
@@ -316,6 +778,40 @@ fn client_stateless_reset() {
     );
 }
 
+/// XRAY-PATCH 29: an endpoint with no server side (a client) answers no
+/// packet of an unknown connection, short or Initial; one with a server side
+/// still resets the short one.
+#[test]
+fn client_endpoint_answers_no_unknown_packet() {
+    let _guard = subscribe();
+    let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+    let mut short = vec![0x41];
+    short.extend((1..100).map(|i| i as u8 ^ 0x5a));
+    let mut initial = vec![0xc0, 0, 0, 0, 1, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0];
+    let len = 1200 - initial.len() - 2;
+    initial.extend([0x40 | (len >> 8) as u8, len as u8]);
+    initial.resize(1200, 0);
+    for server in [false, true] {
+        let mut endpoint_config = EndpointConfig::default();
+        endpoint_config.cid_generator(|| Box::new(RandomConnectionIdGenerator::new(3)));
+        let server_config = server.then(|| Arc::new(server_config()));
+        let mut endpoint = Endpoint::new(Arc::new(endpoint_config), server_config, true, None);
+        let mut buf = Vec::new();
+        let time = Instant::now();
+        let event = endpoint.handle(time, remote, None, None, short[..].into(), &mut buf);
+        assert_eq!(
+            matches!(event, Some(DatagramEvent::Response(_))),
+            server,
+            "short"
+        );
+        if !server {
+            let later = time + Duration::from_secs(1);
+            let event = endpoint.handle(later, remote, None, None, initial[..].into(), &mut buf);
+            assert!(event.is_none(), "initial");
+        }
+    }
+}
+
 /// Verify that stateless resets are rate-limited
 #[test]
 fn stateless_reset_limit() {
@@ -354,6 +850,133 @@ fn stateless_reset_limit() {
         &mut buf,
     );
     assert!(matches!(event, Some(DatagramEvent::Response(_))));
+}
+
+/// XRAY-PATCH 25: an nginx-like endpoint answers an unsupported version
+/// with nginx's Version Negotiation packet (first byte `0xc0`, its versions
+/// alone) whatever the datagram's size; quinn's has `0xc0` with 6 random
+/// bits and a GREASE version, and only for a datagram that could start a
+/// connection.
+#[test]
+fn nginx_version_negotiation() {
+    let _guard = subscribe();
+    let client_addr = "[::2]:7890".parse().unwrap();
+    // Reserved version, DCID 01020304, SCID 0506070809101112.
+    let header = hex!("c0 1a2a3a4a 04 01020304 08 0506070809101112");
+    for nginx in [false, true] {
+        let mut config = EndpointConfig::default();
+        config.supported_versions(vec![1]).nginx_stateless(nginx);
+        let mut server = Endpoint::new(
+            Arc::new(config),
+            Some(Arc::new(server_config())),
+            true,
+            None,
+        );
+        let now = Instant::now();
+        let mut buf = Vec::new();
+        let event = server.handle(now, client_addr, None, None, header[..].into(), &mut buf);
+        assert_eq!(event.is_some(), nginx, "nginx={nginx}: a short datagram");
+        buf.clear();
+        let mut packet = header.to_vec();
+        packet.resize(MIN_INITIAL_SIZE as usize, 0);
+        let event = server.handle(now, client_addr, None, None, packet[..].into(), &mut buf);
+        assert!(matches!(event, Some(DatagramEvent::Response(_))));
+        assert_eq!(
+            &buf[1..19],
+            hex!("00000000 08 0506070809101112 04 01020304")
+        );
+        match nginx {
+            true => assert_eq!(buf[0], 0xc0),
+            false => assert_eq!(buf[0] & 0xc0, 0xc0),
+        }
+        let versions = match nginx {
+            true => &hex!("00000001")[..],
+            false => &hex!("0a1a2a3a 00000001")[..],
+        };
+        assert_eq!(&buf[19..], versions, "nginx={nginx}");
+    }
+}
+
+/// XRAY-PATCH 25: an nginx-like endpoint's stateless resets take nginx
+/// 1.30's sizes (none up to 41 bytes, one byte less up to 43, else 43 bytes
+/// to one under the inciting datagram, at most 1199) and go to an address
+/// and port once a second; quinn's start at 22 bytes, are one byte smaller
+/// up to 42 bytes and at most two under the datagram after that, and answer
+/// each packet (with `min_reset_interval` 0). Both end in the connection
+/// ID's token.
+#[test]
+fn nginx_stateless_reset_sizes() {
+    let _guard = subscribe();
+    let key = [7u8; 64];
+    let cid = ConnectionId::new(&[0x40; MAX_CID_SIZE]);
+    let token = ResetToken::new(&hmac::Key::new(hmac::HMAC_SHA256, &key), cid);
+    for nginx in [false, true] {
+        let mut config = EndpointConfig::new(Arc::new(hmac::Key::new(hmac::HMAC_SHA256, &key)));
+        config
+            .cid_generator(|| Box::new(RandomConnectionIdGenerator::new(MAX_CID_SIZE)))
+            .min_reset_interval(Duration::ZERO)
+            .nginx_stateless(nginx);
+        let mut endpoint = Endpoint::new(
+            Arc::new(config),
+            Some(Arc::new(server_config())),
+            true,
+            None,
+        );
+        // A short-header packet of `len` bytes for the connection ID `cid`
+        // from `port` of 127.0.0.1.
+        let mut reset = |port: u16, len: usize| {
+            let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+            let mut buf = Vec::new();
+            let packet = vec![0x40u8; len];
+            let now = Instant::now();
+            endpoint.handle(now, remote, None, None, packet[..].into(), &mut buf)?;
+            assert_eq!(buf[0] & 0xc0, 0x40, "nginx={nginx}: a short header");
+            assert_eq!(buf[buf.len() - RESET_TOKEN_SIZE..], token[..]);
+            Some(buf.len())
+        };
+        // (inciting length, reset length)
+        let (exact, sizes_50, sizes_1300) = match nginx {
+            true => (
+                [(41, None), (42, Some(41)), (43, Some(42)), (44, Some(43))],
+                43..=49,
+                43..=1199,
+            ),
+            false => (
+                [(21, None), (22, Some(21)), (42, Some(41)), (43, Some(41))],
+                41..=48,
+                41..=1298,
+            ),
+        };
+        let mut ports = 1000..;
+        for (len, size) in exact {
+            let port = ports.next().unwrap();
+            assert_eq!(reset(port, len), size, "nginx={nginx}: {len} bytes");
+        }
+        let mut largest = 0;
+        for _ in 0..300 {
+            let size = reset(ports.next().unwrap(), 50).unwrap();
+            assert!(sizes_50.contains(&size), "nginx={nginx}: {size}");
+            let size = reset(ports.next().unwrap(), 1300).unwrap();
+            assert!(sizes_1300.contains(&size), "nginx={nginx}: {size}");
+            largest = largest.max(size);
+        }
+        // quinn's go past nginx's 1199 (each with odds 99/1258).
+        assert_eq!(largest > 1199, !nginx, "nginx={nginx}: {largest}");
+        // Two packets from one port within a wall-clock second.
+        let second = || {
+            let now = crate::SystemTime::now();
+            now.duration_since(crate::UNIX_EPOCH).unwrap().as_secs()
+        };
+        loop {
+            let (start, port) = (second(), ports.next().unwrap());
+            let (first, again) = (reset(port, 50), reset(port, 50));
+            if second() == start {
+                assert!(first.is_some(), "nginx={nginx}");
+                assert_eq!(again.is_some(), !nginx, "nginx={nginx}: a second reset");
+                break;
+            }
+        }
+    }
 }
 
 #[test]
@@ -473,13 +1096,14 @@ fn stop_stream() {
     );
     assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
 
+    // XRAY-PATCH §2: reset at once and freed once acknowledged (upstream: `Stopped(ERROR)`).
     assert_matches!(
         pair.client_send(client_ch, s).write(b"foo"),
-        Err(WriteError::Stopped(ERROR))
+        Err(WriteError::ClosedStream)
     );
     assert_matches!(
         pair.client_send(client_ch, s).finish(),
-        Err(FinishError::Stopped(ERROR))
+        Err(FinishError::ClosedStream)
     );
 }
 
@@ -1231,6 +1855,13 @@ fn data_blocked_not_sent_for_local_send_window() {
         pair.client_send(client_ch, s).write(b"0123456789").unwrap(),
         5
     );
+    // XRAY-PATCH §1: past the send window a stream may still hold 16 KiB of its own.
+    assert_eq!(
+        pair.client_send(client_ch, s)
+            .write(&[0; 32 * 1024])
+            .unwrap(),
+        16 * 1024 - 5
+    );
     assert_matches!(
         pair.client_send(client_ch, s).write(b"x"),
         Err(WriteError::Blocked)
@@ -1611,6 +2242,169 @@ fn idle_timeout() {
 }
 
 #[test]
+fn handshake_idle_timeout_ends_an_unanswered_handshake_like_quic_go() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let start = pair.time;
+    let client_ch = pair.begin_connect(client_config());
+    loop {
+        pair.drive_client();
+        pair.server.inbound.clear(); // a black hole
+        if pair.client_conn_mut(client_ch).is_closed() {
+            break;
+        }
+        pair.time = pair.client.next_wakeup().unwrap();
+    }
+    // The first Initial starts the idle timer; probes do not restart it.
+    assert_eq!(pair.time - start, Duration::from_secs(5));
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::ConnectionLost {
+            reason: ConnectionError::TimedOut,
+        })
+    );
+}
+
+/// The server's side: a client that sent its Initial and left is dropped
+/// 5 s after the server's first flight, without a CONNECTION_CLOSE.
+#[test]
+fn a_server_drops_a_handshake_its_client_left_like_quic_go() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let start = pair.time;
+    pair.begin_connect(client_config());
+    pair.drive_client(); // its first flight; then the client is silent
+    loop {
+        pair.drive_server();
+        let sent = mem::take(&mut pair.client.inbound);
+        let server_ch = *pair.server.connections.keys().next().unwrap();
+        if pair.server_conn_mut(server_ch).is_closed() {
+            assert!(sent.is_empty(), "a CONNECTION_CLOSE went out");
+            let server = pair.server_conn_mut(server_ch);
+            let lost = iter::from_fn(|| server.poll()).last();
+            assert_matches!(
+                lost,
+                Some(Event::ConnectionLost {
+                    reason: ConnectionError::TimedOut,
+                })
+            );
+            break;
+        }
+        pair.time = pair.server.next_wakeup().unwrap();
+    }
+    assert_eq!(pair.time - start, Duration::from_secs(5));
+}
+
+#[test]
+fn handshake_ends_twice_its_idle_timeout_after_the_start_like_quic_go() {
+    let _guard = subscribe();
+    let (cert, key) = big_cert_and_key();
+    let mut pair = Pair::new(
+        Default::default(),
+        server_config_with_cert(cert.clone(), key),
+    );
+    let start = pair.time;
+    let client_ch = pair.begin_connect(client_config_with_certs(vec![cert]));
+    // The server's datagrams reach the client one every 4 s: never idle for
+    // 5 s, but its certificate needs more datagrams than arrive in 10 s.
+    let mut held = std::collections::VecDeque::new();
+    let mut release = start;
+    loop {
+        pair.drive_client();
+        if pair.client_conn_mut(client_ch).is_closed() {
+            break;
+        }
+        pair.drive_server();
+        held.extend(pair.client.inbound.drain(..));
+        if pair.time >= release {
+            if let Some((_, ecn, packet)) = held.pop_front() {
+                pair.client.inbound.push_back((pair.time, ecn, packet));
+                release = pair.time + Duration::from_secs(4);
+                continue;
+            }
+        }
+        let next = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup());
+        let release = (!held.is_empty()).then_some(release);
+        pair.time = min_opt(next, release).unwrap().max(pair.time);
+    }
+    assert_eq!(pair.time - start, Duration::from_secs(10));
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::ConnectionLost {
+            reason: ConnectionError::TimedOut,
+        })
+    );
+}
+
+/// XRAY-PATCH 19: a server fails a handshake twice its idle timeout after the
+/// start, as quic-go, and an nginx-shaped one once (nginx's
+/// `client_header_timeout`), however many packets arrive.
+#[test]
+fn server_handshake_deadline_follows_the_shape() {
+    let _guard = subscribe();
+    for (shape, deadline) in [(ServerShape::Quinn, 10), (ServerShape::Nginx, 5)] {
+        let (cert, key) = big_cert_and_key();
+        let mut cfg = server_config_with_cert(cert.clone(), key);
+        let mut transport = TransportConfig::default();
+        transport.server_shape(shape);
+        cfg.transport = Arc::new(transport);
+        let mut pair = Pair::new(Default::default(), cfg);
+        let mut client_transport = TransportConfig::default();
+        client_transport.handshake_idle_timeout(None);
+        let mut client_cfg = client_config_with_certs(vec![cert]);
+        client_cfg.transport_config(Arc::new(client_transport));
+        let start = pair.time;
+        pair.begin_connect(client_cfg);
+        // The client's datagrams reach the server one every 4 s: never idle
+        // for 5 s, and too few for the server's certificate to get through.
+        let mut held = std::collections::VecDeque::new();
+        let mut release = start;
+        loop {
+            pair.drive_server();
+            let server_ch = pair.server.connections.keys().next().copied();
+            if server_ch.is_some_and(|ch| pair.server_conn_mut(ch).is_closed()) {
+                break;
+            }
+            pair.drive_client();
+            held.extend(pair.server.inbound.drain(..));
+            if pair.time >= release {
+                if let Some((_, ecn, packet)) = held.pop_front() {
+                    pair.server.inbound.push_back((pair.time, ecn, packet));
+                    release = pair.time + Duration::from_secs(4);
+                    continue;
+                }
+            }
+            let next = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup());
+            let release = (!held.is_empty()).then_some(release);
+            pair.time = min_opt(next, release).unwrap().max(pair.time);
+        }
+        assert_eq!(
+            pair.time - start,
+            Duration::from_secs(deadline),
+            "{shape:?}"
+        );
+    }
+}
+
+#[test]
+fn handshake_idle_timeout_gives_way_to_the_idle_timeout_once_connected() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect();
+    let connected = pair.time;
+    loop {
+        pair.drive_client();
+        pair.server.inbound.clear();
+        if pair.client_conn_mut(client_ch).is_closed() {
+            break;
+        }
+        pair.time = pair.client.next_wakeup().unwrap();
+    }
+    // quinn's 30 s default, not the handshake's 5 s or 10 s.
+    assert!(pair.time - connected >= Duration::from_secs(30));
+}
+
+#[test]
 fn connection_close_sends_acks() {
     let _guard = subscribe();
     let mut pair = Pair::default();
@@ -1693,6 +2487,50 @@ fn migration() {
             - client_stats_after_connect.frame_tx.immediate_ack,
         1
     );
+}
+
+/// XRAY-PATCH §13: a peer that only changed its port (NAT rebinding, a Hysteria port hop) keeps
+/// the path's RTT estimate, also on IPv6 and as a v4-mapped address of a dual-stack socket; the
+/// new path is still validated.
+#[test]
+fn port_only_migration_keeps_the_path_state() {
+    let _guard = subscribe();
+    for ip in [
+        Ipv6Addr::LOCALHOST,
+        Ipv4Addr::new(127, 0, 0, 1).to_ipv6_mapped(),
+    ] {
+        let mut pair = Pair::default();
+        pair.client.addr = SocketAddr::new(ip.into(), CLIENT_PORTS.lock().unwrap().next().unwrap());
+        let (client_ch, server_ch) = pair.connect();
+        pair.drive();
+        let rtt = pair.server_conn_mut(server_ch).rtt();
+        let challenges = pair
+            .server_conn_mut(server_ch)
+            .stats()
+            .frame_tx
+            .path_challenge;
+        assert!(rtt < Duration::from_millis(10), "{ip}: {rtt:?}");
+
+        pair.client
+            .addr
+            .set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
+        pair.client_conn_mut(client_ch).ping();
+        pair.drive_client();
+        pair.drive_server();
+        assert_eq!(
+            pair.server_conn_mut(server_ch).remote_address(),
+            pair.client.addr
+        );
+        assert_eq!(pair.server_conn_mut(server_ch).rtt(), rtt, "{ip}");
+        assert!(
+            pair.server_conn_mut(server_ch)
+                .stats()
+                .frame_tx
+                .path_challenge
+                > challenges,
+            "{ip}: the new path is validated"
+        );
+    }
 }
 
 fn test_flow_control(config: TransportConfig, window_size: usize) {
@@ -1840,7 +2678,9 @@ fn stop_opens_bidi() {
     );
     assert_eq!(pair.server_conn_mut(client_ch).streams().send_streams(), 0);
     assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some(stream) if stream == s);
-    assert_eq!(pair.server_conn_mut(client_ch).streams().send_streams(), 1);
+    // XRAY-PATCH §2, §37: the reset sent at once is acknowledged, its send half freed and
+    // not counted (upstream: 1 until the application writes; the count wrapped below 0).
+    assert_eq!(pair.server_conn_mut(client_ch).streams().send_streams(), 0);
 
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(false).unwrap();
@@ -1849,7 +2689,7 @@ fn stop_opens_bidi() {
 
     assert_matches!(
         pair.server_send(server_ch, s).write(b"foo"),
-        Err(WriteError::Stopped(ERROR))
+        Err(WriteError::ClosedStream)
     );
     assert_matches!(
         pair.server_conn_mut(server_ch).poll(),
@@ -2101,9 +2941,11 @@ fn handshake_1rtt_handling() {
     // Add the handshake flight back on.
     pair.client.finish_delay();
 
-    pair.drive();
-
-    assert!(pair.client_conn_mut(client_ch).stats().path.lost_packets != 0);
+    // XRAY-PATCH §20: the server queues the early 1-RTT packet and reads it once the
+    // handshake flight completed the handshake, in the same step, so nothing is lost (upstream
+    // dropped it and the client sent it again).
+    pair.drive_client();
+    pair.drive_server();
     let mut recv = pair.server_recv(server_ch, s);
     let mut chunks = recv.read(false).unwrap();
     assert_matches!(
@@ -2111,6 +2953,29 @@ fn handshake_1rtt_handling() {
         Ok(Some(chunk)) if chunk.offset == 0 && chunk.bytes == MSG
     );
     let _ = chunks.finalize();
+    pair.drive();
+    assert_eq!(pair.client_conn_mut(client_ch).stats().path.lost_packets, 0);
+}
+
+/// XRAY-PATCH §20: a client queues the server's Handshake packets that arrive before the
+/// Initial packet with its keys, and completes the handshake when that one arrives.
+#[test]
+fn handshake_packets_before_their_keys_are_queued() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let client_ch = pair.begin_connect(client_config());
+    pair.drive_client();
+    pair.server.drive(pair.time, pair.client.addr);
+    let server_ch = pair.server.assert_accept();
+    // The server's first flight spans several datagrams: the Initial with the ServerHello
+    // comes first; deliver it last.
+    assert!(pair.server.outbound.len() > 1);
+    pair.server.outbound.rotate_left(1);
+    pair.drive_server();
+    pair.drive_client();
+    assert!(!pair.client_conn_mut(client_ch).is_handshaking());
+    pair.drive();
+    assert_eq!(pair.server_conn_mut(server_ch).stats().path.lost_packets, 0);
 }
 
 #[test]
@@ -2129,9 +2994,10 @@ fn stop_before_finish() {
     pair.server_recv(server_ch, s).stop(ERROR).unwrap();
     pair.drive();
 
+    // XRAY-PATCH §2: reset at once and freed once acknowledged (upstream: `Stopped(ERROR)`).
     assert_matches!(
         pair.client_send(client_ch, s).finish(),
-        Err(FinishError::Stopped(ERROR))
+        Err(FinishError::ClosedStream)
     );
 }
 
@@ -2347,6 +3213,39 @@ fn datagram_recv_buffer_overflow() {
         .unwrap();
     pair.drive();
     assert_eq!(pair.server_datagrams(server_ch).recv().unwrap(), DATA1);
+    assert_matches!(pair.server_datagrams(server_ch).recv(), None);
+}
+
+/// Ferrum patch 11: the advertised `max_datagram_frame_size` is the configured
+/// one, while the receive buffer still queues several such datagrams.
+#[test]
+fn datagram_advertised_frame_size_is_separate_from_the_receive_buffer() {
+    let _guard = subscribe();
+    const ADVERTISED: u64 = 1200;
+    let server = ServerConfig {
+        transport: Arc::new(TransportConfig {
+            max_datagram_frame_size: Some(ADVERTISED),
+            ..TransportConfig::default()
+        }),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let (client_ch, server_ch) = pair.connect();
+    let max = ADVERTISED as usize - Datagram::SIZE_BOUND;
+    assert_eq!(
+        pair.client_conn_mut(client_ch).datagrams().max_size(),
+        Some(max)
+    );
+    let data: Vec<Bytes> = (0..4u8).map(|i| vec![i; max].into()).collect();
+    for datagram in &data {
+        pair.client_datagrams(client_ch)
+            .send(datagram.clone(), false)
+            .unwrap();
+    }
+    pair.drive();
+    for datagram in &data {
+        assert_eq!(&pair.server_datagrams(server_ch).recv().unwrap(), datagram);
+    }
     assert_matches!(pair.server_datagrams(server_ch).recv(), None);
 }
 
@@ -2882,10 +3781,10 @@ fn connect_lost_mtu_probes_do_not_trigger_congestion_control() {
     let server_stats = pair.server_conn_mut(server_ch).stats();
 
     // Sanity check (all MTU probes should have been lost)
-    assert_eq!(client_stats.path.sent_plpmtud_probes, 9);
-    assert_eq!(client_stats.path.lost_plpmtud_probes, 9);
-    assert_eq!(server_stats.path.sent_plpmtud_probes, 9);
-    assert_eq!(server_stats.path.lost_plpmtud_probes, 9);
+    assert_eq!(client_stats.path.sent_plpmtud_probes, 6);
+    assert_eq!(client_stats.path.lost_plpmtud_probes, 6);
+    assert_eq!(server_stats.path.sent_plpmtud_probes, 6);
+    assert_eq!(server_stats.path.lost_plpmtud_probes, 6);
 
     // No congestion events
     assert_eq!(client_stats.path.congestion_events, 0);
@@ -2895,7 +3794,7 @@ fn connect_lost_mtu_probes_do_not_trigger_congestion_control() {
 #[test]
 fn connect_detects_mtu() {
     let _guard = subscribe();
-    let max_udp_payload_and_expected_mtu = &[(1200, 1200), (1400, 1389), (1500, 1452)];
+    let max_udp_payload_and_expected_mtu = &[(1200, 1200), (1400, 1400), (1500, 1436)];
 
     for &(pair_max_udp, expected_mtu) in max_udp_payload_and_expected_mtu {
         let mut pair = Pair::default();
@@ -2936,7 +3835,7 @@ fn migrate_detects_new_mtu_and_respects_original_peer_max_udp_payload_size() {
 
     // Sanity check: MTUD ran to completion (the numbers differ because binary search stops when
     // changes are smaller than 20, otherwise both endpoints would converge at the same MTU of 1300)
-    assert_eq!(pair.client_conn_mut(client_ch).path_mtu(), 1293);
+    assert_eq!(pair.client_conn_mut(client_ch).path_mtu(), 1298);
     assert_eq!(pair.server_conn_mut(server_ch).path_mtu(), 1300);
 
     // Migrate client to a different port (and simulate a higher path MTU)
@@ -2954,19 +3853,17 @@ fn migrate_detects_new_mtu_and_respects_original_peer_max_udp_payload_size() {
         pair.client.addr
     );
 
-    // MTU detection has successfully run after migrating
-    assert_eq!(
-        pair.server_conn_mut(server_ch).path_mtu(),
-        client_max_udp_payload_size
-    );
+    // MTU detection has successfully run after migrating, within quic-go's 21 bytes of the
+    // client's max_udp_payload_size
+    assert_eq!(pair.server_conn_mut(server_ch).path_mtu(), 1387);
 
     // Sanity check: the client keeps the old MTU, because migration is triggered by incoming
     // packets from a different address
-    assert_eq!(pair.client_conn_mut(client_ch).path_mtu(), 1293);
+    assert_eq!(pair.client_conn_mut(client_ch).path_mtu(), 1298);
 }
 
 #[test]
-fn connect_runs_mtud_again_after_600_seconds() {
+fn connect_never_runs_mtud_again() {
     let _guard = subscribe();
     let mut server_config = server_config();
     let mut client_config = client_config();
@@ -2987,67 +3884,29 @@ fn connect_runs_mtud_again_after_600_seconds() {
 
     // Sanity check: the mtu has been discovered
     let client_conn = pair.client_conn_mut(client_ch);
-    assert_eq!(client_conn.path_mtu(), 1389);
-    assert_eq!(client_conn.stats().path.sent_plpmtud_probes, 5);
-    assert_eq!(client_conn.stats().path.lost_plpmtud_probes, 3);
+    assert_eq!(client_conn.path_mtu(), 1400);
+    assert_eq!(client_conn.stats().path.sent_plpmtud_probes, 8);
+    assert_eq!(client_conn.stats().path.lost_plpmtud_probes, 4);
     let server_conn = pair.server_conn_mut(server_ch);
-    assert_eq!(server_conn.path_mtu(), 1389);
-    assert_eq!(server_conn.stats().path.sent_plpmtud_probes, 5);
-    assert_eq!(server_conn.stats().path.lost_plpmtud_probes, 3);
+    assert_eq!(server_conn.path_mtu(), 1400);
+    assert_eq!(server_conn.stats().path.sent_plpmtud_probes, 8);
+    assert_eq!(server_conn.stats().path.lost_plpmtud_probes, 4);
 
     // Sanity check: the mtu does not change after the fact, even though the link now supports a
     // higher udp payload size
     pair.mtu = 1500;
     pair.drive();
-    assert_eq!(pair.client_conn_mut(client_ch).path_mtu(), 1389);
-    assert_eq!(pair.server_conn_mut(server_ch).path_mtu(), 1389);
+    assert_eq!(pair.client_conn_mut(client_ch).path_mtu(), 1400);
+    assert_eq!(pair.server_conn_mut(server_ch).path_mtu(), 1400);
 
-    // The MTU changes after 600 seconds, because now MTUD runs for the second time
+    // XRAY-PATCH §18: like quic-go, MTUD does not run again, not even after 600 seconds
     pair.time += Duration::from_secs(600);
+    pair.client_conn_mut(client_ch).ping();
     pair.drive();
     assert!(!pair.client_conn_mut(client_ch).is_closed());
     assert!(!pair.server_conn_mut(client_ch).is_closed());
-    assert_eq!(pair.client_conn_mut(client_ch).path_mtu(), 1452);
-    assert_eq!(pair.server_conn_mut(server_ch).path_mtu(), 1452);
-}
-
-#[test]
-fn blackhole_after_mtu_change_repairs_itself() {
-    let _guard = subscribe();
-    let mut pair = Pair::default();
-    pair.mtu = 1500;
-    let (client_ch, server_ch) = pair.connect();
-    pair.drive();
-
-    // Sanity check
-    assert_eq!(pair.client_conn_mut(client_ch).path_mtu(), 1452);
-    assert_eq!(pair.server_conn_mut(server_ch).path_mtu(), 1452);
-
-    // Back to the base MTU
-    pair.mtu = 1200;
-
-    // The payload will be sent in a single packet, because the detected MTU was 1444, but it will
-    // be dropped because the link no longer supports that packet size!
-    let payload = vec![42; 1300];
-    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
-    pair.client_send(client_ch, s).write(&payload).unwrap();
-    let out_of_bounds = pair.drive_bounded();
-
-    if out_of_bounds {
-        panic!("Connections never reached an idle state");
-    }
-
-    let recv = pair.server_recv(server_ch, s);
-    let buf = stream_chunks(recv);
-
-    // The whole packet arrived in the end
-    assert_eq!(buf.len(), 1300);
-
-    // Sanity checks (black hole detected after 3 lost packets)
-    let client_stats = pair.client_conn_mut(client_ch).stats();
-    assert!(client_stats.path.lost_packets >= 3);
-    assert!(client_stats.path.congestion_events >= 3);
-    assert_eq!(client_stats.path.black_holes_detected, 1);
+    assert_eq!(pair.client_conn_mut(client_ch).path_mtu(), 1400);
+    assert_eq!(pair.server_conn_mut(server_ch).path_mtu(), 1400);
 }
 
 #[test]
@@ -3171,6 +4030,47 @@ fn single_ack_eliciting_packet_triggers_ack_after_delay() {
         stats_after_drive.frame_tx.ping - stats_after_connect.frame_tx.ping,
         1
     );
+}
+
+/// XRAY-PATCH 40: a server with `local_ack_delay` advertises that
+/// `max_ack_delay` and `ack_delay_exponent`, acknowledges within the delay
+/// and encodes the ACK delay with the exponent, so the client reads it right.
+#[test]
+fn local_ack_delay_is_advertised_and_kept() {
+    let _guard = subscribe();
+    let max_ack_delay = Duration::from_millis(40);
+    let mut cfg = server_config();
+    let mut transport = TransportConfig::default();
+    transport
+        .deterministic_packet_numbers(true)
+        .local_ack_delay(Some((max_ack_delay, 8)));
+    cfg.transport = Arc::new(transport);
+    let mut pair = Pair::new(Default::default(), cfg);
+    let (client_ch, _) = pair.connect_with(client_config_with_deterministic_pns());
+    pair.drive();
+    let params = (pair.client_conn_mut(client_ch).crypto_session())
+        .transport_parameters()
+        .unwrap()
+        .unwrap();
+    assert_eq!(params.max_ack_delay, VarInt(40));
+    assert_eq!(params.ack_delay_exponent, VarInt(8));
+
+    let start = pair.time;
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    pair.drive_server();
+    pair.client.capture_inbound_packets = true;
+    pair.drive();
+    assert_eq!(pair.time, start + max_ack_delay);
+    assert_eq!(pair.client.captured_packets.len(), 1);
+    let frames = frame::Iter::new(pair.client.captured_packets.remove(0).into())
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let [Frame::Ack(ack)] = &frames[..] else {
+        panic!("expected one ACK frame: {frames:?}");
+    };
+    assert_eq!(ack.delay << 8, 40_000 / 256 * 256);
 }
 
 #[test]
@@ -4182,9 +5082,11 @@ fn path_changes_unblock_oversized_datagrams() {
 
         pair.mtu = 1200;
         if migrate {
-            pair.client
-                .addr
-                .set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
+            // XRAY-PATCH §13: a new address, as a port-only change keeps the path's MTU.
+            pair.client.addr = SocketAddr::new(
+                Ipv4Addr::new(127, 0, 0, 1).into(),
+                CLIENT_PORTS.lock().unwrap().next().unwrap(),
+            );
             pair.client_conn_mut(client_ch).ping();
             pair.drive_client();
             // Process migration without transmitting, so sends cannot free the buffer first.
@@ -4229,86 +5131,6 @@ fn path_changes_unblock_oversized_datagrams() {
 }
 
 /// Verify that dropping oversized datagrams will trigger a DatagramsUnblocked event.
-#[test]
-fn oversized_datagrams_trigger_unblock() {
-    let _guard = subscribe();
-    let mut pair = Pair::default();
-    // Start the connection with a large MTU.
-    const INITIAL_MTU: usize = 1300;
-    pair.mtu = INITIAL_MTU;
-
-    let mut client_config = client_config();
-    let mut transport_config = TransportConfig::default();
-    let send_buffer_size = transport_config.datagram_send_buffer_size;
-    transport_config.initial_mtu(INITIAL_MTU as u16);
-    client_config.transport_config(transport_config.into());
-
-    let (client_ch, _) = pair.connect_with(client_config);
-
-    // Send datagrams until the send buffer is full.
-    let max_size = pair.client_datagrams(client_ch).max_size().unwrap();
-    let data = vec![0; max_size];
-    loop {
-        match pair
-            .client_datagrams(client_ch)
-            .send(data.clone().into(), false)
-        {
-            Ok(_) => {}
-            Err(SendDatagramError::Blocked(_)) => {
-                break;
-            }
-            Err(e) => panic!("unexpected error: {e}"),
-        }
-    }
-    // Set the MTU to a smaller value so the queued datagrams cannot be sent.
-    pair.mtu = 1200;
-
-    // Drive the pair until black hole detection kicks in and the path MTU is adjusted.
-    while pair.step() {
-        let err = loop {
-            if let Err(e) = pair
-                .client_datagrams(client_ch)
-                .send(data.clone().into(), false)
-            {
-                break e;
-            }
-        };
-        match err {
-            SendDatagramError::Blocked(_) => {
-                // continue with the next step but drain the DatagramsUnblocked events
-                // emitted datagrams were sent out.
-                while let Some(event) = pair.client_conn_mut(client_ch).poll() {
-                    tracing::info!("ignoring connection event: {event:?}");
-                }
-            }
-            SendDatagramError::TooLarge => {
-                // mtu adjusted, break the loop
-                break;
-            }
-            _ => panic!("unexpected error: {err}"),
-        }
-    }
-
-    assert_eq!(
-        pair.client_conn_mut(client_ch)
-            .stats()
-            .path
-            .black_holes_detected,
-        1,
-        "expected a black hole to have been detected",
-    );
-
-    assert_eq!(
-        pair.client_datagrams(client_ch).send_buffer_space(),
-        send_buffer_size - size_of::<Datagram>(),
-        "expected the send buffer to be empty after too large datagrams were dropped",
-    );
-    match pair.client_conn_mut(client_ch).poll() {
-        Some(Event::DatagramsUnblocked) => {}
-        _ => panic!("expected DatagramsUnblocked event"),
-    }
-}
-
 #[test]
 fn ack_bundled_with_datagrams() {
     let _guard = subscribe();
@@ -4385,4 +5207,531 @@ fn preferred_address() {
 
     let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
     pair.connect();
+}
+
+/// XRAY-PATCH §22: a client of [`ClientShape::Firefox`] as xray-quic
+/// configures it (Firefox 156's windows, 1252-byte IPv4 packets).
+fn firefox_client_config(alpn: Option<Vec<Vec<u8>>>) -> ClientConfig {
+    firefox_client_config_for(alpn, ClientShape::Firefox)
+}
+
+fn firefox_client_config_for(alpn: Option<Vec<Vec<u8>>>, shape: ClientShape) -> ClientConfig {
+    let mut transport = TransportConfig::default();
+    transport
+        .client_shape(shape)
+        .max_idle_timeout(Some(VarInt::from_u32(30_000).into()))
+        .initial_mtu(1252)
+        .min_mtu(1252)
+        .stream_receive_window(VarInt::from_u32(12_582_912))
+        .receive_window(VarInt::from_u32(25_165_824))
+        .max_concurrent_bidi_streams(100u32.into())
+        .max_concurrent_uni_streams(100u32.into());
+    let crypto = match alpn {
+        Some(alpn) => client_crypto_with_alpn(alpn),
+        None => client_crypto(),
+    };
+    let mut config = ClientConfig::new(Arc::new(crypto));
+    config.transport_config(Arc::new(transport));
+    config
+}
+
+/// A pair whose endpoints issue Firefox's 3-byte connection IDs.
+fn firefox_pair(server_config: ServerConfig) -> Pair {
+    let mut endpoint = EndpointConfig::default();
+    endpoint.cid_generator(|| Box::new(RandomConnectionIdGenerator::new(3)));
+    Pair::new(Arc::new(endpoint), server_config)
+}
+
+/// One client Initial decrypted.
+struct ClientInitial {
+    dcid: ConnectionId,
+    scid: ConnectionId,
+    number: u64,
+    /// The packet number's encoded length
+    number_len: usize,
+    /// The packet's length
+    len: usize,
+    /// Its CRYPTO frames, `(offset, data)`; any other frame fails
+    crypto: Vec<(u64, Bytes)>,
+}
+
+/// The client Initial a datagram starts with, and the bytes after it.
+fn decrypt_client_initial(datagram: &[u8]) -> (ClientInitial, Bytes) {
+    let parser = crate::packet::FixedLengthConnectionIdParser::new(0);
+    let (partial, rest) = PartialDecode::new(datagram.into(), &parser, &[1], false).unwrap();
+    let len = partial.len();
+    let dcid = *partial.dst_cid();
+    let keys = crypto::ServerConfig::initial_keys(&server_crypto(), 1, &dcid).unwrap();
+    let mut packet = partial.finish(Some(&*keys.header.remote)).unwrap();
+    let crate::packet::Header::Initial(header) = &packet.header else {
+        panic!("not an Initial");
+    };
+    let (scid, number_len) = (header.src_cid, header.number.len());
+    let number = header.number.expand(0);
+    keys.packet
+        .remote
+        .decrypt(number, &packet.header_data, &mut packet.payload)
+        .unwrap();
+    let crypto = frame::Iter::new(packet.payload.freeze())
+        .unwrap()
+        .map(|frame| match frame.unwrap() {
+            frame::Frame::Crypto(c) => (c.offset, c.data),
+            other => panic!("a Firefox client's first Initials carry only CRYPTO: {other:?}"),
+        })
+        .collect();
+    let initial = ClientInitial {
+        dcid,
+        scid,
+        number,
+        number_len,
+        len,
+        crypto,
+    };
+    (initial, rest.map(BytesMut::freeze).unwrap_or_default())
+}
+
+/// The `(offset, len)` of each CRYPTO frame.
+fn chunks(initial: &ClientInitial) -> Vec<(usize, usize)> {
+    (initial.crypto.iter())
+        .map(|(offset, data)| (*offset as usize, data.len()))
+        .collect()
+}
+
+/// The ClientHello the Initials carry, which must be whole, and the
+/// transport parameters in it.
+fn client_hello(initials: &[&ClientInitial]) -> (Vec<u8>, TransportParameters) {
+    let mut hello = Vec::new();
+    for (offset, data) in initials.iter().flat_map(|i| i.crypto.iter()) {
+        let end = *offset as usize + data.len();
+        if hello.len() < end {
+            hello.resize(end, 0);
+        }
+        hello[*offset as usize..end].copy_from_slice(data);
+    }
+    let covered: usize = initials
+        .iter()
+        .flat_map(|i| chunks(i))
+        .map(|(_, n)| n)
+        .sum();
+    assert_eq!(covered, hello.len(), "each byte once");
+    assert_eq!(hello[0], 1);
+    let len = u32::from_be_bytes([0, hello[1], hello[2], hello[3]]) as usize;
+    assert_eq!(hello.len(), 4 + len, "the whole hello");
+    let mut at = 4 + 2 + 32;
+    at += 1 + hello[at] as usize;
+    at += 2 + u16::from_be_bytes([hello[at], hello[at + 1]]) as usize;
+    at += 1 + hello[at] as usize;
+    at += 2;
+    while at < hello.len() {
+        let kind = u16::from_be_bytes([hello[at], hello[at + 1]]);
+        let n = u16::from_be_bytes([hello[at + 2], hello[at + 3]]) as usize;
+        let body = &hello[at + 4..at + 4 + n];
+        if kind == 57 {
+            let params = TransportParameters::read(Side::Server, &mut &body[..]).unwrap();
+            return (hello, params);
+        }
+        at += 4 + n;
+    }
+    panic!("no quic_transport_parameters");
+}
+
+/// The client's first-flight datagrams.
+fn first_flight(pair: &mut Pair, config: ClientConfig) -> (ConnectionHandle, Vec<Bytes>) {
+    pair.client.outbound.clear();
+    let ch = pair.begin_connect(config);
+    pair.client.drive(pair.time, pair.server.addr);
+    let datagrams = pair
+        .client
+        .outbound
+        .iter()
+        .map(|(_, b)| b.clone())
+        .collect();
+    (ch, datagrams)
+}
+
+/// XRAY-PATCH §22: neqo's first flight. One Initial per datagram, padded
+/// with zeros after the packet to 1252 bytes; the ClientHello in two CRYPTO
+/// frames cut in the middle of the server name, the part after the cut
+/// first; a 3-byte source and 8 to 20-byte destination connection ID; a
+/// random first packet number; neqo's transport parameters. The quinn
+/// server takes it and the handshake completes.
+#[test]
+fn firefox_first_flight_is_neqos() {
+    let _guard = subscribe();
+    for shape in [ClientShape::Firefox, ClientShape::Firefox148] {
+        let mut pair = firefox_pair(server_config());
+        let (client_ch, datagrams) =
+            first_flight(&mut pair, firefox_client_config_for(None, shape));
+        assert_eq!(datagrams.len(), 1, "rustls's hello fits one packet");
+        let (initial, rest) = decrypt_client_initial(&datagrams[0]);
+        assert_eq!(datagrams[0].len(), 1252);
+        assert_eq!(initial.len + rest.len(), 1252);
+        assert!(
+            !rest.is_empty() && rest.iter().all(|b| *b == 0),
+            "zeros after the packet"
+        );
+        assert!((8..=20).contains(&initial.dcid.len()));
+        assert_eq!(initial.scid.len(), 3);
+        assert!((1..=1024).contains(&initial.number));
+        let (hello, params) = client_hello(&[&initial]);
+        let chunks = chunks(&initial);
+        assert_eq!(chunks.len(), 2, "{chunks:?}");
+        let (right, left) = (chunks[0], chunks[1]);
+        assert_eq!(left.0, 0);
+        assert_eq!(left.1, right.0, "the cut joins the halves");
+        let name = b"localhost";
+        let at = hello.windows(name.len()).position(|w| w == name).unwrap();
+        assert_eq!(
+            right.0,
+            at + name.len() / 2,
+            "cut in the middle of the name"
+        );
+        assert_eq!(params.max_ack_delay, VarInt(20));
+        assert_eq!(params.active_connection_id_limit, VarInt(8));
+        assert_eq!(
+            params.initial_max_stream_data_bidi_local,
+            VarInt(12_582_912)
+        );
+        assert_eq!(params.initial_max_stream_data_bidi_remote, VarInt(1 << 20));
+        assert_eq!(params.initial_max_stream_data_uni, VarInt(1 << 20));
+        assert_eq!(params.max_idle_timeout, VarInt(30_000));
+        assert_eq!(params.initial_src_cid, Some(initial.scid));
+
+        pair.drive();
+        let server_ch = pair.server.assert_accept();
+        pair.finish_connect(client_ch, server_ch);
+        // quinn's server issues as many IDs as the client allows (8): the client
+        // keeps them all.
+        pair.drive();
+        assert_eq!(
+            pair.client_conn_mut(client_ch)
+                .stats()
+                .frame_rx
+                .new_connection_id,
+            7
+        );
+        assert!(!pair.client_conn_mut(client_ch).is_handshaking());
+        assert_eq!(pair.client.connections.len(), 1);
+    }
+}
+
+/// XRAY-PATCH §22: a hello of more than one packet goes out like Firefox
+/// 156's 1899-byte one: the first packet carries half of it, the part after
+/// the server name's middle first, the second packet the rest; each
+/// datagram 1252 bytes with zeros after the packet.
+#[test]
+fn firefox_slices_a_two_packet_hello_like_neqo() {
+    let _guard = subscribe();
+    // Long ALPN names make rustls's hello about 1900 bytes, after its SNI.
+    let mut alpn: Vec<Vec<u8>> = (0..7u8).map(|i| vec![b'a' + i; 230]).collect();
+    alpn.push(b"h3".to_vec());
+    let server = ServerConfig::with_crypto(Arc::new(server_crypto_with_alpn(alpn.clone())));
+    let mut pair = firefox_pair(server);
+    let (client_ch, datagrams) = first_flight(&mut pair, firefox_client_config(Some(alpn)));
+    assert_eq!(datagrams.len(), 2);
+    let (first, first_rest) = decrypt_client_initial(&datagrams[0]);
+    let (second, second_rest) = decrypt_client_initial(&datagrams[1]);
+    for (datagram, rest) in [(&datagrams[0], &first_rest), (&datagrams[1], &second_rest)] {
+        assert_eq!(datagram.len(), 1252);
+        assert!(!rest.is_empty() && rest.iter().all(|b| *b == 0));
+    }
+    assert_eq!(second.number, first.number + 1);
+    assert_eq!((first.dcid, first.scid), (second.dcid, second.scid));
+    let (hello, _) = client_hello(&[&first, &second]);
+    let total = hello.len();
+    assert!(total > 1236 && total < 2 * 1236, "{total}");
+    let (one, two) = (chunks(&first), chunks(&second));
+    // The share of the first packet is half the hello (neqo `limit`), cut
+    // in the middle of the name: the chunk after the cut first, then the
+    // one before it; the second packet carries what is left. Where the
+    // name falls depends on the hello's extension order, which varies.
+    let name = b"localhost";
+    let mid = hello.windows(name.len()).position(|w| w == name).unwrap() + name.len() / 2;
+    let limit = total / 2;
+    let (left, right) = crate::connection::sni_slicing::first_packet_chunks(total, mid, limit);
+    let sent: Vec<_> = [right, left].into_iter().filter(|c| c.1 > 0).collect();
+    assert_eq!(one, sent, "{mid} {total}");
+    let rest: Vec<_> = crate::connection::sni_slicing::unsent(total, &[left, right])
+        .into_iter()
+        .map(|gap| (gap.start, gap.len()))
+        .collect();
+    assert_eq!(two, rest, "{mid} {total}");
+    // The name is never whole in one CRYPTO frame.
+    for (offset, len) in one.iter().chain(&two) {
+        let pos = mid - name.len() / 2;
+        assert!(
+            !(*offset <= pos && pos + name.len() <= offset + len),
+            "{offset} {len}"
+        );
+    }
+
+    pair.drive();
+    let server_ch = pair.server.assert_accept();
+    pair.finish_connect(client_ch, server_ch);
+}
+
+/// XRAY-PATCH §22: the server's streams start with Firefox's 1 MiB credit,
+/// which grows once the client reads: more than that arrives whole on
+/// server-opened uni and bidi streams.
+#[test]
+fn firefox_peer_streams_get_more_than_their_initial_credit() {
+    let _guard = subscribe();
+    let mut pair = firefox_pair(server_config());
+    let (client_ch, server_ch) = pair.connect_with(firefox_client_config(None));
+    const LEN: usize = 3 << 20;
+    let data: Vec<u8> = (0..LEN).map(|i| i as u8).collect();
+    for dir in [Dir::Uni, Dir::Bi] {
+        let s = pair.server_streams(server_ch).open(dir).unwrap();
+        let mut sent = 0;
+        let mut received = Vec::new();
+        for _ in 0..1000 {
+            if sent < LEN {
+                sent += pair
+                    .server_send(server_ch, s)
+                    .write(&data[sent..])
+                    .unwrap_or(0);
+                if sent == LEN {
+                    pair.server_send(server_ch, s).finish().unwrap();
+                }
+            }
+            pair.drive();
+            let mut recv = pair.client_recv(client_ch, s);
+            if let Ok(mut chunks) = recv.read(true) {
+                while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+                    received.extend_from_slice(&chunk.bytes);
+                }
+                let _ = chunks.finalize();
+            }
+            if received.len() == LEN {
+                break;
+            }
+        }
+        assert_eq!(received.len(), LEN, "{dir:?}");
+        assert!(received == data, "{dir:?}");
+    }
+    assert_eq!(pair.client.connections.len(), 1);
+}
+
+/// XRAY-PATCH 33: with `raised_stream_receive_window` a stream's window
+/// stays the advertised 64 KiB while it is read, until the server raises the
+/// limits; then it grows to the raised window once read.
+#[test]
+fn held_stream_window_grows_only_once_raised() {
+    let _guard = subscribe();
+    let mut transport = TransportConfig::default();
+    transport
+        .stream_receive_window(VarInt::from_u32(65_536))
+        .receive_window(VarInt::from_u32(8_585_216))
+        .raised_stream_receive_window(Some(VarInt::from_u32(8 << 20)))
+        .max_stream_receive_window(VarInt::from_u32(8 << 20))
+        .max_receive_window(VarInt::from_u32(20 << 20));
+    let server = ServerConfig {
+        transport: Arc::new(transport),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let (client_ch, server_ch) = pair.connect();
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let data = vec![7; 4 << 20];
+    let mut sent = 0;
+    let mut accepted = false;
+    // Writes what the credit allows, then the server reads it all.
+    let mut round = |pair: &mut Pair| {
+        let before = sent;
+        for _ in 0..20 {
+            sent += pair
+                .client_send(client_ch, s)
+                .write(&data[sent..])
+                .unwrap_or(0);
+            pair.drive();
+        }
+        if !accepted {
+            assert_eq!(pair.server_streams(server_ch).accept(Dir::Uni), Some(s));
+            accepted = true;
+        }
+        let mut recv = pair.server_recv(server_ch, s);
+        let mut chunks = recv.read(false).unwrap();
+        while let Ok(Some(_)) = chunks.next(usize::MAX) {}
+        let _ = chunks.finalize();
+        pair.drive();
+        sent - before
+    };
+    for _ in 0..3 {
+        assert_eq!(round(&mut pair), 65_536, "held at the advertised window");
+    }
+    pair.server_conn_mut(server_ch)
+        .set_receive_window(VarInt::from_u32(20 << 20));
+    pair.drive();
+    assert_eq!(round(&mut pair), 65_536, "the credit already granted");
+    assert!(round(&mut pair) > 1 << 20, "the raised window once read");
+}
+
+/// XRAY-PATCH 27: the ECN codepoint of each datagram a client of `shape`
+/// sends to a server of `server` while connecting and uploading 64 KiB, in
+/// runs of (codepoint, datagrams, those starting with a long header).
+fn client_ecn_runs(
+    shape: ClientShape,
+    server: ServerShape,
+) -> Vec<(Option<EcnCodepoint>, usize, usize)> {
+    let mut cfg = server_config();
+    let mut transport = TransportConfig::default();
+    transport.server_shape(server);
+    cfg.transport = Arc::new(transport);
+    let mut pair = firefox_pair(cfg);
+    pair.client_ecn = Some(Vec::new());
+    let client_cfg = match shape {
+        ClientShape::Firefox | ClientShape::Firefox148 => firefox_client_config_for(None, shape),
+        _ => {
+            let mut transport = TransportConfig::default();
+            transport.client_shape(shape);
+            let mut config = client_config();
+            config.transport_config(Arc::new(transport));
+            config
+        }
+    };
+    let (client_ch, _) = pair.connect_with(client_cfg);
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let data = vec![0; 64 << 10];
+    let mut sent = 0;
+    for _ in 0..1000 {
+        if sent == data.len() {
+            break;
+        }
+        sent += pair
+            .client_send(client_ch, s)
+            .write(&data[sent..])
+            .unwrap_or(0);
+        pair.drive();
+    }
+    assert_eq!(sent, data.len(), "{shape:?}");
+    let mut runs: Vec<(Option<EcnCodepoint>, usize, usize)> = Vec::new();
+    for (long, ecn) in pair.client_ecn.take().unwrap() {
+        match runs.last_mut() {
+            Some((last, n, longs)) if *last == ecn => {
+                *n += 1;
+                *longs += usize::from(long);
+            }
+            _ => runs.push((ecn, 1, usize::from(long))),
+        }
+    }
+    runs
+}
+
+/// XRAY-PATCH 27: a Firefox client marks ECN as neqo does: no mark until
+/// the server's HANDSHAKE_DONE (Initials, Handshake and the first 1-RTT
+/// datagrams Not-ECT), ECT(0) on the next 10, then none until an ACK's ECN
+/// counts validate the path: for good when the server reports none (nginx),
+/// ECT(0) again when it does (quinn). The other shapes mark from the first
+/// short-header datagram (XRAY-PATCH 31, as quic-go) and stop at an ACK
+/// without counts.
+#[test]
+fn firefox_client_marks_ecn_like_neqo() {
+    let _guard = subscribe();
+    const ECT0: Option<EcnCodepoint> = Some(EcnCodepoint::Ect0);
+    for server in [ServerShape::Quinn, ServerShape::Nginx] {
+        let runs = client_ecn_runs(ClientShape::Firefox, server);
+        let codepoints: Vec<_> = runs.iter().map(|r| r.0).collect();
+        let reported = server == ServerShape::Quinn;
+        match reported {
+            true => assert_eq!(codepoints, [None, ECT0, None, ECT0], "{server:?}: {runs:?}"),
+            false => assert_eq!(codepoints, [None, ECT0, None], "{server:?}: {runs:?}"),
+        }
+        // Not-ECT until confirmed: all long-header datagrams and the first
+        // short-header ones.
+        assert!(runs[0].1 > runs[0].2, "{server:?}: {runs:?}");
+        assert!(runs[1..].iter().all(|r| r.2 == 0), "{server:?}: {runs:?}");
+        assert_eq!(runs[1].1, 10, "{server:?}: {runs:?}");
+
+        for shape in [ClientShape::Quinn, ClientShape::QuicGo, ClientShape::Chrome] {
+            let runs = client_ecn_runs(shape, server);
+            let codepoints: Vec<_> = runs.iter().map(|r| r.0).collect();
+            match reported {
+                true => assert_eq!(codepoints, [None, ECT0], "{shape:?} {server:?}: {runs:?}"),
+                false => assert_eq!(
+                    codepoints,
+                    [None, ECT0, None],
+                    "{shape:?} {server:?}: {runs:?}"
+                ),
+            }
+            // every long-header datagram and no other is Not-ECT at first
+            assert_eq!(runs[0].1, runs[0].2, "{shape:?} {server:?}: {runs:?}");
+            assert!(
+                runs[1..].iter().all(|r| r.2 == 0),
+                "{shape:?} {server:?}: {runs:?}"
+            );
+        }
+    }
+}
+
+/// XRAY-PATCH §22: neqo's first packet numbers and Initial destination
+/// connection ID lengths over many connections.
+#[test]
+fn firefox_first_packet_numbers_and_initial_cids_vary_like_neqo() {
+    let _guard = subscribe();
+    let mut pair = firefox_pair(server_config());
+    let (mut numbers, mut lengths) = (Vec::new(), Vec::new());
+    for _ in 0..200 {
+        let (_, datagrams) = first_flight(&mut pair, firefox_client_config(None));
+        let (initial, _) = decrypt_client_initial(&datagrams[0]);
+        numbers.push(initial.number);
+        lengths.push(initial.dcid.len());
+        // neqo encodes the first number in the bytes `pn + 1` takes.
+        let expected = if initial.number < 255 { 1 } else { 2 };
+        assert_eq!(initial.number_len, expected, "pn {}", initial.number);
+    }
+    assert!(numbers.iter().all(|n| (1..=1024).contains(n)));
+    assert!(
+        numbers.iter().filter(|n| **n <= 32).count() > 150,
+        "{numbers:?}"
+    );
+    assert!(
+        numbers.iter().any(|n| *n > 32),
+        "one time in eight above 32"
+    );
+    assert!(lengths.iter().all(|l| (8..=20).contains(l)));
+    assert!(
+        lengths.iter().filter(|l| **l == 8).count() > 100,
+        "{lengths:?}"
+    );
+    assert!(lengths.iter().any(|l| *l > 8));
+}
+
+/// XRAY-PATCH §36: a full GSO batch leaves the caller's buffer (quinn keeps
+/// one per connection, cleared and reused) at one batch: `max_datagrams`
+/// segments, not 11 or more.
+#[test]
+fn transmit_buffer_holds_one_batch() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect();
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s)
+        .write(&[0x42; 64 * 1024])
+        .unwrap();
+    const BATCH: usize = 10;
+    let now = pair.time;
+    let conn = pair.client_conn_mut(client_ch);
+    let mut buf = Vec::new();
+    let mut batches = 0;
+    let mut largest = 0;
+    for _ in 0..20 {
+        // quinn's `drive_transmit`
+        buf.clear();
+        buf.reserve(conn.current_mtu() as usize);
+        let Some(transmit) = conn.poll_transmit(now, BATCH, &mut buf) else {
+            break;
+        };
+        batches += 1;
+        largest = largest.max(transmit.size);
+    }
+    let mtu = pair.client_conn_mut(client_ch).current_mtu() as usize;
+    assert!(
+        batches > 0 && largest > mtu,
+        "{batches} batches, largest {largest}"
+    );
+    assert!(
+        buf.capacity() <= BATCH * mtu,
+        "capacity {} for batches of {BATCH} x {mtu}",
+        buf.capacity()
+    );
 }

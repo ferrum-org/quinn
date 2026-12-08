@@ -4,6 +4,7 @@ use tracing::trace;
 
 use super::{
     mtud::MtuDiscovery,
+    neqo_ecn::NeqoEcn,
     pacing::Pacer,
     spaces::{PacketSpace, SentPacket},
 };
@@ -18,6 +19,8 @@ pub(super) struct PathData {
     pub(super) rtt: RttEstimator,
     /// Whether we're enabling ECN on outgoing packets
     pub(super) sending_ecn: bool,
+    /// neqo's ECN validation, which a Firefox client follows instead (ferrum patch 27)
+    pub(super) neqo_ecn: Option<NeqoEcn>,
     /// Congestion controller state
     pub(super) congestion: Box<dyn congestion::Controller>,
     /// Pacing state
@@ -71,6 +74,7 @@ impl PathData {
             remote,
             rtt: RttEstimator::new(config.initial_rtt),
             sending_ecn: true,
+            neqo_ecn: None,
             pacing: Pacer::new(
                 config.initial_rtt,
                 congestion.initial_window(),
@@ -88,7 +92,7 @@ impl PathData {
                 .as_ref()
                 .filter(|_| allow_mtud)
                 .map_or(
-                    MtuDiscovery::disabled(config.get_initial_mtu(), config.min_mtu),
+                    MtuDiscovery::disabled(config.get_initial_mtu()),
                     |mtud_config| {
                         MtuDiscovery::new(
                             config.get_initial_mtu(),
@@ -120,6 +124,7 @@ impl PathData {
             rtt: prev.rtt,
             pacing: Pacer::new(smoothed_rtt, congestion.window(), prev.current_mtu(), now),
             sending_ecn: true,
+            neqo_ecn: None,
             congestion,
             challenge: None,
             challenge_pending: false,
@@ -145,7 +150,7 @@ impl PathData {
             .congestion_controller_factory
             .clone()
             .build(now, config.get_initial_mtu());
-        self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
+        self.mtud.reset(config.get_initial_mtu());
         self.pacing = Pacer::new(
             self.rtt.get(),
             self.congestion.initial_window(),
@@ -327,9 +332,21 @@ impl RttEstimator {
         self.min
     }
 
-    // PTO computed as described in RFC9002#6.2.1
+    /// XRAY-PATCH §14: the estimate for a controller, `None` before a sample
+    pub(crate) fn sample(&self) -> Option<crate::congestion::RttSample> {
+        Some(crate::congestion::RttSample {
+            smoothed: self.smoothed?,
+            min: self.min,
+        })
+    }
+
+    // PTO computed as described in RFC9002#6.2.1; XRAY-PATCH §16: before an
+    // RTT sample twice the initial RTT, like quic-go (RFC 9002: three times)
     pub(crate) fn pto_base(&self) -> Duration {
-        self.get() + cmp::max(4 * self.var, TIMER_GRANULARITY)
+        match self.smoothed {
+            None => 2 * self.latest,
+            Some(smoothed) => smoothed + cmp::max(4 * self.var, TIMER_GRANULARITY),
+        }
     }
 
     pub(crate) fn update(&mut self, ack_delay: Duration, rtt: Duration) {
@@ -461,6 +478,15 @@ impl InFlight {
 mod tests {
     use super::*;
 
+    /// XRAY-PATCH §16: quic-go's PTO is twice the initial RTT before a sample.
+    #[test]
+    fn pto_before_a_sample_is_twice_the_initial_rtt() {
+        let mut rtt = RttEstimator::new(Duration::from_millis(100));
+        assert_eq!(rtt.pto_base(), Duration::from_millis(200));
+        rtt.update(Duration::ZERO, Duration::from_millis(100));
+        assert_eq!(rtt.pto_base(), Duration::from_millis(300));
+    }
+
     #[test]
     fn reset_refreshes_pacer_budget() {
         let now = Instant::now();
@@ -473,16 +499,16 @@ mod tests {
         for _ in 0..1000 {
             if path
                 .pacing
-                .delay(path.rtt.get(), mtu.into(), mtu, window, now)
+                .delay(path.rtt.get(), mtu.into(), mtu, window, None, now)
                 .is_some()
             {
                 break;
             }
-            path.pacing.on_transmit(mtu);
+            path.pacing.on_transmit(now, mtu);
         }
         assert!(
             path.pacing
-                .delay(path.rtt.get(), mtu.into(), mtu, window, now)
+                .delay(path.rtt.get(), mtu.into(), mtu, window, None, now)
                 .is_some()
         );
 
@@ -494,6 +520,7 @@ mod tests {
                 path.current_mtu().into(),
                 path.current_mtu(),
                 path.congestion.window(),
+                None,
                 now
             ),
             None

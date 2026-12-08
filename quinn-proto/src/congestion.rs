@@ -1,6 +1,6 @@
 //! Logic for controlling the rate at which data is sent
 
-use crate::Instant;
+use crate::{Duration, Instant};
 use crate::connection::RttEstimator;
 use std::any::Any;
 use std::sync::Arc;
@@ -31,6 +31,34 @@ pub trait Controller: Send + Sync {
         bytes: u64,
         app_limited: bool,
         rtt: &RttEstimator,
+    ) {
+    }
+
+    /// XRAY-PATCH §14: a data-space packet was sent; `bytes_in_flight`
+    /// includes it when it is ack-eliciting (quic-go `OnPacketSent`)
+    #[allow(unused_variables)]
+    fn on_packet_sent(
+        &mut self,
+        now: Instant,
+        packet_number: u64,
+        bytes: u64,
+        bytes_in_flight: u64,
+        ack_eliciting: bool,
+    ) {
+    }
+
+    /// XRAY-PATCH §14: the ack-eliciting data-space packets one ACK (or a loss
+    /// timer) acknowledged and declared lost, as ascending `(number, bytes)`,
+    /// with the bytes in flight before and the RTT after the ACK's sample
+    /// (`None` before the first; quic-go `OnCongestionEventEx`)
+    #[allow(unused_variables)]
+    fn on_packets_acked_and_lost(
+        &mut self,
+        now: Instant,
+        prior_in_flight: u64,
+        acked: &[(u64, u64)],
+        lost: &[(u64, u64)],
+        rtt: Option<RttSample>,
     ) {
     }
 
@@ -65,6 +93,12 @@ pub trait Controller: Send + Sync {
     /// Number of ack-eliciting bytes that may be in flight
     fn window(&self) -> u64;
 
+    /// A non-zero send rate in bytes/s for the pacer, instead of 1.25 windows
+    /// per RTT (XRAY-PATCH §4: Hysteria's Brutal paces at its configured rate)
+    fn pacing_rate(&self) -> Option<u64> {
+        None
+    }
+
     /// Retrieve implementation-specific metrics used to populate `qlog` traces when they are enabled
     fn metrics(&self) -> ControllerMetrics {
         ControllerMetrics {
@@ -82,6 +116,15 @@ pub trait Controller: Send + Sync {
 
     /// Returns Self for use in down-casting to extract implementation details
     fn into_any(self: Box<Self>) -> Box<dyn Any>;
+}
+
+/// XRAY-PATCH §14: the path's RTT estimate as a controller sees it
+#[derive(Clone, Copy, Debug)]
+pub struct RttSample {
+    /// Smoothed RTT (RFC 9002)
+    pub smoothed: Duration,
+    /// Minimum RTT, ignoring ack delay
+    pub min: Duration,
 }
 
 /// Common congestion controller metrics

@@ -90,7 +90,14 @@ impl SendBuffer {
     /// - The second return value indicates whether the length needs to be encoded
     ///   in the STREAM frames metadata (`true`), or whether it can be omitted
     ///   since the selected range will fill the whole packet.
-    pub(super) fn poll_transmit(&mut self, mut max_len: usize) -> (Range<u64>, bool) {
+    ///
+    /// XRAY-PATCH: new data does not cross a multiple of `boundary`
+    /// (`TransportConfig::stream_packet_boundary`).
+    pub(super) fn poll_transmit_bounded(
+        &mut self,
+        mut max_len: usize,
+        boundary: Option<u64>,
+    ) -> (Range<u64>, bool) {
         debug_assert!(max_len >= 8 + 8);
         let mut encode_length = false;
 
@@ -121,14 +128,16 @@ impl SendBuffer {
         if self.unsent != 0 {
             max_len -= VarInt::size(unsafe { VarInt::from_u64_unchecked(self.unsent) });
         }
-        if self.offset - self.unsent < max_len as u64 {
+        let limit = match boundary {
+            Some(boundary) => self.offset.min((self.unsent / boundary + 1) * boundary),
+            None => self.offset,
+        };
+        if limit - self.unsent < max_len as u64 {
             encode_length = true;
             max_len -= 8;
         }
 
-        let end = self
-            .offset
-            .min((max_len as u64).saturating_add(self.unsent));
+        let end = limit.min((max_len as u64).saturating_add(self.unsent));
         let result = self.unsent..end;
         self.unsent = end;
         (result, encode_length)
@@ -204,6 +213,13 @@ impl SendBuffer {
 }
 
 #[cfg(test)]
+impl SendBuffer {
+    pub(super) fn poll_transmit(&mut self, max_len: usize) -> (Range<u64>, bool) {
+        self.poll_transmit_bounded(max_len, None)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -223,6 +239,19 @@ mod tests {
             buf.poll_transmit(58),
             (MSG.len() as u64..MSG.len() as u64, true)
         );
+    }
+
+    /// XRAY-PATCH: new data stops at each multiple of the boundary, length encoded.
+    #[test]
+    fn bounded_transmit_stops_at_each_boundary() {
+        let mut buf = SendBuffer::new();
+        buf.write(Bytes::from_static(&[0; 250]));
+        assert_eq!(buf.poll_transmit_bounded(50, Some(100)), (0..50, false));
+        assert_eq!(buf.poll_transmit_bounded(1000, Some(100)), (50..100, true));
+        assert_eq!(buf.poll_transmit_bounded(1000, Some(100)), (100..200, true));
+        buf.retransmit(20..40);
+        assert_eq!(buf.poll_transmit_bounded(1000, Some(100)), (20..40, true));
+        assert_eq!(buf.poll_transmit_bounded(1000, Some(100)), (200..250, true));
     }
 
     #[test]

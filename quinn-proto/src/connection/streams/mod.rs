@@ -15,7 +15,7 @@ use crate::{
 };
 
 mod recv;
-use recv::Recv;
+use recv::{Recv, WindowTuning};
 pub use recv::{Chunks, ReadError, ReadableError};
 
 mod send;
@@ -26,6 +26,9 @@ pub use send::{FinishError, WriteError, Written};
 mod state;
 #[allow(unreachable_pub)] // fuzzing only
 pub use state::StreamsState;
+
+/// XRAY-PATCH: how much a stream may hold past the send window.
+const IDLE_STREAM_WRITE: u64 = 16 * 1024;
 
 /// Access to streams
 pub struct Streams<'a> {
@@ -71,11 +74,13 @@ impl<'a> Streams<'a> {
 
         let x = self.state.next_reported_remote[dir as usize];
         self.state.next_reported_remote[dir as usize] = x + 1;
-        if dir == Dir::Bi {
+        let id = StreamId::new(!self.state.side, dir, x);
+        // XRAY-PATCH §37: not if §2's reset already freed its send half.
+        if dir == Dir::Bi && self.state.send.contains_key(&id) {
             self.state.send_streams += 1;
         }
 
-        Some(StreamId::new(!self.state.side, dir, x))
+        Some(id)
     }
 
     #[cfg(fuzzing)]
@@ -134,11 +139,13 @@ impl RecvStream<'_> {
     /// Discards unread data and notifies the peer to stop transmitting. Once stopped, further
     /// attempts to operate on a stream will yield `ClosedStream` errors.
     pub fn stop(&mut self, error_code: VarInt) -> Result<(), ClosedStream> {
+        self.state.materialize_remote(self.id);
+        let initial = self.state.initial_recv_max_data(self.id);
         let mut entry = match self.state.recv.entry(self.id) {
             hash_map::Entry::Occupied(s) => s,
             hash_map::Entry::Vacant(_) => return Err(ClosedStream { _private: () }),
         };
-        let stream = get_or_insert_recv(self.state.stream_receive_window)(entry.get_mut());
+        let stream = get_or_insert_recv(initial)(entry.get_mut());
 
         let (read_credits, stop_sending) = stream.stop()?;
         if stop_sending.should_transmit() {
@@ -168,6 +175,7 @@ impl RecvStream<'_> {
     /// After returning `Ok(Some(_))` once, stream state will be discarded and all future calls will
     /// return `Err(ClosedStream)`.
     pub fn received_reset(&mut self) -> Result<Option<VarInt>, ClosedStream> {
+        self.state.materialize_remote(self.id);
         let hash_map::Entry::Occupied(entry) = self.state.recv.entry(self.id) else {
             return Err(ClosedStream { _private: () });
         };
@@ -240,8 +248,10 @@ impl<'a> SendStream<'a> {
             return Err(WriteError::Blocked);
         }
 
-        let limit = self.state.write_limit();
+        let mut limit = self.state.write_limit();
+        let peer_limit = self.state.max_data - self.state.data_sent;
 
+        self.state.materialize_remote(self.id);
         let max_send_data = self.state.max_send_data(self.id);
 
         let stream = self
@@ -250,6 +260,14 @@ impl<'a> SendStream<'a> {
             .get_mut(&self.id)
             .map(get_or_insert_send(max_send_data))
             .ok_or(WriteError::ClosedStream)?;
+
+        // XRAY-PATCH: a stream holding less than IDLE_STREAM_WRITE may write up to it past
+        // the shared send window, so bulk streams holding it cannot delay a small reply,
+        // also one that follows a header still in flight (a Hysteria TCPResponse).
+        let own = stream.pending.buffered();
+        if limit == 0 && own < IDLE_STREAM_WRITE && !stream.fin_pending {
+            limit = peer_limit.min(IDLE_STREAM_WRITE - own);
+        }
 
         if limit == 0 {
             trace!(
@@ -296,6 +314,7 @@ impl<'a> SendStream<'a> {
         match self.state.send.get(&self.id).as_ref() {
             Some(Some(s)) => Ok(s.stop_reason),
             Some(None) => Ok(None),
+            None if self.state.remote_unopened(self.id) => Ok(None),
             None => Err(ClosedStream { _private: () }),
         }
     }
@@ -306,6 +325,7 @@ impl<'a> SendStream<'a> {
     ///
     /// [`StreamEvent::Finished`]: crate::StreamEvent::Finished
     pub fn finish(&mut self) -> Result<(), FinishError> {
+        self.state.materialize_remote(self.id);
         let max_send_data = self.state.max_send_data(self.id);
         let stream = self
             .state
@@ -328,6 +348,7 @@ impl<'a> SendStream<'a> {
     /// # Panics
     /// - when applied to a receive stream
     pub fn reset(&mut self, error_code: VarInt) -> Result<(), ClosedStream> {
+        self.state.materialize_remote(self.id);
         let max_send_data = self.state.max_send_data(self.id);
         let stream = self
             .state
@@ -357,6 +378,7 @@ impl<'a> SendStream<'a> {
     /// # Panics
     /// - when applied to a receive stream
     pub fn set_priority(&mut self, priority: i32) -> Result<(), ClosedStream> {
+        self.state.materialize_remote(self.id);
         let max_send_data = self.state.max_send_data(self.id);
         let stream = self
             .state
@@ -374,6 +396,9 @@ impl<'a> SendStream<'a> {
     /// # Panics
     /// - when applied to a receive stream
     pub fn priority(&self) -> Result<i32, ClosedStream> {
+        if self.state.remote_unopened(self.id) {
+            return Ok(0);
+        }
         let stream = self
             .state
             .send

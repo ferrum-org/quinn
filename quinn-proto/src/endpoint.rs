@@ -1,10 +1,12 @@
 use std::{
     collections::{HashMap, hash_map},
     convert::TryFrom,
-    fmt, mem,
+    fmt,
+    hash::{DefaultHasher, Hash, Hasher},
+    mem,
     net::{IpAddr, SocketAddr},
     ops::{Index, IndexMut},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -19,10 +21,10 @@ use tracing::{debug, error, trace, warn};
 
 use crate::{
     Duration, INITIAL_MTU, Instant, MAX_CID_SIZE, MIN_INITIAL_SIZE, RESET_TOKEN_SIZE, ResetToken,
-    Side, Transmit, TransportConfig, TransportError,
+    Side, SystemTime, Transmit, TransportConfig, TransportError, UNIX_EPOCH,
     cid_generator::ConnectionIdGenerator,
     coding::BufMutExt,
-    config::{ClientConfig, EndpointConfig, ServerConfig},
+    config::{ClientConfig, ClientShape, EndpointConfig, ServerConfig},
     connection::{Connection, ConnectionError, SideArgs},
     crypto::{self, Keys, UnsupportedVersion},
     frame,
@@ -181,23 +183,29 @@ impl Endpoint {
                 // RFC 9000 §5.2.2: "Servers MUST drop smaller packets that specify unsupported
                 // versions." Responding to short packets would let a spoofed source elicit a
                 // Version Negotiation packet larger than the datagram that triggered it.
-                if datagram_len < MIN_INITIAL_SIZE as usize {
+                // nginx answers them (ferrum patch 25).
+                if datagram_len < MIN_INITIAL_SIZE as usize && !self.config.nginx_stateless {
                     debug!("dropping short packet with unsupported version");
                     return None;
                 }
                 trace!("sending version negotiation");
                 // Negotiate versions
                 Header::VersionNegotiate {
-                    random: self.rng.random::<u8>() | 0x40,
+                    random: match self.config.nginx_stateless {
+                        true => 0x40,
+                        false => self.rng.random::<u8>() | 0x40,
+                    },
                     src_cid: dst_cid,
                     dst_cid: src_cid,
                 }
                 .encode(buf);
                 // Grease with a reserved version
-                buf.write::<u32>(match version {
-                    0x0a1a_2a3a => 0x0a1a_2a4a,
-                    _ => 0x0a1a_2a3a,
-                });
+                if !self.config.nginx_stateless {
+                    buf.write::<u32>(match version {
+                        0x0a1a_2a3a => 0x0a1a_2a4a,
+                        _ => 0x0a1a_2a3a,
+                    });
+                }
                 for &version in &self.config.supported_versions {
                     buf.write(version);
                 }
@@ -280,6 +288,12 @@ impl Endpoint {
         dst_cid: ConnectionId,
         buf: &mut Vec<u8>,
     ) -> Option<Transmit> {
+        // XRAY-PATCH 29: an endpoint with no server side (a client) stays
+        // silent, as quic-go's transport without a reset key and as browsers
+        if self.server_config.is_none() {
+            debug!("dropping packet of no connection: no server side");
+            return None;
+        }
         if self
             .last_stateless_reset
             .is_some_and(|last| last + self.config.min_reset_interval > now)
@@ -303,6 +317,28 @@ impl Endpoint {
                 return None;
             }
         };
+        // nginx's size, also smaller than the inciting packet, and its limit
+        // per address (ferrum patch 25)
+        let nginx_len = match self.config.nginx_stateless {
+            true => match nginx_reset_len(inciting_dgram_len, self.rng.random()) {
+                None => {
+                    debug!(
+                        "ignoring unexpected {} byte packet: nginx resets larger ones",
+                        inciting_dgram_len
+                    );
+                    return None;
+                }
+                Some(_) if !nginx_reset_allowed(addresses.remote, &mut self.rng) => {
+                    debug!(
+                        "ignoring unexpected packet: nginx resets {} once a second",
+                        addresses.remote
+                    );
+                    return None;
+                }
+                len => len,
+            },
+            false => None,
+        };
 
         debug!(
             "sending stateless reset for {} to {}",
@@ -311,7 +347,9 @@ impl Endpoint {
         self.last_stateless_reset = Some(now);
         // Resets with at least this much padding can't possibly be distinguished from real packets
         const IDEAL_MIN_PADDING_LEN: usize = MIN_PADDING_LEN + MAX_CID_SIZE;
-        let padding_len = if max_padding_len <= IDEAL_MIN_PADDING_LEN {
+        let padding_len = if let Some(len) = nginx_len {
+            len - RESET_TOKEN_SIZE
+        } else if max_padding_len <= IDEAL_MIN_PADDING_LEN {
             max_padding_len
         } else {
             self.rng
@@ -352,7 +390,24 @@ impl Endpoint {
             return Err(ConnectError::UnsupportedVersion);
         }
 
-        let remote_id = (config.initial_dst_cid_provider)();
+        // quic-go `GenerateConnectionIDForInitial` (8 to 20 bytes), the
+        // `ChromeParrot` 8 and neqo's.
+        let remote_id = match config.transport.client_shape {
+            ClientShape::Quinn => (config.initial_dst_cid_provider)(),
+            ClientShape::QuicGo => {
+                let len = 8 + usize::from(self.rng.random::<u8>() % 13);
+                ConnectionId::new(&self.rng.random::<[u8; MAX_CID_SIZE]>()[..len])
+            }
+            ClientShape::Chrome | ClientShape::Chrome120 => {
+                ConnectionId::new(&self.rng.random::<[u8; 8]>())
+            }
+            // neqo `ConnectionId::generate_initial` (ferrum patch 22): 8 to
+            // 20 bytes, 8 more than half the time.
+            ClientShape::Firefox | ClientShape::Firefox148 => {
+                let len = firefox_initial_cid_len(self.rng.random::<u8>());
+                ConnectionId::new(&self.rng.random::<[u8; MAX_CID_SIZE]>()[..len])
+            }
+        };
         trace!(initial_dcid = %remote_id);
 
         let ch = ConnectionHandle(self.connections.vacant_key());
@@ -1356,4 +1411,145 @@ struct FourTuple {
     remote: SocketAddr,
     // A single socket can only listen on a single port, so no need to store it explicitly
     local_ip: Option<IpAddr>,
+}
+
+/// neqo `ConnectionId::generate_initial`'s length for the random byte `v`:
+/// `max(8, 5 + (v & (v >> 4)))`, 8 to 20 (ferrum patch 22).
+fn firefox_initial_cid_len(v: u8) -> usize {
+    usize::from(8.max(5 + (v & (v >> 4))))
+}
+
+/// nginx 1.30's stateless reset size for an inciting datagram of `len`
+/// bytes and the random `v` (`ngx_quic_send_stateless_reset`): none up to
+/// 41 bytes, one byte less up to 43, else 43 bytes up to one under the
+/// datagram, at most 1199 (ferrum patch 25).
+fn nginx_reset_len(len: usize, v: u16) -> Option<usize> {
+    const MIN_PKT_LEN: usize = 41;
+    const MIN_SR_PACKET: usize = 43;
+    const MAX_SR_PACKET: usize = 1200;
+    if len <= MIN_PKT_LEN {
+        None
+    } else if len <= MIN_SR_PACKET {
+        Some(len - 1)
+    } else {
+        let max = len.min(MAX_SR_PACKET);
+        Some(MIN_SR_PACKET + usize::from(v) % (max - MIN_SR_PACKET))
+    }
+}
+
+/// nginx 1.30's limit of one stateless reset a second per client address
+/// and port (`ngx_quic_stateless_reset_filter`, ferrum patch 25): each
+/// second a new salt and a cleared 64 KiB map, three salted hashes of the
+/// address each set a bit, and an address whose three bits were all set
+/// gets none.
+struct NginxResetFilter {
+    second: u64,
+    salt: u8,
+    bitmap: [u8; 1 << 16],
+}
+
+impl NginxResetFilter {
+    const fn new() -> Self {
+        Self {
+            second: 0,
+            salt: 0,
+            bitmap: [0; 1 << 16],
+        }
+    }
+
+    /// Whether `remote` may get a reset in the wall-clock `second`; `salt`
+    /// draws a new second's salt
+    fn allows(&mut self, second: u64, salt: impl FnOnce() -> u8, remote: SocketAddr) -> bool {
+        if self.second != second {
+            self.second = second;
+            self.salt = salt();
+            self.bitmap.fill(0);
+        }
+        let mut hit = 0;
+        for i in 0..3 {
+            let mut hasher = DefaultHasher::new();
+            (self.salt.wrapping_add(i), remote).hash(&mut hasher);
+            let hash = hasher.finish();
+            let (n, m) = (usize::from(hash as u16), 1u8 << ((hash >> 16) % 8));
+            match self.bitmap[n] & m {
+                0 => self.bitmap[n] |= m,
+                _ => hit += 1,
+            }
+        }
+        hit < 3
+    }
+}
+
+/// [`NginxResetFilter::allows`] now (nginx's `ngx_time()`), with one map
+/// for the process as nginx has one for a worker (ferrum patch 25).
+fn nginx_reset_allowed(remote: SocketAddr, rng: &mut StdRng) -> bool {
+    static FILTER: Mutex<NginxResetFilter> = Mutex::new(NginxResetFilter::new());
+    let second = (SystemTime::now().duration_since(UNIX_EPOCH)).map_or(0, |t| t.as_secs());
+    let mut filter = FILTER.lock().unwrap_or_else(PoisonError::into_inner);
+    filter.allows(second, || rng.random(), remote)
+}
+
+#[cfg(test)]
+mod firefox_tests {
+    use super::firefox_initial_cid_len;
+
+    #[test]
+    fn firefox_initial_cid_lengths_are_neqos() {
+        let mut counts = [0usize; 21];
+        for v in 0..=255u8 {
+            counts[firefox_initial_cid_len(v)] += 1;
+        }
+        assert_eq!(counts[..8].iter().sum::<usize>(), 0);
+        assert_eq!(counts[8..].iter().sum::<usize>(), 256);
+        // neqo: "Bias selection toward picking 8 (>50% of the time)".
+        assert!(counts[8] > 128, "{counts:?}");
+        assert_eq!(counts[20], 1, "only 0xff has v & v >> 4 == 15");
+        assert_eq!(firefox_initial_cid_len(0x00), 8);
+        assert_eq!(firefox_initial_cid_len(0x44), 9);
+        assert_eq!(firefox_initial_cid_len(0xff), 20);
+    }
+}
+
+#[cfg(test)]
+mod nginx_tests {
+    use super::{NginxResetFilter, nginx_reset_len};
+
+    #[test]
+    fn nginx_resets_an_address_and_port_once_a_second() {
+        let mut filter = Box::new(NginxResetFilter::new());
+        let mut salts = 0;
+        let mut allows = |second, remote: &str| {
+            let salt = || {
+                salts += 1;
+                7
+            };
+            filter.allows(second, salt, remote.parse().unwrap())
+        };
+        assert!(allows(100, "192.0.2.1:4000"));
+        assert!(!allows(100, "192.0.2.1:4000"));
+        assert!(allows(100, "192.0.2.1:4001"));
+        assert!(allows(100, "[2001:db8::1]:4000"));
+        assert!(!allows(100, "[2001:db8::1]:4000"));
+        // A new second forgets them.
+        assert!(allows(101, "192.0.2.1:4000"));
+        assert!(!allows(101, "192.0.2.1:4000"));
+        assert!(!allows(101, "192.0.2.1:4000"));
+        assert!(allows(105, "192.0.2.1:4000"));
+        assert_eq!(salts, 3);
+    }
+
+    #[test]
+    fn nginx_reset_lengths_are_nginxs() {
+        assert_eq!(nginx_reset_len(21, 0), None);
+        assert_eq!(nginx_reset_len(41, 0), None);
+        assert_eq!(nginx_reset_len(42, 0), Some(41));
+        assert_eq!(nginx_reset_len(43, u16::MAX), Some(42));
+        assert_eq!(nginx_reset_len(44, u16::MAX), Some(43));
+        // 43 + v % (min(len, 1200) - 43)
+        assert_eq!(nginx_reset_len(50, 6), Some(49));
+        assert_eq!(nginx_reset_len(50, 7), Some(43));
+        assert_eq!(nginx_reset_len(1200, 1156), Some(1199));
+        assert_eq!(nginx_reset_len(1500, 1156), Some(1199));
+        assert_eq!(nginx_reset_len(1500, 1157), Some(43));
+    }
 }

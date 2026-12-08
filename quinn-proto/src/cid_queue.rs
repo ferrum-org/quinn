@@ -10,8 +10,12 @@ type CidData = (ConnectionId, Option<ResetToken>);
 /// May contain gaps due to packet loss or reordering
 #[derive(Debug)]
 pub(crate) struct CidQueue {
-    /// Ring buffer indexed by `self.cursor`
-    buffer: [Option<CidData>; Self::LEN],
+    /// Ring buffer indexed by `self.cursor`, of which the first `limit`
+    /// entries are used
+    buffer: [Option<CidData>; Self::MAX_LEN],
+    /// The connection IDs kept: our `active_connection_id_limit`
+    /// (XRAY-PATCH §22: `LEN`, or a Firefox client's 8)
+    limit: usize,
     /// Index at which circular buffer addressing is based
     cursor: usize,
     /// Sequence number of `self.buffer[cursor]`
@@ -22,10 +26,16 @@ pub(crate) struct CidQueue {
 
 impl CidQueue {
     pub(crate) fn new(cid: ConnectionId) -> Self {
-        let mut buffer = [None; Self::LEN];
+        Self::with_limit(cid, Self::LEN)
+    }
+
+    /// A queue keeping up to `limit` (at most [`Self::MAX_LEN`]) IDs
+    pub(crate) fn with_limit(cid: ConnectionId, limit: usize) -> Self {
+        let mut buffer = [None; Self::MAX_LEN];
         buffer[0] = Some((cid, None));
         Self {
             buffer,
+            limit: limit.clamp(2, Self::MAX_LEN),
             cursor: 0,
             offset: 0,
         }
@@ -46,17 +56,17 @@ impl CidQueue {
         };
 
         let retired_count = cid.retire_prior_to.saturating_sub(self.offset);
-        if index >= Self::LEN as u64 + retired_count {
+        if index >= self.limit as u64 + retired_count {
             return Err(InsertError::ExceedsLimit);
         }
 
         // Discard retired CIDs, if any
-        for i in 0..(retired_count.min(Self::LEN as u64) as usize) {
-            self.buffer[(self.cursor + i) % Self::LEN] = None;
+        for i in 0..(retired_count.min(self.limit as u64) as usize) {
+            self.buffer[(self.cursor + i) % self.limit] = None;
         }
 
         // Record the new CID
-        let index = ((self.cursor as u64 + index) % Self::LEN as u64) as usize;
+        let index = ((self.cursor as u64 + index) % self.limit as u64) as usize;
         self.buffer[index] = Some((cid.id, Some(cid.reset_token)));
 
         if retired_count == 0 {
@@ -66,22 +76,22 @@ impl CidQueue {
         // The active CID was retired. Find the first known CID with sequence number of at least
         // retire_prior_to, and inform the caller that all prior CIDs have been retired, and of
         // the new CID's reset token.
-        self.cursor = ((self.cursor as u64 + retired_count) % Self::LEN as u64) as usize;
+        self.cursor = ((self.cursor as u64 + retired_count) % self.limit as u64) as usize;
         let (i, (_, token)) = self
             .iter()
             .next()
             .expect("it is impossible to retire a CID without supplying a new one");
-        self.cursor = (self.cursor + i) % Self::LEN;
+        self.cursor = (self.cursor + i) % self.limit;
         let orig_offset = self.offset;
         self.offset = cid.retire_prior_to + i as u64;
         // We don't immediately retire CIDs in the range (orig_offset +
-        // Self::LEN)..self.offset. These are CIDs that we haven't yet received from a
+        // limit)..self.offset. These are CIDs that we haven't yet received from a
         // NEW_CONNECTION_ID frame, since having previously received them would violate the
-        // connection ID limit we specified based on Self::LEN. If we do receive a such a frame
+        // connection ID limit we specified based on the limit. If we do receive a such a frame
         // in the future, e.g. due to reordering, we'll retire it then. This ensures we can't be
         // made to buffer an arbitrarily large number of RETIRE_CONNECTION_ID frames.
         Ok(Some((
-            orig_offset..self.offset.min(orig_offset + Self::LEN as u64),
+            orig_offset..self.offset.min(orig_offset + self.limit as u64),
             token.expect("non-initial CID missing reset token"),
         )))
     }
@@ -94,14 +104,14 @@ impl CidQueue {
 
         let orig_offset = self.offset;
         self.offset += i as u64;
-        self.cursor = (self.cursor + i) % Self::LEN;
+        self.cursor = (self.cursor + i) % self.limit;
         Some((cid_data.1.unwrap(), orig_offset..self.offset))
     }
 
     /// Iterate CIDs in CidQueue that are not `None`, including the active CID
     fn iter(&self) -> impl Iterator<Item = (usize, CidData)> + '_ {
-        (0..Self::LEN).filter_map(move |step| {
-            let index = (self.cursor + step) % Self::LEN;
+        (0..self.limit).filter_map(move |step| {
+            let index = (self.cursor + step) % self.limit;
             self.buffer[index].map(|cid_data| (step, cid_data))
         })
     }
@@ -123,6 +133,8 @@ impl CidQueue {
     }
 
     pub(crate) const LEN: usize = 5;
+    /// The largest `limit`
+    pub(crate) const MAX_LEN: usize = 8;
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -299,5 +311,30 @@ mod tests {
         assert!(q.next().is_none());
         assert_eq!(q.active(), initial_cid());
         assert_eq!(q.active_seq(), 0);
+    }
+
+    /// XRAY-PATCH §22: a Firefox client keeps the 8 IDs it allows.
+    #[test]
+    fn a_firefox_queue_keeps_eight_ids() {
+        let mut q = CidQueue::with_limit(initial_cid(), 8);
+        for i in 1..8 {
+            q.insert(cid(i, 0)).unwrap();
+        }
+        assert_eq!(q.insert(cid(8, 0)), Err(InsertError::ExceedsLimit));
+        for i in 1..8 {
+            assert_eq!(q.next().unwrap().1, (i - 1)..i);
+        }
+        assert!(q.next().is_none());
+        q.insert(cid(14, 0)).unwrap();
+        assert_eq!(q.insert(cid(15, 0)), Err(InsertError::ExceedsLimit));
+        // The default stays quinn's.
+        let mut q = CidQueue::new(initial_cid());
+        for i in 1..CidQueue::LEN as u64 {
+            q.insert(cid(i, 0)).unwrap();
+        }
+        assert_eq!(
+            q.insert(cid(CidQueue::LEN as u64, 0)),
+            Err(InsertError::ExceedsLimit)
+        );
     }
 }

@@ -25,8 +25,8 @@ use crate::{
     crypto::{self, KeyPair, Keys, PacketKey},
     frame::{self, Close, Datagram, FrameStruct, NewConnectionId, NewToken},
     packet::{
-        FixedLengthConnectionIdParser, Header, InitialHeader, InitialPacket, LongType, Packet,
-        PacketNumber, PartialDecode, SpaceId,
+        FixedLengthConnectionIdParser, Header, InitialHeader, InitialPacket, LONG_HEADER_FORM,
+        LongType, Packet, PacketNumber, PartialDecode, SpaceId,
     },
     range_set::ArrayRangeSet,
     shared::{
@@ -46,11 +46,17 @@ pub use assembler::Chunk;
 mod cid_state;
 use cid_state::CidState;
 
+mod chrome_chaos;
+mod chrome_initial;
+
 mod datagrams;
+
 use datagrams::DatagramState;
 pub use datagrams::{Datagrams, SendDatagramError};
 
 mod mtud;
+mod neqo_ecn;
+use neqo_ecn::NeqoEcn;
 mod pacing;
 
 mod packet_builder;
@@ -66,6 +72,8 @@ use paths::{PathData, PathResponses};
 pub(crate) mod qlog;
 
 mod send_buffer;
+
+pub(crate) mod sni_slicing;
 
 mod spaces;
 #[cfg(fuzzing)]
@@ -172,6 +180,8 @@ pub struct Connection {
     endpoint_events: VecDeque<EndpointEventInner>,
     /// Whether the spin bit is in use for this connection
     spin_enabled: bool,
+    /// XRAY-PATCH 28: the spin bit is always 0 when not in use (nginx, quic-go)
+    spin_zero: bool,
     /// Outgoing spin bit state
     spin: bool,
     /// Packet number spaces: initial, handshake, 1-RTT
@@ -190,6 +200,8 @@ pub struct Connection {
     permit_idle_reset: bool,
     /// Negotiated idle timeout
     idle_timeout: Option<Duration>,
+    /// XRAY-PATCH §19: when the handshake fails at the latest
+    handshake_deadline: Option<Instant>,
     /// The time we send next bundled ACK
     ///
     /// The goal is to wait long enough for the peer to acknowledge our previous
@@ -200,6 +212,9 @@ pub struct Connection {
     timers: TimerTable,
     /// Number of packets received which could not be authenticated
     authentication_failures: u64,
+    /// XRAY-PATCH §20: packets that arrived during the handshake before their keys (or, for
+    /// 1-RTT on a server, before the handshake completed), replayed once they can be processed
+    undecryptable: Vec<(Instant, SocketAddr, Option<EcnCodepoint>, PartialDecode)>,
     /// Why the connection was lost, if it has been
     error: Option<ConnectionError>,
     /// Identifies Data-space packet numbers to skip. Not used in earlier spaces.
@@ -233,6 +248,10 @@ pub struct Connection {
     /// Whether the last `poll_transmit` call yielded no data because there was
     /// no outgoing application data.
     app_limited: bool,
+    /// XRAY-PATCH §14: `(number, bytes)` of the data-space packets the ACK
+    /// being processed acknowledged and declared lost (reused buffers)
+    congestion_acked: Vec<(u64, u64)>,
+    congestion_lost: Vec<(u64, u64)>,
 
     streams: StreamsState,
     /// Surplus remote CIDs for future use on new paths
@@ -268,8 +287,17 @@ impl Connection {
         let path_validated = side_args.path_validated();
         let connection_side = ConnectionSide::from(side_args);
         let side = connection_side.side();
+        let mut rng = StdRng::from_seed(rng_seed);
+        // ferrum patch 22: neqo's client
+        let firefox = side.is_client() && config.client_shape.is_firefox();
         let initial_space = PacketSpace {
             crypto: Some(crypto.initial_keys(&init_cid, side)),
+            // `ChromeParrot` numbers the first Initial 1 (ferrum patch 7),
+            // neqo randomly (patch 22).
+            next_packet_number: match firefox {
+                true => firefox_first_packet_number(rng.random()),
+                false => u64::from(side.is_client() && config.client_shape.is_chrome()),
+            },
             ..PacketSpace::new(now)
         };
         let state = State::Handshake(state::Handshake {
@@ -277,7 +305,6 @@ impl Connection {
             expected_token: Bytes::new(),
             client_hello: None,
         });
-        let mut rng = StdRng::from_seed(rng_seed);
         let mut this = Self {
             endpoint_config,
             crypto,
@@ -312,7 +339,20 @@ impl Connection {
             retry_src_cid: None,
             events: VecDeque::new(),
             endpoint_events: VecDeque::new(),
-            spin_enabled: config.allow_spin && rng.random_ratio(7, 8),
+            // XRAY-PATCH 28: only quinn's own client shape runs the spin bit.
+            // Servers (nginx, quic-go) and quic-go clients always send 0, neqo
+            // a random bit per packet.
+            spin_enabled: config.allow_spin
+                && rng.random_ratio(7, 8)
+                && side.is_client()
+                && config.client_shape == crate::ClientShape::Quinn,
+            spin_zero: side.is_server()
+                || matches!(
+                    config.client_shape,
+                    crate::ClientShape::QuicGo
+                        | crate::ClientShape::Chrome
+                        | crate::ClientShape::Chrome120
+                ),
             spin: false,
             spaces: [initial_space, PacketSpace::new(now), PacketSpace::new(now)],
             highest_space: SpaceId::Initial,
@@ -324,8 +364,17 @@ impl Connection {
                 None | Some(VarInt(0)) => None,
                 Some(dur) => Some(Duration::from_millis(dur.0)),
             },
+            // XRAY-PATCH 19: quic-go fails the handshake twice its idle timeout
+            // after the start, nginx once (`client_header_timeout`).
+            handshake_deadline: config.handshake_idle_timeout.map(|idle| {
+                match side.is_server() && config.server_shape == crate::ServerShape::Nginx {
+                    true => now + idle,
+                    false => now + 2 * idle,
+                }
+            }),
             timers: TimerTable::default(),
             authentication_failures: 0,
+            undecryptable: Vec::new(),
             error: None,
             #[cfg(test)]
             packet_number_filter: match config.deterministic_packet_numbers {
@@ -338,14 +387,19 @@ impl Connection {
             path_responses: PathResponses::default(),
             close: false,
 
-            ack_frequency: AckFrequencyState::new(get_max_ack_delay(
-                &TransportParameters::default(),
-            )),
+            ack_frequency: AckFrequencyState::new(match (config.local_ack_delay, firefox) {
+                // The `max_ack_delay` it advertises (patches 40, 22).
+                (Some((delay, _)), _) => delay,
+                (None, true) => crate::transport_parameters::FIREFOX_MAX_ACK_DELAY,
+                (None, false) => get_max_ack_delay(&TransportParameters::default()),
+            }),
             next_bundled_ack_time: None,
 
             pto_count: 0,
 
             app_limited: false,
+            congestion_acked: Vec::new(),
+            congestion_lost: Vec::new(),
             receiving_ecn: false,
             total_authed_packets: 0,
 
@@ -359,11 +413,33 @@ impl Connection {
             ),
             datagrams: DatagramState::default(),
             config,
-            rem_cids: CidQueue::new(rem_cid),
+            rem_cids: match firefox {
+                // The `active_connection_id_limit` it advertises (patch 22).
+                true => {
+                    CidQueue::with_limit(rem_cid, crate::transport_parameters::FIREFOX_CID_LIMIT)
+                }
+                false => CidQueue::new(rem_cid),
+            },
             rng,
             stats: ConnectionStats::default(),
             version,
         };
+        // XRAY-PATCH: receive window auto-tuning ceilings.
+        this.streams.max_stream_receive_window = this.config.max_stream_receive_window.into();
+        this.streams.max_receive_window = this.config.max_receive_window.into();
+        this.streams.stream_packet_boundary = this.config.stream_packet_boundary;
+        // XRAY-PATCH 33: no auto-tuning until the application raises the limits.
+        if this.config.raised_stream_receive_window.is_some() {
+            this.streams.max_stream_receive_window = 0;
+            this.streams.max_receive_window = 0;
+        }
+        if firefox {
+            // The credit it advertises for the streams its peer opens (patch 22).
+            this.streams
+                .limit_peer_stream_credit(crate::transport_parameters::FIREFOX_PEER_STREAM_DATA);
+            // Its ECN marks (patch 27).
+            this.path.neqo_ecn = Some(NeqoEcn::new());
+        }
         if path_validated {
             this.on_path_validated();
         }
@@ -398,6 +474,7 @@ impl Connection {
             return Some(x);
         }
 
+        self.sync_congestion_limit();
         if let Some(event) = self.streams.poll() {
             return Some(Event::Stream(event));
         }
@@ -428,6 +505,7 @@ impl Connection {
     #[must_use]
     pub fn recv_stream(&mut self, id: StreamId) -> RecvStream<'_> {
         assert!(id.dir() == Dir::Bi || id.initiator() != self.side.side());
+        self.streams.rtt = self.path.rtt.get(); // XRAY-PATCH: for window auto-tuning
         RecvStream {
             id,
             state: &mut self.streams,
@@ -439,6 +517,7 @@ impl Connection {
     #[must_use]
     pub fn send_stream(&mut self, id: StreamId) -> SendStream<'_> {
         assert!(id.dir() == Dir::Bi || id.initiator() == self.side.side());
+        self.sync_congestion_limit();
         SendStream {
             id,
             state: &mut self.streams,
@@ -467,6 +546,11 @@ impl Connection {
         let max_datagrams = match self.config.enable_segmentation_offload {
             false => 1,
             true => max_datagrams,
+        };
+        // XRAY-PATCH 27: a batch ends at neqo's last ECN probe.
+        let max_datagrams = match self.path.neqo_ecn.as_ref().and_then(NeqoEcn::probes_left) {
+            Some(left) => max_datagrams.min(left),
+            None => max_datagrams,
         };
 
         let mut num_datagrams = 0;
@@ -526,6 +610,11 @@ impl Connection {
         let mut pad_datagram = false;
         let mut pad_datagram_to_mtu = false;
         let mut congestion_blocked = false;
+        // XRAY-PATCH §22: a Firefox client (neqo `pad_initial`) pads a
+        // datagram carrying an Initial with zeros after its last long-header
+        // packet, not with PADDING frames in it.
+        let firefox = self.side.is_client() && self.config.client_shape.is_firefox();
+        let mut zero_pad_datagram = false;
 
         // Iterate over all spaces and find data to send
         let mut space_idx = 0;
@@ -581,8 +670,14 @@ impl Connection {
             if !coalesce || buf_capacity - buf_end < MIN_PACKET_SPACE + tag_len {
                 // We need to send 1 more datagram and extend the buffer for that.
 
-                // Is 1 more datagram allowed?
-                if num_datagrams >= max_datagrams {
+                // Is 1 more datagram allowed? XRAY-PATCH 31: a batch of
+                // Not-ECT long-header datagrams ends before a marked 1-RTT one.
+                if num_datagrams >= max_datagrams
+                    || (buf.first().is_some_and(|&b| !self.marks_ect0(b))
+                        && space_id == SpaceId::Data
+                        && self.spaces[space_id].crypto.is_some()
+                        && self.marks_ect0(0))
+                {
                     // No more datagrams allowed
                     break;
                 }
@@ -629,6 +724,7 @@ impl Connection {
                         bytes_to_send,
                         self.path.current_mtu(),
                         self.path.congestion.window(),
+                        self.path.congestion.pacing_rate(),
                         now,
                     ) {
                         self.timers.set(Timer::Pacing, delay);
@@ -642,7 +738,8 @@ impl Connection {
 
                 // Finish current packet
                 if let Some(mut builder) = builder_storage.take() {
-                    if pad_datagram {
+                    let zero_pad = zero_pad_datagram && !builder.short_header;
+                    if pad_datagram && !zero_pad {
                         builder.pad_to(min_mtu);
                     }
 
@@ -677,10 +774,23 @@ impl Connection {
 
                         // Pad the current datagram to GSO segment size so it can be included in the
                         // GSO batch.
-                        builder.pad_to(segment_size as u16);
+                        if !zero_pad {
+                            builder.pad_to(segment_size as u16);
+                        }
                     }
 
                     builder.finish_and_track(now, self, sent_frames.take(), buf);
+                    if zero_pad {
+                        // A full GSO segment, or the path MTU like neqo's.
+                        let size = match num_datagrams > 1 || pad_datagram_to_mtu {
+                            true => segment_size,
+                            false => usize::from(self.path.current_mtu()).max(min_mtu.into()),
+                        };
+                        let end = (datagram_start + size).min(buf_capacity);
+                        if buf.len() < end {
+                            buf.resize(end, 0);
+                        }
+                    }
 
                     if num_datagrams == 1 {
                         // Set the segment size for this GSO batch to the size of the first UDP
@@ -710,6 +820,26 @@ impl Connection {
                     }
                 }
 
+                // XRAY-PATCH 30: nginx (`ngx_quic_path_limit`) sends exactly 3x
+                // what it received to an unvalidated address: the last datagram
+                // is cut to what is left, and an Initial is not sent in less
+                // than 1200 bytes. quinn sends a full datagram while 1 byte is.
+                let amplification_left = match self.nginx_server() && !self.path.validated {
+                    true => Some(
+                        (self.path.total_recvd * 3)
+                            .saturating_sub(self.path.total_sent.saturating_add(buf.len() as u64)),
+                    ),
+                    false => None,
+                };
+                if let Some(left) = amplification_left {
+                    if left < (MIN_PACKET_SPACE + tag_len) as u64
+                        || (space_id == SpaceId::Initial && left < u64::from(MIN_INITIAL_SIZE))
+                    {
+                        trace!("blocked by anti-amplification, {left} bytes left");
+                        break;
+                    }
+                }
+
                 // Allocate space for another datagram
                 let next_datagram_size_limit = match self.spaces[space_id].loss_probes {
                     0 => segment_size,
@@ -721,6 +851,10 @@ impl Connection {
                         std::cmp::min(segment_size, usize::from(min_mtu))
                     }
                 };
+                let next_datagram_size_limit = match amplification_left {
+                    Some(left) => next_datagram_size_limit.min(left as usize),
+                    None => next_datagram_size_limit,
+                };
                 buf_capacity += next_datagram_size_limit;
                 if buf.capacity() < buf_capacity {
                     // We reserve the maximum space for sending `max_datagrams` upfront
@@ -731,11 +865,18 @@ impl Connection {
                     // (e.g. purely containing ACKs), modern memory allocators
                     // (e.g. mimalloc and jemalloc) will pool certain allocation sizes
                     // and therefore this is still rather efficient.
-                    buf.reserve(max_datagrams * segment_size);
+                    //
+                    // XRAY-PATCH §36: exactly the batch, not `max_datagrams` more
+                    // than what is already written: `reserve` past `len` (and its
+                    // doubling) grew the caller's buffer, which quinn keeps for the
+                    // life of the connection, to 11-19 segments.
+                    let batch = (max_datagrams * segment_size).max(buf_capacity);
+                    buf.reserve_exact(batch.saturating_sub(buf.len()));
                 }
                 num_datagrams += 1;
                 coalesce = true;
                 pad_datagram = false;
+                zero_pad_datagram = false;
                 datagram_start = buf.len();
 
                 debug_assert_eq!(
@@ -790,6 +931,7 @@ impl Connection {
             // https://tools.ietf.org/html/draft-ietf-quic-transport-34#section-14.1
             pad_datagram |=
                 space_id == SpaceId::Initial && (self.side.is_client() || ack_eliciting);
+            zero_pad_datagram |= firefox && space_id == SpaceId::Initial;
 
             if close {
                 trace!("sending CONNECTION_CLOSE");
@@ -803,6 +945,7 @@ impl Connection {
                     Self::try_populate_acks(
                         now,
                         self.receiving_ecn,
+                        Self::local_ack_delay_exponent(&self.config),
                         &mut SentFrames::default(),
                         &mut self.spaces[space_id],
                         buf,
@@ -883,8 +1026,14 @@ impl Connection {
                 }
             }
 
-            let sent =
-                self.populate_packet(now, space_id, buf, builder.max_size, builder.exact_number);
+            let sent = self.populate_packet(
+                now,
+                space_id,
+                buf,
+                builder.datagram_start,
+                builder.max_size,
+                builder.exact_number,
+            );
 
             // ACK-only packets should only be sent when explicitly allowed. If we write them due to
             // any other reason, there is a bug which leads to one component announcing write
@@ -901,6 +1050,21 @@ impl Connection {
                 "SendableFrames was {can_send:?}, but only ACKs have been written"
             );
             pad_datagram |= sent.requires_padding;
+            // Browser-shaped clients put Initials in separate datagrams
+            // (patches 22 and 38). Like Go's `noCoalescing`, Chrome never
+            // coalesces an Initial, ACK-only ones included, and pads it fully.
+            if self.side.is_client()
+                && space_id == SpaceId::Initial
+                && match self.config.client_shape {
+                    crate::ClientShape::Firefox | crate::ClientShape::Firefox148 => {
+                        !self.spaces[space_id].pending.crypto.is_empty()
+                    }
+                    crate::ClientShape::Chrome | crate::ClientShape::Chrome120 => true,
+                    _ => false,
+                }
+            {
+                coalesce = false;
+            }
 
             if sent.largest_acked.is_some() {
                 self.spaces[space_id].pending_acks.acks_sent();
@@ -917,7 +1081,8 @@ impl Connection {
 
         // Finish the last packet
         if let Some(mut builder) = builder_storage {
-            if pad_datagram {
+            let zero_pad = zero_pad_datagram && !builder.short_header;
+            if pad_datagram && !zero_pad {
                 builder.pad_to(min_mtu);
             }
 
@@ -926,12 +1091,20 @@ impl Connection {
             // path MTU.
             // Loss probes are the only packets for which we might grow `buf_capacity`
             // by less than `segment_size`.
-            if pad_datagram_to_mtu && buf_capacity >= datagram_start + segment_size {
+            if pad_datagram_to_mtu && buf_capacity >= datagram_start + segment_size && !zero_pad {
                 builder.pad_to(segment_size as u16);
             }
 
             let last_packet_number = builder.exact_number;
             builder.finish_and_track(now, self, sent_frames, buf);
+            if zero_pad {
+                // The path MTU (neqo `pad_initial`), within this datagram's room.
+                let size = usize::from(self.path.current_mtu()).max(min_mtu.into());
+                let end = (datagram_start + size).min(buf_capacity);
+                if buf.len() < end {
+                    buf.resize(end, 0);
+                }
+            }
             self.path
                 .congestion
                 .on_sent(now, buf.len() as u64, last_packet_number);
@@ -949,10 +1122,15 @@ impl Connection {
         // Send MTU probe if necessary
         if buf.is_empty() && self.state.is_established() {
             let space_id = SpaceId::Data;
-            let probe_size = self
-                .path
-                .mtud
-                .poll_transmit(now, self.packet_number_filter.peek(&self.spaces[space_id]))?;
+            let rtt = self.path.rtt.get();
+            let next_pn = self.packet_number_filter.peek(&self.spaces[space_id]);
+            let Some(probe_size) = self.path.mtud.poll_transmit(now, rtt, next_pn) else {
+                // XRAY-PATCH §17: wake up for the next probe, as quic-go's send loop does
+                if let Some(due) = self.path.mtud.next_probe_time(rtt) {
+                    self.timers.set(Timer::MtuProbe, due);
+                }
+                return None;
+            };
 
             let buf_capacity = probe_size as usize;
             buf.reserve(buf_capacity);
@@ -1000,14 +1178,14 @@ impl Connection {
 
         self.stats.udp_tx.on_sent(num_datagrams as u64, buf.len());
 
+        let ecn = self.marks_ect0(buf[0]).then_some(EcnCodepoint::Ect0);
+        if let Some(neqo) = &mut self.path.neqo_ecn {
+            neqo.on_sent(num_datagrams);
+        }
         Some(Transmit {
             destination: self.path.remote,
             size: buf.len(),
-            ecn: if self.path.sending_ecn {
-                Some(EcnCodepoint::Ect0)
-            } else {
-                None
-            },
+            ecn,
             segment_size: match num_datagrams {
                 1 => None,
                 _ => Some(segment_size),
@@ -1074,8 +1252,32 @@ impl Connection {
         })
     }
 
+    /// XRAY-PATCH 24, 26: a server shaped like nginx (`ServerShape::Nginx`).
+    fn nginx_server(&self) -> bool {
+        self.side.is_server() && self.config.server_shape == crate::ServerShape::Nginx
+    }
+
+    /// Whether the datagram starting with `first_byte` is marked ECT(0)
+    fn marks_ect0(&self, first_byte: u8) -> bool {
+        // XRAY-PATCH 31: quic-go marks no datagram with a long-header packet;
+        // a datagram's long-header packets come before its short one.
+        if first_byte & LONG_HEADER_FORM != 0 {
+            return false;
+        }
+        match &self.path.neqo_ecn {
+            // XRAY-PATCH 27: a Firefox client marks as neqo does.
+            Some(neqo) => neqo.marking(),
+            None => self.path.sending_ecn && !self.nginx_server(),
+        }
+    }
+
     /// Indicate what types of frames are ready to send for the given space
     fn space_can_send(&self, space_id: SpaceId, frame_space_1rtt: usize) -> SendableFrames {
+        // XRAY-PATCH 24: nginx sends no 0.5-RTT data: nothing 1-RTT before
+        // the client's Finished.
+        if space_id == SpaceId::Data && self.nginx_server() && !self.state.is_established() {
+            return SendableFrames::empty();
+        }
         if self.spaces[space_id].crypto.is_none()
             && (space_id != SpaceId::Data
                 || self.zero_rtt_crypto.is_none()
@@ -1150,6 +1352,7 @@ impl Connection {
                     self.stats.udp_rx.bytes += data.len() as u64;
                     self.handle_coalesced(now, remote, ecn, data);
                 }
+                self.replay_undecryptable();
 
                 self.config.qlog_sink.emit_recovery_metrics(
                     self.pto_count,
@@ -1229,6 +1432,7 @@ impl Connection {
                     self.path.challenge_pending = false;
                 }
                 Timer::Pacing => trace!("pacing timer expired"),
+                Timer::MtuProbe => trace!("MTU probe due"),
                 Timer::PushNewCid => {
                     // Update `retire_prior_to` field in NEW_CONNECTION_ID frame
                     let num_new_cid = self.local_cid_state.on_cid_timeout().into();
@@ -1455,8 +1659,23 @@ impl Connection {
         self.streams.set_send_window(send_window);
     }
 
+    /// XRAY-PATCH: writes may buffer up to two congestion windows: one in
+    /// flight, one queued behind it. The window only changes on ACKs, losses
+    /// and timers, after which the application polls (and writes) again.
+    fn sync_congestion_limit(&mut self) {
+        self.streams.congestion_limit = self.path.congestion.window().saturating_mul(2);
+    }
+
     /// See [`TransportConfig::receive_window()`]
     pub fn set_receive_window(&mut self, receive_window: VarInt) {
+        // XRAY-PATCH 33: the first call raises the held limits.
+        if let Some(window) = self.config.raised_stream_receive_window {
+            self.streams.raise_stream_receive_window(
+                window.into(),
+                self.config.max_stream_receive_window.into(),
+                self.config.max_receive_window.into(),
+            );
+        }
         if self.streams.set_receive_window(receive_window) {
             self.spaces[SpaceId::Data].pending.max_data = true;
         }
@@ -1501,8 +1720,18 @@ impl Connection {
         }
 
         let mut ack_eliciting_acked = false;
+        let mut ect0_acked = 0;
+        let prior_in_flight = self.path.in_flight.bytes;
+        self.congestion_acked.clear();
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
+                ect0_acked += usize::from(info.ect0);
+                if space == SpaceId::Data
+                    && info.ack_eliciting
+                    && info.path_generation == self.path.generation()
+                {
+                    self.congestion_acked.push((packet, info.size.into()));
+                }
                 if let Some(acked) = info.largest_acked {
                     // Assume ACKs for all packets below the largest acknowledged in `packet` have
                     // been received. This can cause the peer to spuriously retransmit if some of
@@ -1514,7 +1743,7 @@ impl Connection {
                 ack_eliciting_acked |= info.ack_eliciting;
 
                 // Notify MTU discovery that a packet was acked, because it might be an MTU probe
-                let mtu_updated = self.path.mtud.on_acked(space, packet, info.size);
+                let mtu_updated = self.path.mtud.on_acked(space, packet);
                 if mtu_updated {
                     self.path
                         .congestion
@@ -1544,23 +1773,53 @@ impl Connection {
                     Duration::from_micros(ack.delay << self.peer_params.ack_delay_exponent.0),
                 )
             };
-            let rtt = now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
-            self.path.rtt.update(ack_delay, rtt);
-            if self.path.first_packet_after_rtt_sample.is_none() {
-                self.path.first_packet_after_rtt_sample =
-                    Some((space, self.spaces[space].next_packet_number));
+            // XRAY-PATCH §10: a receive stamp older than the packet's send
+            // time is a stale batch stamp (the driver takes `now` before the
+            // receive syscall), not an RTT of 0: no sample.
+            if let Some(rtt) =
+                now.checked_duration_since(self.spaces[space].largest_acked_packet_sent)
+            {
+                self.path.rtt.update(ack_delay, rtt);
+                if self.path.first_packet_after_rtt_sample.is_none() {
+                    self.path.first_packet_after_rtt_sample =
+                        Some((space, self.spaces[space].next_packet_number));
+                }
             }
         }
 
         // Must be called before crypto/pto_count are clobbered
         self.detect_lost_packets(now, space, true);
+        if space == SpaceId::Data
+            && !(self.congestion_acked.is_empty() && self.congestion_lost.is_empty())
+        {
+            // XRAY-PATCH §14
+            self.path.congestion.on_packets_acked_and_lost(
+                now,
+                prior_in_flight,
+                &self.congestion_acked,
+                &self.congestion_lost,
+                self.path.rtt.sample(),
+            );
+        }
 
         if self.peer_completed_address_validation() {
             self.pto_count = 0;
         }
 
         // Explicit congestion notification
-        if self.path.sending_ecn {
+        if let Some(neqo) = &mut self.path.neqo_ecn {
+            // XRAY-PATCH 27: neqo's validation instead of quinn's
+            let largest = newly_acked.max().expect("newly_acked is not empty");
+            if neqo.on_ack(largest, ect0_acked, ack.ecn) {
+                let sent = self.spaces[space].largest_acked_packet_sent;
+                self.stats.path.congestion_events += 1;
+                self.path
+                    .congestion
+                    .on_congestion_event(now, sent, false, 0);
+            }
+        } else if self.path.sending_ecn && ect0_acked > 0 {
+            // XRAY-PATCH 31: only ACKs of marked packets validate (RFC 9000
+            // 13.4.2.1); long-header packets are Not-ECT.
             if let Some(ecn) = ack.ecn {
                 // We only examine ECN counters from ACKs that we are certain we received in transmit
                 // order, allowing us to compute an increase in ECN counts to compare against the number
@@ -1568,7 +1827,7 @@ impl Connection {
                 // reordering.
                 if new_largest {
                     let sent = self.spaces[space].largest_acked_packet_sent;
-                    self.process_ecn(now, space, newly_acked.len() as u64, ecn, sent);
+                    self.process_ecn(now, space, ect0_acked as u64, ecn, sent);
                 }
             } else {
                 // We always start out sending ECN, so any ack that doesn't acknowledge it disables it.
@@ -1699,6 +1958,7 @@ impl Connection {
         let largest_acked_packet = self.spaces[pn_space].largest_acked_packet.unwrap();
         let packet_threshold = self.config.packet_threshold as u64;
         let mut size_of_lost_packets = 0u64;
+        let mut ect0_lost = 0;
 
         // InPersistentCongestion: Determine if all packets in the time period before the newest
         // lost packet, including the edges, are marked lost. PTO computation must always
@@ -1709,6 +1969,7 @@ impl Connection {
         let mut prev_packet = None;
         let mut in_persistent_congestion = false;
 
+        self.congestion_lost.clear();
         let space = &mut self.spaces[pn_space];
         space.loss_time = None;
 
@@ -1775,6 +2036,7 @@ impl Connection {
 
             for &packet in &lost_packets {
                 let info = self.spaces[pn_space].take(packet).unwrap(); // safe: lost_packets is populated just above
+                ect0_lost += usize::from(info.ect0);
                 self.config.qlog_sink.emit_packet_lost(
                     packet,
                     &info,
@@ -1783,20 +2045,17 @@ impl Connection {
                     now,
                     self.orig_rem_cid,
                 );
+                if pn_space == SpaceId::Data
+                    && info.ack_eliciting
+                    && info.path_generation == self.path.generation()
+                {
+                    self.congestion_lost.push((packet, info.size.into()));
+                }
                 self.remove_in_flight(&info);
                 for frame in info.stream_frames {
                     self.streams.retransmit(frame);
                 }
                 self.spaces[pn_space].pending |= info.retransmits;
-                self.path.mtud.on_non_probe_lost(packet, info.size);
-            }
-
-            if self.path.mtud.black_hole_detected(now) {
-                self.stats.path.black_holes_detected += 1;
-                self.path
-                    .congestion
-                    .on_mtu_update(self.path.mtud.current_mtu());
-                self.datagrams().drop_oversized();
             }
 
             // Don't apply congestion penalty for lost ack-only packets
@@ -1811,14 +2070,30 @@ impl Connection {
                     size_of_lost_packets,
                 );
             }
+            // XRAY-PATCH §14: a loss timer's losses (an ACK's go with its acks)
+            if !due_to_ack && !self.congestion_lost.is_empty() {
+                self.path.congestion.on_packets_acked_and_lost(
+                    now,
+                    old_bytes_in_flight,
+                    &[],
+                    &self.congestion_lost,
+                    self.path.rtt.sample(),
+                );
+            }
         }
 
         // Handle a lost MTU probe
         if let Some(packet) = lost_mtu_probe {
             let info = self.spaces[SpaceId::Data].take(packet).unwrap(); // safe: lost_mtu_probe is omitted from lost_packets, and therefore must not have been removed yet
+            ect0_lost += usize::from(info.ect0);
             self.remove_in_flight(&info);
             self.path.mtud.on_probe_lost();
             self.stats.path.lost_plpmtud_probes += 1;
+        }
+
+        // XRAY-PATCH 27: neqo's ECN test fails on marked packets lost.
+        if let Some(neqo) = &mut self.path.neqo_ecn {
+            neqo.on_lost(ect0_lost);
         }
     }
 
@@ -1838,7 +2113,7 @@ impl Connection {
                 SpaceId::Handshake => SpaceId::Handshake,
                 _ => SpaceId::Initial,
             };
-            return Some((now + duration, space));
+            return Some((now + duration.min(MAX_PTO), space));
         }
 
         let mut result = None;
@@ -1858,7 +2133,7 @@ impl Connection {
                 Some(time) => time,
                 None => continue,
             };
-            let pto = last_ack_eliciting + duration;
+            let pto = last_ack_eliciting + duration.min(MAX_PTO);
             if result.is_none_or(|(earliest_pto, _)| pto < earliest_pto) {
                 result = Some((pto, space));
             }
@@ -1938,6 +2213,8 @@ impl Connection {
         self.reset_keep_alive(now);
         self.reset_idle_timeout(now, space_id);
         self.permit_idle_reset = true;
+        // XRAY-PATCH 24: nginx neither reads nor reports ECN.
+        let ecn = ecn.filter(|_| !self.nginx_server());
         self.receiving_ecn |= ecn.is_some();
         if let Some(x) = ecn {
             let space = &mut self.spaces[space_id];
@@ -1980,14 +2257,23 @@ impl Connection {
     }
 
     fn reset_idle_timeout(&mut self, now: Instant, space: SpaceId) {
-        let timeout = match self.idle_timeout {
-            None => return,
-            Some(dur) => dur,
-        };
         if self.state.is_closed() {
             self.timers.stop(Timer::Idle);
             return;
         }
+        // XRAY-PATCH §19: quic-go's handshake idle timeout, and twice it in all
+        if let (true, Some(idle), Some(deadline)) = (
+            self.state.is_handshake(),
+            self.config.handshake_idle_timeout,
+            self.handshake_deadline,
+        ) {
+            self.timers.set(Timer::Idle, cmp::min(now + idle, deadline));
+            return;
+        }
+        let Some(timeout) = self.idle_timeout else {
+            self.timers.stop(Timer::Idle);
+            return;
+        };
         let dt = cmp::max(timeout, 3 * self.pto(space));
         self.timers.set(Timer::Idle, now + dt);
     }
@@ -2022,7 +2308,15 @@ impl Connection {
         let span = trace_span!("first recv");
         let _guard = span.enter();
         debug_assert!(self.side.is_server());
-        let len = packet.header_data.len() + packet.payload.len();
+        let mut len = packet.header_data.len() + packet.payload.len();
+        // XRAY-PATCH 30: the payload is opened, so its tag is gone; nginx
+        // counts the datagram, tag included
+        if self.nginx_server() {
+            len += self.spaces[SpaceId::Initial]
+                .crypto
+                .as_ref()
+                .map_or(0, |crypto| crypto.packet.remote.tag_len());
+        }
         self.path.total_recvd = len as u64;
 
         match self.state {
@@ -2255,6 +2549,36 @@ impl Connection {
         }
     }
 
+    /// XRAY-PATCH §20: quic-go's `tryQueueingUndecryptablePacket`: during the handshake a
+    /// packet of a space whose keys are not there yet, or a 1-RTT packet before the handshake
+    /// completed (RFC 9001 §5.7), waits for them instead of being dropped, so a reordered
+    /// first flight costs no retransmission.
+    fn is_undecryptable_yet(&self, partial_decode: &PartialDecode) -> bool {
+        if !self.state.is_handshake() || partial_decode.is_0rtt() {
+            return false;
+        }
+        partial_decode
+            .space()
+            .is_some_and(|space| space == SpaceId::Data || space > self.highest_space)
+    }
+
+    /// Handles the queued undecryptable packets again while that makes progress: keys that a
+    /// replayed packet brings may open the packets queued behind it.
+    fn replay_undecryptable(&mut self) {
+        loop {
+            let queued = self.undecryptable.len();
+            if queued == 0 {
+                return;
+            }
+            for (now, remote, ecn, partial_decode) in mem::take(&mut self.undecryptable) {
+                self.handle_decode(now, remote, ecn, partial_decode);
+            }
+            if self.undecryptable.len() == queued {
+                return;
+            }
+        }
+    }
+
     fn handle_decode(
         &mut self,
         now: Instant,
@@ -2262,6 +2586,16 @@ impl Connection {
         ecn: Option<EcnCodepoint>,
         partial_decode: PartialDecode,
     ) {
+        if self.is_undecryptable_yet(&partial_decode) {
+            if self.undecryptable.len() < MAX_UNDECRYPTABLE_PACKETS {
+                trace!("queueing packet for later decryption");
+                let partial_decode = partial_decode.into_owned();
+                self.undecryptable.push((now, remote, ecn, partial_decode));
+            } else {
+                debug!("dropping undecryptable packet: queue full");
+            }
+            return;
+        }
         if let Some(decoded) = packet_crypto::unprotect_header(
             partial_decode,
             &self.spaces,
@@ -2614,6 +2948,10 @@ impl Connection {
 
                 self.events.push_back(Event::Connected);
                 self.state = State::Established;
+                if self.handshake_deadline.is_some() {
+                    // XRAY-PATCH §19: the negotiated idle timeout takes over
+                    self.reset_idle_timeout(now, SpaceId::Data);
+                }
                 trace!("established");
                 Ok(())
             }
@@ -2897,6 +3235,9 @@ impl Connection {
                         ));
                     }
                     self.streams.received_stop_sending(id, error_code);
+                    // XRAY-PATCH: answer at once with RESET_STREAM (RFC 9000 §3.5), as
+                    // quic-go does, instead of when the application next writes or drops.
+                    let _ = self.send_stream(id).reset(error_code);
                 }
                 Frame::RetireConnectionId { sequence } => {
                     let allow_more_cids = self
@@ -2948,7 +3289,12 @@ impl Connection {
                         }
                     };
 
-                    if self.side.is_server() && self.rem_cids.active_seq() == 0 {
+                    // XRAY-PATCH 26: nginx keeps the client's Initial CID; it switches only
+                    // when retire_prior_to retires it (above) or on a new path.
+                    if self.side.is_server()
+                        && self.rem_cids.active_seq() == 0
+                        && !self.nginx_server()
+                    {
                         // We're a server still using the initial remote CID for the client, so
                         // let's switch immediately to enable clientside stateless resets.
                         self.update_rem_cid();
@@ -3013,6 +3359,10 @@ impl Connection {
                     if self.spaces[SpaceId::Handshake].crypto.is_some() {
                         self.discard_space(now, SpaceId::Handshake);
                     }
+                    // XRAY-PATCH 27: neqo tests ECN once the handshake is confirmed.
+                    if let Some(neqo) = &mut self.path.neqo_ecn {
+                        neqo.start();
+                    }
                 }
             }
         }
@@ -3066,7 +3416,10 @@ impl Connection {
         // Reset rtt/congestion state for new path unless it looks like a NAT rebinding.
         // Note that the congestion window will not grow until validation terminates. Helps mitigate
         // amplification attacks performed by spoofing source addresses.
-        let mut new_path = if remote.is_ipv4() && remote.ip() == self.path.remote.ip() {
+        // XRAY-PATCH §13: any port-only change keeps the path state (RFC 9000 §9.4), also on
+        // IPv6 and for IPv4 peers that a dual-stack socket reports as `::ffff:a.b.c.d`.
+        let same_host = remote.ip().to_canonical() == self.path.remote.ip().to_canonical();
+        let mut new_path = if same_host {
             PathData::from_previous(remote, &self.path, self.path_counter, now)
         } else {
             let peer_max_udp_payload_size =
@@ -3155,6 +3508,7 @@ impl Connection {
         now: Instant,
         space_id: SpaceId,
         buf: &mut Vec<u8>,
+        datagram_start: usize,
         max_size: usize,
         pn: u64,
     ) -> SentFrames {
@@ -3195,6 +3549,7 @@ impl Connection {
             Self::try_populate_acks(
                 now,
                 self.receiving_ecn,
+                Self::local_ack_delay_exponent(&self.config),
                 &mut sent,
                 space,
                 buf,
@@ -3260,8 +3615,91 @@ impl Connection {
             }
         }
 
+        let mut sliced = false;
+        // XRAY-PATCH §38: QUICHE sends the head and tail of a multi-packet
+        // ClientHello first, leaving its middle for the following packets.
+        // The first packet's share leaves room for packet-local chaos.
+        if space_id == SpaceId::Initial
+            && self.side.is_client()
+            && self.config.client_shape.is_chrome()
+            && space.pending.crypto.front().is_some_and(|f| f.offset == 0)
+        {
+            let frame = space.pending.crypto.front().expect("checked");
+            if let Some([head, tail]) = chrome_initial::first_packet_ranges(
+                frame.data.len(),
+                max_size.saturating_sub(buf.len()),
+                max_size.saturating_sub(pre_payload_len),
+                &mut self.rng,
+            ) {
+                let frame = space.pending.crypto.pop_front().expect("checked");
+                let middle = head.end..tail.start;
+                for range in [head, tail] {
+                    let chunk = frame::Crypto {
+                        offset: range.start as u64,
+                        data: frame.data.slice(range),
+                    };
+                    chunk.encode(buf);
+                    self.stats.frame_tx.crypto += 1;
+                    sent.retransmits.get_or_create().crypto.push_back(chunk);
+                }
+                space.pending.crypto.push_front(frame::Crypto {
+                    offset: middle.start as u64,
+                    data: frame.data.slice(middle),
+                });
+                sliced = true;
+            }
+        }
+
+        // XRAY-PATCH §22: neqo's SNI slicing of a Firefox client's hello
+        if !is_0rtt
+            && space_id == SpaceId::Initial
+            && self.side.is_client()
+            && self.config.client_shape.is_firefox()
+            && space.pending.crypto.front().is_some_and(|f| f.offset == 0)
+        {
+            let frame = space.pending.crypto.pop_front().expect("checked");
+            match sni_slicing::find_sni(&frame.data) {
+                None => space.pending.crypto.push_front(frame),
+                Some(sni) => {
+                    let len = frame.data.len();
+                    let mid = sni.start + (sni.end - sni.start) / 2;
+                    // Shares that fill the packets the hello needs evenly.
+                    let packets = len.div_ceil(max_size.saturating_sub(datagram_start).max(1));
+                    let (left, right) =
+                        sni_slicing::first_packet_chunks(len, mid, len / packets.max(1));
+                    let mut written = Vec::with_capacity(2);
+                    for (offset, n) in [right, left] {
+                        let remaining = max_size.saturating_sub(buf.len());
+                        let Some(n) = sni_slicing::chunk_fits(offset as u64, n, remaining) else {
+                            continue;
+                        };
+                        if n == 0 {
+                            continue;
+                        }
+                        let chunk = frame::Crypto {
+                            offset: offset as u64,
+                            data: frame.data.slice(offset..offset + n),
+                        };
+                        trace!("CRYPTO: off {} len {} (SNI slice)", offset, n);
+                        chunk.encode(buf);
+                        self.stats.frame_tx.crypto += 1;
+                        sent.retransmits.get_or_create().crypto.push_back(chunk);
+                        written.push((offset, n));
+                    }
+                    for gap in sni_slicing::unsent(len, &written).into_iter().rev() {
+                        space.pending.crypto.push_front(frame::Crypto {
+                            offset: gap.start as u64,
+                            data: frame.data.slice(gap),
+                        });
+                    }
+                    // neqo sends no more CRYPTO data in a sliced packet.
+                    sliced = written.len() == 2;
+                }
+            }
+        }
+
         // CRYPTO
-        while buf.len() + frame::Crypto::SIZE_BOUND < max_size && !is_0rtt {
+        while buf.len() + frame::Crypto::SIZE_BOUND < max_size && !is_0rtt && !sliced {
             let mut frame = match space.pending.crypto.pop_front() {
                 Some(x) => x,
                 None => break,
@@ -3424,6 +3862,7 @@ impl Connection {
             Self::try_populate_acks(
                 now,
                 self.receiving_ecn,
+                Self::local_ack_delay_exponent(&self.config),
                 &mut sent,
                 space,
                 buf,
@@ -3442,9 +3881,18 @@ impl Connection {
     ///
     /// This method assumes ACKs are pending, and should only be called if
     /// `!PendingAcks::ranges().is_empty()` returns `true`.
+    /// The `ack_delay_exponent` this endpoint advertises (patch 40).
+    fn local_ack_delay_exponent(config: &TransportConfig) -> u8 {
+        match config.local_ack_delay {
+            Some((_, exponent)) => exponent,
+            None => TransportParameters::default().ack_delay_exponent.into_inner() as u8,
+        }
+    }
+
     fn try_populate_acks(
         now: Instant,
         receiving_ecn: bool,
+        ack_delay_exponent: u8,
         sent: &mut SentFrames,
         space: &mut PacketSpace,
         buf: &mut Vec<u8>,
@@ -3462,10 +3910,7 @@ impl Connection {
         };
 
         let delay_micros = space.pending_acks.ack_delay(now).as_micros() as u64;
-
-        // TODO: This should come from `TransportConfig` if that gets configurable.
-        let ack_delay_exp = TransportParameters::default().ack_delay_exponent;
-        let delay = delay_micros >> ack_delay_exp.into_inner();
+        let delay = delay_micros >> ack_delay_exponent;
 
         trace!(
             "ACK {:?}, Delay = {}us",
@@ -3677,7 +4122,10 @@ impl Connection {
     /// Whether explicit congestion notification is in use on outgoing packets.
     #[cfg(test)]
     pub(crate) fn using_ecn(&self) -> bool {
-        self.path.sending_ecn
+        match &self.path.neqo_ecn {
+            Some(neqo) => neqo.state != neqo_ecn::State::Failed,
+            None => self.path.sending_ecn,
+        }
     }
 
     /// The number of received bytes in the current path
@@ -4045,12 +4493,46 @@ pub enum Event {
     DatagramsUnblocked,
 }
 
+/// neqo `CryptoStates::init`'s first Initial packet number for the random
+/// bytes `r` (ferrum patch 22): mostly below 64, up to 1024, never 0.
+fn firefox_first_packet_number(r: [u8; 2]) -> u64 {
+    u64::from(r[0] & 0x1f) + (u64::from(r[1].saturating_sub(224)) << 5) + 1
+}
+
 fn get_max_ack_delay(params: &TransportParameters) -> Duration {
     Duration::from_micros(params.max_ack_delay.0 * 1000)
 }
 
 // Prevents overflow and improves behavior in extreme circumstances
 const MAX_BACKOFF_EXPONENT: u32 = 16;
+
+/// XRAY-PATCH §36: the entries (16 bytes each) an idle connection's §14 list keeps.
+const CONGESTION_LIST_RETAINED: usize = 64;
+
+/// XRAY-PATCH §36: how long a connection sends nothing ack-eliciting before its burst-grown
+/// buffers are given back; bursts closer together reuse them, without allocating.
+const IDLE_RELEASE: Duration = Duration::from_secs(1);
+
+/// XRAY-PATCH §36: gives back the capacity a large ACK or loss event grew a §14 list to,
+/// once no ack-eliciting packet was sent for [`IDLE_RELEASE`]. Called for each packet sent
+/// (the lists only hold data while an ACK is processed), also the ACKs an idle server sends.
+fn release_idle_congestion_list(
+    list: &mut Vec<(u64, u64)>,
+    last_ack_eliciting: Option<Instant>,
+    now: Instant,
+) {
+    if list.capacity() > CONGESTION_LIST_RETAINED
+        && last_ack_eliciting.is_none_or(|t| now.saturating_duration_since(t) >= IDLE_RELEASE)
+    {
+        list.clear();
+        list.shrink_to(CONGESTION_LIST_RETAINED);
+    }
+}
+
+/// XRAY-PATCH §16: quic-go's `maxPTODuration`, the longest backed-off PTO
+const MAX_PTO: Duration = Duration::from_secs(60);
+/// XRAY-PATCH §20: quic-go's `MaxUndecryptablePackets`
+const MAX_UNDECRYPTABLE_PACKETS: usize = 32;
 
 /// Minimal remaining size to allow packet coalescing, excluding cryptographic tag
 ///
@@ -4223,5 +4705,35 @@ mod tests {
             assert_eq!(negotiate_max_idle_timeout(left, right), result);
             assert_eq!(negotiate_max_idle_timeout(right, left), result);
         }
+    }
+}
+
+#[cfg(test)]
+mod congestion_list_tests {
+    use super::*;
+
+    /// XRAY-PATCH §36: ACKs of 2000 packets every 100 ms reuse one allocation; a connection
+    /// that sent nothing ack-eliciting for [`IDLE_RELEASE`] gives it back.
+    #[test]
+    fn congestion_list_is_given_back_only_when_idle() {
+        let start = Instant::now();
+        let mut list = Vec::new();
+        list.extend((0..2000).map(|pn| (pn, 1200)));
+        let pointer = list.as_ptr();
+        let mut last_sent = start;
+        for burst in 1..50 {
+            let now = start + burst * Duration::from_millis(100);
+            release_idle_congestion_list(&mut list, Some(last_sent), now);
+            last_sent = now;
+            list.clear();
+            list.extend((0..2000).map(|pn| (pn, 1200)));
+            assert_eq!(list.as_ptr(), pointer);
+        }
+        let almost = last_sent + IDLE_RELEASE - Duration::from_millis(1);
+        release_idle_congestion_list(&mut list, Some(last_sent), almost);
+        assert_eq!(list.as_ptr(), pointer);
+        release_idle_congestion_list(&mut list, Some(last_sent), last_sent + IDLE_RELEASE);
+        assert!(list.is_empty());
+        assert!(list.capacity() <= CONGESTION_LIST_RETAINED, "{}", list.capacity());
     }
 }

@@ -86,12 +86,11 @@ impl Datagrams<'_> {
         let max_size = self.conn.path.current_mtu() as usize
             - self.conn.predict_1rtt_overhead(None)
             - Datagram::SIZE_BOUND;
-        let limit = self
-            .conn
-            .peer_params
-            .max_datagram_frame_size?
-            .into_inner()
-            .saturating_sub(Datagram::SIZE_BOUND as u64);
+        let limit = match self.conn.peer_params.max_datagram_frame_size {
+            Some(size) => size.into_inner(),
+            None => self.conn.config.assume_peer_max_datagram_frame_size?,
+        }
+        .saturating_sub(Datagram::SIZE_BOUND as u64);
         Some(limit.min(max_size as u64) as usize)
     }
 
@@ -147,7 +146,11 @@ impl DatagramState {
             self.recv();
         }
 
-        self.incoming.push_back(datagram);
+        // XRAY-PATCH 21: own the payload; the frame's `Bytes` shares the
+        // whole receive batch, which the `size_with_overhead` budget does not see.
+        self.incoming.push_back(Datagram {
+            data: Bytes::copy_from_slice(&datagram.data),
+        });
         Ok(was_empty)
     }
 
@@ -265,6 +268,22 @@ impl DatagramBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// XRAY-PATCH 21: a queued datagram no longer keeps its packet's
+    /// buffer alive.
+    #[test]
+    fn received_datagrams_own_their_payload() {
+        let packet = Bytes::from(vec![7u8; 1452]);
+        let mut state = DatagramState::default();
+        state
+            .received(Datagram { data: packet.slice(10..11) }, &Some(1 << 20))
+            .unwrap();
+        let queued = state.incoming.queue[0].data.clone();
+        assert_eq!(&queued[..], &[7]);
+        assert!(!packet.as_ptr_range().contains(&queued.as_ptr()));
+        drop(packet);
+        assert_eq!(state.recv().unwrap(), Bytes::from_static(&[7]));
+    }
 
     #[test]
     fn make_space_for_accounts_for_new_datagram() {
