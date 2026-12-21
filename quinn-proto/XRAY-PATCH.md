@@ -238,13 +238,19 @@ With a boundary, a stream whose data was all sent when the peer last raised
 its MAX_STREAM_DATA (the peer's credit, not the congestion window or the
 application, limits it) carries no new data past a multiple of the boundary
 in one packet (the frame's length is encoded, and the GSO batch ends with that
-shorter packet). Hysteria sets 32 KiB (`xray_quic::GO_COPY_BUFFER`): 317
+shorter packet). When that packet opens a batch, its size becomes the batch's
+segment size: one smaller than `MIN_PACKET_SPACE` (87 bytes) ends the batch
+(upstream 2c575013, in `main` and not in 0.11.x), and the data after the
+boundary leaves in full packets. Without it the rest of the batch went out in
+up to 9 packets of that size, some with PADDING alone, and a debug build
+panicked in `poll_transmit`. Hysteria sets 32 KiB (`xray_quic::GO_COPY_BUFFER`): 317
 Mbit/s. Not credit-limited streams keep full packets: with the boundary on
 every stream a 500 Mbit/s download cost the server 18 instead of 11.6 G
 instructions per GB, as the quic-go client acknowledged 2.4x as many packets.
 Tests: `xray-quic` `credit_limited_stream_packets_end_at_the_boundary`;
 quinn-proto's own `bounded_transmit_stops_at_each_boundary`,
-`stream_packet_boundary_ends_the_packet_data`.
+`stream_packet_boundary_ends_the_packet_data`,
+`packet_ending_just_past_a_boundary_ends_the_gso_batch`.
 
 ## 16. quic-go's initial RTT and probe timeout
 
@@ -791,7 +797,7 @@ HTTP/3 advertises the upstream's (`xray-transport-hysteria`
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (359 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (360 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_stream`, `stop_before_finish` and `stop_opens_bidi` (§2: the stream
 is reset and freed, so a later write fails with `ClosedStream`),

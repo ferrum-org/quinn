@@ -5735,3 +5735,68 @@ fn transmit_buffer_holds_one_batch() {
         buf.capacity()
     );
 }
+
+#[test]
+fn packet_ending_just_past_a_boundary_ends_the_gso_batch() {
+    let _guard = subscribe();
+    const BOUNDARY: usize = 32 * 1024;
+    const REST: usize = 8 * 1024;
+    for prefix in 1..=100 {
+        let credit = BOUNDARY - prefix;
+        let mut server = TransportConfig::default();
+        server.stream_packet_boundary(Some(BOUNDARY as u64));
+        let mut server_config = server_config();
+        server_config.transport = Arc::new(server);
+        let mut client = TransportConfig::default();
+        client.stream_receive_window((credit as u32).into());
+        let mut client_config = client_config();
+        client_config.transport_config(Arc::new(client));
+        let mut pair = Pair::new(Default::default(), server_config);
+        let (client_ch, server_ch) = pair.connect_with(client_config);
+
+        let s = pair.client_streams(client_ch).open(Dir::Bi).unwrap();
+        pair.client_send(client_ch, s).write(b"x").unwrap();
+        pair.drive();
+        assert_eq!(pair.server_streams(server_ch).accept(Dir::Bi), Some(s));
+        let mut written = 0;
+        while written < credit {
+            written += pair
+                .server_send(server_ch, s)
+                .write(&vec![7; credit - written])
+                .unwrap();
+            pair.drive();
+        }
+        let mut read = 0;
+        let mut receive = |pair: &mut Pair| {
+            let mut recv = pair.client_recv(client_ch, s);
+            let mut chunks = recv.read(true).unwrap();
+            while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+                assert!(chunk.bytes.iter().all(|&b| b == 7));
+                read += chunk.bytes.len();
+            }
+            let _ = chunks.finalize();
+            read
+        };
+        assert_eq!(receive(&mut pair), credit);
+        pair.drive();
+
+        let before = pair.server_conn_mut(server_ch).stats().udp_tx;
+        let rest = prefix + REST;
+        let sent = pair
+            .server_send(server_ch, s)
+            .write(&vec![7; rest])
+            .unwrap();
+        assert_eq!(sent, rest);
+        pair.drive();
+        assert_eq!(receive(&mut pair), credit + rest);
+        let after = pair.server_conn_mut(server_ch).stats().udp_tx;
+        let sizes = (
+            after.datagrams - before.datagrams,
+            after.bytes - before.bytes,
+        );
+        if prefix <= 32 {
+            assert_eq!(sizes.0, 7, "prefix {prefix}");
+            assert!(sizes.1 < rest as u64 + 7 * 40, "prefix {prefix}: {sizes:?}");
+        }
+    }
+}
