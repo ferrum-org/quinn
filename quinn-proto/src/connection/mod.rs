@@ -1777,6 +1777,11 @@ impl Connection {
             return Ok(());
         }
 
+        // XRAY-PATCH 55: before the ACK is taken in, it may be the last of a whole window.
+        self.path
+            .congestion
+            .on_stream_data(self.streams.has_unacked_data());
+
         let mut ack_eliciting_acked = false;
         let mut ect0_acked = 0;
         let prior_in_flight = self.path.in_flight.bytes;

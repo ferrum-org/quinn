@@ -62,6 +62,12 @@ pub trait Controller: Send + Sync {
     ) {
     }
 
+    /// XRAY-PATCH 55: called before the rest hears of an ACK: whether streams had data, sent or
+    /// not, that was not acknowledged until then. A sender without any has datagrams alone to
+    /// send, if anything: as many as the application gives it.
+    #[allow(unused_variables)]
+    fn on_stream_data(&mut self, unacked: bool) {}
+
     /// Packets are acked in batches, all with the same `now` argument. This indicates one of those batches has completed.
     #[allow(unused_variables)]
     fn on_end_acks(

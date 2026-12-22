@@ -1014,10 +1014,22 @@ the connection's lock twice a datagram; the driver holds that lock through
 `sendmsg`. `send_buffer_space` takes `&mut self` for it. Nothing changes on the
 wire. Test: `the_room_told_is_the_queue_s`.
 
+## 55. Whether a connection carries streams or datagrams alone
+
+`congestion.rs` (`Controller::on_stream_data`), `connection/streams/state.rs`
+(`has_unacked_data`): a controller hears with every ACK whether streams had
+unacknowledged data when it came. A download fills what it is given; a
+connection with datagrams alone sends what its application does, and what it
+loses beside a neighbour tells nothing about a limit of its own. `app_limited`
+cannot tell the two apart: it is true as well for a stream that waits for the
+peer's credit. Nothing changes on the wire. Test:
+`tests::a_controller_hears_of_stream_data`,
+`tests::a_download_held_up_by_the_window_has_stream_data`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (429 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (431 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

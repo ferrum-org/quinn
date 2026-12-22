@@ -1920,6 +1920,114 @@ fn stream_data_blocked() {
     assert_eq!(stats.frame_tx.data_blocked, 0);
 }
 
+/// XRAY-PATCH 55: counts the ACKs with stream data left, and those without.
+#[derive(Clone, Default)]
+struct StreamData(Arc<[std::sync::atomic::AtomicU32; 2]>);
+
+impl StreamData {
+    /// Since the last call.
+    fn take(&self) -> [u32; 2] {
+        [0, 1].map(|i| self.0[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl crate::congestion::ControllerFactory for StreamData {
+    fn build(self: Arc<Self>, _: Instant, _: u16) -> Box<dyn crate::congestion::Controller> {
+        Box::new((*self).clone())
+    }
+}
+
+impl crate::congestion::Controller for StreamData {
+    fn on_stream_data(&mut self, unacked: bool) {
+        self.0[usize::from(!unacked)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn on_congestion_event(&mut self, _: Instant, _: Instant, _: bool, _: u64) {}
+    fn on_mtu_update(&mut self, _: u16) {}
+    fn window(&self) -> u64 {
+        1 << 14
+    }
+    fn clone_box(&self) -> Box<dyn crate::congestion::Controller> {
+        Box::new(self.clone())
+    }
+    fn initial_window(&self) -> u64 {
+        1 << 14
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+
+/// XRAY-PATCH 55: datagrams alone are no stream data, a download's are until the last ACK.
+#[test]
+fn a_controller_hears_of_stream_data() {
+    let _guard = subscribe();
+    let heard = StreamData::default();
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(heard.clone()));
+    let mut client = client_config();
+    client.transport_config(Arc::new(transport));
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect_with(client);
+    pair.drive();
+    heard.take();
+
+    for _ in 0..20 {
+        pair.client_datagrams(client_ch)
+            .send(Bytes::from_static(&[0; 1000]), true)
+            .unwrap();
+    }
+    pair.drive();
+    let [with, without] = heard.take();
+    assert!(with == 0 && without > 0, "{with} {without}");
+
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(&[0; 200_000]).unwrap();
+    pair.drive();
+    let [with, _] = heard.take();
+    assert!(with > 0);
+
+    // Its last byte is acknowledged: datagrams alone again.
+    pair.client_datagrams(client_ch)
+        .send(Bytes::from_static(&[0; 1000]), true)
+        .unwrap();
+    pair.drive();
+    let [with, without] = heard.take();
+    assert!(with == 0 && without > 0, "{with} {without}");
+}
+
+/// XRAY-PATCH 55: so has a download that waits for the receiver's window, with
+/// the ACK of its last byte too.
+#[test]
+fn a_download_held_up_by_the_window_has_stream_data() {
+    let _guard = subscribe();
+    let server = ServerConfig {
+        transport: Arc::new(TransportConfig {
+            stream_receive_window: 20_000u32.into(),
+            ..TransportConfig::default()
+        }),
+        ..server_config()
+    };
+    let heard = StreamData::default();
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(heard.clone()));
+    let mut client = client_config();
+    client.transport_config(Arc::new(transport));
+    let mut pair = Pair::new(Default::default(), server);
+    let (client_ch, _) = pair.connect_with(client);
+    pair.drive();
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let written = pair.client_send(client_ch, s).write(&[0; 200_000]);
+    assert_eq!(written, Ok(20_000));
+    assert_matches!(
+        pair.client_send(client_ch, s).write(&[0]),
+        Err(WriteError::Blocked)
+    );
+    heard.take();
+    pair.drive();
+    let [with, without] = heard.take();
+    assert!(with > 0 && without == 0, "{with} {without}");
+}
+
 #[test]
 fn data_blocked_not_sent_under_limit() {
     let _guard = subscribe();
