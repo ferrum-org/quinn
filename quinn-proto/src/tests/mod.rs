@@ -6614,3 +6614,124 @@ fn a_client_speaks_from_its_new_address_at_once() {
         pair.client.addr
     );
 }
+
+/// XRAY-PATCH 48
+#[test]
+fn stats_tell_that_the_peer_disables_migration() {
+    let _guard = subscribe();
+    for migration in [true, false] {
+        let mut server = server_config();
+        server.migration(migration);
+        let mut pair = Pair::new(Default::default(), server);
+        let (client_ch, _) = pair.connect();
+        let stats = pair.client_conn_mut(client_ch).stats();
+        assert_eq!(stats.peer_disables_migration, !migration);
+    }
+}
+
+/// XRAY-PATCH 48
+#[test]
+fn acked_packets_count_what_arrived_not_what_came_back() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    let stats = |pair: &mut Pair| pair.client_conn_mut(client_ch).stats();
+    let before = stats(&mut pair);
+    assert!(before.path.acked_packets > 0);
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive();
+    let after = stats(&mut pair);
+    assert!(after.path.acked_packets > before.path.acked_packets);
+
+    // The way to the server alone is gone: its packets arrive, and none acknowledges anything new
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    pair.server.inbound.clear();
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive_server();
+    pair.drive_client();
+    pair.server.inbound.clear();
+    let deaf = stats(&mut pair);
+    assert!(deaf.udp_rx.datagrams > after.udp_rx.datagrams);
+    assert_eq!(deaf.path.acked_packets, after.path.acked_packets);
+}
+
+/// XRAY-PATCH 48: a client's Finished is never acknowledged, HANDSHAKE_DONE comes instead: what
+/// is sent much later does not count as unanswered since then.
+#[test]
+fn a_discarded_space_leaves_nothing_unanswered() {
+    let _guard = subscribe();
+    let mut endpoint = EndpointConfig::default();
+    // No NEW_CONNECTION_ID frames, whose acknowledgement hides it
+    endpoint.cid_generator(|| Box::new(RandomConnectionIdGenerator::new(0)));
+    let mut pair = Pair::new(Arc::new(endpoint), server_config());
+    let mut transport = TransportConfig::default();
+    transport.mtu_discovery_config(None);
+    let mut client = client_config();
+    client.transport_config(Arc::new(transport));
+    let (client_ch, _) = pair.connect_with(client);
+    pair.drive();
+    let since = |pair: &mut Pair| pair.client_conn_mut(client_ch).stats().unanswered_since;
+    assert_eq!(since(&mut pair), None);
+    pair.time += Duration::from_secs(8);
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    assert_eq!(since(&mut pair), Some(pair.time));
+}
+
+/// XRAY-PATCH 48
+#[test]
+fn stats_tell_when_a_packet_came_and_since_when_none_is_acknowledged() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    let stats = |pair: &mut Pair| {
+        let stats = pair.client_conn_mut(client_ch).stats();
+        (stats.last_rx.unwrap(), stats.unanswered_since)
+    };
+    // Every packet of the handshake is acknowledged
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive();
+    let (came, since) = stats(&mut pair);
+    assert_eq!(since, None);
+
+    // Sent: waits from the first of two, and nothing came
+    pair.time += Duration::from_secs(1);
+    let sent = pair.time;
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    pair.server.inbound.clear();
+    assert_eq!(stats(&mut pair), (came, Some(sent)));
+    pair.time += Duration::from_millis(1);
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    pair.server.inbound.clear();
+    assert_eq!(stats(&mut pair), (came, Some(sent)));
+
+    // A packet that acknowledges nothing new came: still unanswered
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive_server();
+    pair.drive_client();
+    pair.server.inbound.clear();
+    let (heard, since) = stats(&mut pair);
+    assert!(heard >= sent && since == Some(sent));
+
+    // The probe that follows is acknowledged
+    pair.drive();
+    let (answered, since) = stats(&mut pair);
+    assert!(answered > heard && since.is_none());
+
+    // What does not authenticate is no packet of the peer's
+    pair.time += Duration::from_secs(1);
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive_server();
+    for packet in &mut pair.client.inbound {
+        *packet.2.last_mut().unwrap() ^= 1;
+    }
+    let before = pair.client_conn_mut(client_ch).stats().udp_rx.datagrams;
+    pair.drive_client();
+    assert!(pair.client_conn_mut(client_ch).stats().udp_rx.datagrams > before);
+    assert_eq!(stats(&mut pair).0, answered);
+}

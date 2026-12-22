@@ -904,10 +904,32 @@ over: one probe however often it is called before the next packet. The probe
 goes past the window, as every probe may (RFC 9002 section 7.5). Test:
 `tests::a_client_speaks_from_its_new_address_at_once`.
 
+## 48. What a client needs to know to leave a dead path
+
+`connection/stats.rs`, `connection/mod.rs` (`stats`, `on_packet_authenticated`,
+`on_ack_received`), `connection/packet_builder.rs`. A client that would move a
+silent connection to another socket asks `Connection::stats`:
+
+- `peer_disables_migration`: the peer sent `disable_active_migration`, which
+  forbids the move (RFC 9000 section 18.2);
+- `path.acked_packets`: packets the peer acknowledged, each once. Unlike a
+  received packet, one more says that what was sent arrives;
+- `last_rx`: when the last packet that authenticated came, what quinn's own
+  keep-alive counts from;
+- `unanswered_since`: when the first ack-eliciting packet was sent since a
+  packet was last newly acknowledged or keys were discarded, `None` with none
+  sent since.
+
+The times are ones quinn has at hand: no clock is read and nothing changes on
+the wire. Tests: `tests::stats_tell_that_the_peer_disables_migration`,
+`tests::acked_packets_count_what_arrived_not_what_came_back`,
+`tests::stats_tell_when_a_packet_came_and_since_when_none_is_acknowledged`,
+`tests::a_discarded_space_leaves_nothing_unanswered`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (400 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (404 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

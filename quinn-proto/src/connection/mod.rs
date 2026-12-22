@@ -1510,6 +1510,7 @@ impl Connection {
         stats.path.min_rtt = self.path.rtt.min();
         stats.path.cwnd = self.path.congestion.window();
         stats.path.current_mtu = self.path.mtud.current_mtu();
+        stats.peer_disables_migration = self.peer_params.disable_active_migration;
 
         stats
     }
@@ -1739,6 +1740,8 @@ impl Connection {
         self.congestion_acked.clear();
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
+                self.stats.path.acked_packets += 1; // XRAY-PATCH 48
+                self.stats.unanswered_since = None; // XRAY-PATCH 48
                 ect0_acked += usize::from(info.ect0);
                 if space == SpaceId::Data
                     && info.ack_eliciting
@@ -2233,6 +2236,7 @@ impl Connection {
         is_1rtt: bool,
     ) {
         self.total_authed_packets += 1;
+        self.stats.last_rx = Some(now); // XRAY-PATCH 48
         self.reset_keep_alive(now);
         self.reset_idle_timeout(now, space_id);
         self.permit_idle_reset = true;
@@ -2543,6 +2547,7 @@ impl Connection {
         }
         // XRAY-PATCH 44: RFC 9002 A.11, and neqo, quic-go and nginx: new keys are progress
         self.pto_count = 0;
+        self.stats.unanswered_since = None; // XRAY-PATCH 48: nobody will acknowledge these
         self.set_loss_detection_timer(now)
     }
 

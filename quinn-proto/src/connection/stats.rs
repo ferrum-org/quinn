@@ -1,6 +1,6 @@
 //! Connection statistics
 
-use crate::{Dir, Duration, frame::Frame};
+use crate::{Dir, Duration, Instant, frame::Frame};
 
 /// Statistics about UDP datagrams transmitted or received on a connection
 ///
@@ -144,6 +144,9 @@ pub struct PathStats {
     pub congestion_events: u64,
     /// The amount of packets lost on this path
     pub lost_packets: u64,
+    /// XRAY-PATCH 48: packets the peer acknowledged, each counted once: unlike a packet received,
+    /// one more says that what was sent arrives
+    pub acked_packets: u64,
     /// The amount of bytes lost on this path
     pub lost_bytes: u64,
     /// The amount of packets sent on this path
@@ -173,4 +176,12 @@ pub struct ConnectionStats {
     pub frame_rx: FrameStats,
     /// Statistics related to the current transmission path
     pub path: PathStats,
+    /// XRAY-PATCH 48: the peer sent `disable_active_migration`: moving to another local
+    /// address is forbidden (RFC 9000 section 18.2)
+    pub peer_disables_migration: bool,
+    /// XRAY-PATCH 48: when the last packet that authenticated came
+    pub last_rx: Option<Instant>,
+    /// XRAY-PATCH 48: when the first ack-eliciting packet was sent since the peer last
+    /// acknowledged a packet (one more in `path.acked_packets`) or keys were discarded
+    pub unanswered_since: Option<Instant>,
 }
