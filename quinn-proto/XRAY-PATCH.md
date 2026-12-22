@@ -582,7 +582,10 @@ bytes, as in nginx (`ngx_quic_send_path_challenge` asks for no minimum when
 `ngx_quic_path_limit` is below 1200). Padding it wrote PADDING past the end of
 a STREAM frame that filled the packet and so carried no length: the peer read
 the zeros as stream data, and a download went on corrupted after the client's
-address changed. Test: `tests::a_download_stays_whole_while_the_client_migrates`.
+address changed. `PacketBuilder::pad_to` itself stays within the datagram's
+room, for its other callers (an off-path PATH_RESPONSE). Tests:
+`tests::a_download_stays_whole_while_the_client_migrates`,
+`tests::a_datagram_cut_to_the_limit_is_not_padded_into_stream_data`.
 
 ## 31. Long-header packets are Not-ECT
 
