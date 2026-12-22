@@ -2051,7 +2051,7 @@ mod tests {
             ..TransportParameters::default()
         });
         let (mut pending, state) = (Retransmits::default(), ConnState::Established);
-        let mut open = |client: &mut StreamsState| {
+        let open = |client: &mut StreamsState| {
             Streams {
                 state: client,
                 conn_state: &state,
@@ -2826,7 +2826,7 @@ mod tests {
             .write(data)
             .unwrap()
         };
-        let mut send_all = |server: &mut StreamsState| {
+        let send_all = |server: &mut StreamsState| {
             let mut ends = Vec::new();
             while server.can_send_stream_data() {
                 let mut buf = Vec::with_capacity(1000);

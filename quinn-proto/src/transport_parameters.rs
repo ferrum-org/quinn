@@ -255,7 +255,7 @@ impl TransportParameters {
                 self.active_connection_id_limit = VarInt(2);
                 self.max_datagram_frame_size = Some(VarInt(65536));
                 // An id that fills a whole 8-byte varint.
-                const N_MIN: u64 = ((1 << 30) - 27 + 30) / 31;
+                const N_MIN: u64 = ((1u64 << 30) - 27).div_ceil(31);
                 const N_MAX: u64 = ((1 << 62) - 1 - 27) / 31;
                 let id = 31 * rng.random_range(N_MIN..N_MAX) + 27;
                 let len = rng.random_range(0..16);
