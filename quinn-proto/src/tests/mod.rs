@@ -6735,3 +6735,100 @@ fn stats_tell_when_a_packet_came_and_since_when_none_is_acknowledged() {
     assert!(pair.client_conn_mut(client_ch).stats().udp_rx.datagrams > before);
     assert_eq!(stats(&mut pair).0, answered);
 }
+
+/// XRAY-PATCH 49: a client that moved because its peer is silent spends its queued datagrams on
+/// one packet, not on every probe that goes unanswered, and sends the rest once it is heard.
+#[test]
+fn probes_after_a_move_in_silence_keep_the_queued_datagrams() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s)
+        .write(&vec![1; 500_000])
+        .unwrap();
+    let start = pair.time;
+    let lose_for = |pair: &mut Pair, secs| {
+        while pair.time < start + Duration::from_secs(secs) {
+            pair.drive_client();
+            pair.server.inbound.clear();
+            pair.time = pair.client.next_wakeup().expect("a probe timeout");
+        }
+    };
+    lose_for(&mut pair, 2);
+    // The timeout due now, before the move.
+    pair.drive_client();
+    pair.server.inbound.clear();
+    const QUEUED: u64 = 50;
+    for _ in 0..QUEUED {
+        let voice = Bytes::from_static(&[7; 160]);
+        pair.client_datagrams(client_ch).send(voice, false).unwrap();
+    }
+    let sent = |pair: &mut Pair| pair.client_conn_mut(client_ch).stats().frame_tx.datagram;
+    let before = sent(&mut pair);
+    let probes = pair.client_conn_mut(client_ch).stats().udp_tx.datagrams;
+    pair.client
+        .addr
+        .set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
+    pair.client_conn_mut(client_ch).local_address_changed();
+    pair.drive_client();
+    pair.server.inbound.clear();
+    let first = sent(&mut pair) - before;
+    assert!((1..10).contains(&first), "{first}");
+    lose_for(&mut pair, 6);
+    assert!(pair.client_conn_mut(client_ch).stats().udp_tx.datagrams > probes + 4);
+    assert_eq!(sent(&mut pair) - before, first);
+
+    pair.drive();
+    assert_eq!(sent(&mut pair) - before, QUEUED);
+    let mut got = 0;
+    while pair.server_datagrams(server_ch).recv().is_some() {
+        got += 1;
+    }
+    assert_eq!(got, QUEUED - first);
+}
+
+/// XRAY-PATCH 49: where nothing but datagrams waits behind a probe, no packet without a frame
+/// that asks for an acknowledgment follows it in the same batch.
+#[test]
+fn a_probe_beside_queued_datagrams_is_never_empty() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect();
+    pair.drive();
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(&[1; 10_000]).unwrap();
+    let start = pair.time;
+    while pair.time < start + Duration::from_secs(2) {
+        pair.drive_client();
+        pair.server.inbound.clear();
+        pair.time = pair.client.next_wakeup().expect("a probe timeout");
+    }
+    pair.client_conn_mut(client_ch).local_address_changed();
+    pair.drive_client();
+    // More than the congestion window, then stream data and small datagrams.
+    for _ in 0..500 {
+        let bulk = Bytes::from_static(&[7; 1000]);
+        pair.client_datagrams(client_ch).send(bulk, false).unwrap();
+        pair.drive_client();
+    }
+    pair.client_send(client_ch, s).write(&[2; 1000]).unwrap();
+    for _ in 0..5 {
+        let voice = Bytes::from_static(&[7; 60]);
+        pair.client_datagrams(client_ch).send(voice, false).unwrap();
+    }
+    for _ in 0..6 {
+        pair.server.inbound.clear();
+        pair.time = pair.client.next_wakeup().expect("a probe timeout");
+        let before = pair.client_conn_mut(client_ch).stats();
+        pair.drive_client();
+        let after = pair.client_conn_mut(client_ch).stats();
+        assert_eq!(after.frame_tx.datagram, before.frame_tx.datagram);
+        // A peer that knows it is asked for an immediate ACK by each probe.
+        assert_eq!(
+            after.frame_tx.immediate_ack - before.frame_tx.immediate_ack,
+            after.udp_tx.datagrams - before.udp_tx.datagrams
+        );
+    }
+}

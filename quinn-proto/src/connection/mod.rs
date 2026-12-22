@@ -182,6 +182,10 @@ pub struct Connection {
     spin_enabled: bool,
     /// XRAY-PATCH 28: the spin bit is always 0 when not in use (nginx, quic-go)
     spin_zero: bool,
+    /// XRAY-PATCH 49: moved to a new local address with the peer silent, and not heard since.
+    moved_in_silence: bool,
+    /// XRAY-PATCH 49: the next packet is a probe that takes no DATAGRAM frames.
+    bare_probe: bool,
     /// Outgoing spin bit state
     spin: bool,
     /// Packet number spaces: initial, handshake, 1-RTT
@@ -346,6 +350,8 @@ impl Connection {
                 && rng.random_ratio(7, 8)
                 && side.is_client()
                 && config.client_shape == crate::ClientShape::Quinn,
+            moved_in_silence: false,
+            bare_probe: false,
             spin_zero: side.is_server()
                 || matches!(
                     config.client_shape,
@@ -632,6 +638,14 @@ impl Connection {
             let pn = self.packet_number_filter.peek(&self.spaces[SpaceId::Data]);
             let frame_space_1rtt =
                 segment_size.saturating_sub(self.predict_1rtt_overhead(Some(pn)));
+
+            // XRAY-PATCH 49: the probes after a move in silence leave the queued datagrams alone:
+            // nothing sends one again, and the path is likely as dead. The first packet
+            // from the new address takes what fits.
+            self.bare_probe = self.moved_in_silence
+                && self.pto_count > 0
+                && space_id == SpaceId::Data
+                && self.spaces[space_id].loss_probes > 0;
 
             // Is there data or a close message to send in this space?
             let can_send = self.space_can_send(space_id, frame_space_1rtt);
@@ -1742,6 +1756,7 @@ impl Connection {
             if let Some(info) = self.spaces[space].take(packet) {
                 self.stats.path.acked_packets += 1; // XRAY-PATCH 48
                 self.stats.unanswered_since = None; // XRAY-PATCH 48
+                self.moved_in_silence = false; // XRAY-PATCH 49
                 ect0_acked += usize::from(info.ect0);
                 if space == SpaceId::Data
                     && info.ack_eliciting
@@ -1822,6 +1837,7 @@ impl Connection {
         if self.peer_completed_address_validation() {
             self.pto_count = 0;
         }
+        self.moved_in_silence = false; // XRAY-PATCH 49
 
         // Explicit congestion notification
         if let Some(neqo) = &mut self.path.neqo_ecn {
@@ -3497,6 +3513,7 @@ impl Connection {
         // XRAY-PATCH 47: the PING goes now. What the address before lost still fills the
         // congestion window, and the probe timeout had backed off by seconds.
         if self.highest_space == SpaceId::Data {
+            self.moved_in_silence |= self.pto_count > 0; // XRAY-PATCH 49
             self.pto_count = 0;
             let probes = &mut self.spaces[SpaceId::Data].loss_probes;
             *probes = (*probes).max(1);
@@ -3829,7 +3846,10 @@ impl Connection {
 
         // DATAGRAM
         let mut sent_datagrams = false;
-        while buf.len() + Datagram::SIZE_BOUND < max_size && space_id == SpaceId::Data {
+        while buf.len() + Datagram::SIZE_BOUND < max_size
+            && space_id == SpaceId::Data
+            && !self.bare_probe
+        {
             match self.datagrams.write(buf, max_size) {
                 true => {
                     sent_datagrams = true;
@@ -4215,7 +4235,7 @@ impl Connection {
                 .as_ref()
                 .is_some_and(|(_, x)| x.challenge_pending)
             || !self.path_responses.is_empty()
-            || self.datagrams.outgoing.can_send_1rtt(max_size)
+            || (!self.bare_probe && self.datagrams.outgoing.can_send_1rtt(max_size))
     }
 
     /// Update counters to account for a packet becoming acknowledged, lost, or abandoned

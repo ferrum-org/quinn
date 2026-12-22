@@ -926,10 +926,24 @@ the wire. Tests: `tests::stats_tell_that_the_peer_disables_migration`,
 `tests::stats_tell_when_a_packet_came_and_since_when_none_is_acknowledged`,
 `tests::a_discarded_space_leaves_nothing_unanswered`.
 
+## 49. Probes after a move in silence leave the queued datagrams alone
+
+`connection/mod.rs` (`local_address_changed`, `poll_transmit`,
+`populate_packet`): patch 47 starts the probe timeout over at each new local
+address, and every probe is filled from the datagram queue, which nothing
+sends again. A client that changes its address because its peer is silent, with
+a full window, so spent everything a call had queued on a path that may be as
+dead as the one before. After such a move, until a packet is acknowledged, a
+probe carries a PING or retransmitted data and no DATAGRAM frame, and a packet
+is not started for datagrams alone; the first packet from the new address still
+takes what fits. A move with no probe timeout behind it changes nothing. Tests:
+`tests::probes_after_a_move_in_silence_keep_the_queued_datagrams`,
+`tests::a_probe_beside_queued_datagrams_is_never_empty`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (404 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (406 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),
