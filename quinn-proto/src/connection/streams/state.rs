@@ -411,7 +411,7 @@ impl StreamsState {
 
     /// Process incoming `STOP_SENDING` frame
     #[allow(unreachable_pub)] // fuzzing only
-    pub fn received_stop_sending(&mut self, id: StreamId, error_code: VarInt) {
+    pub fn received_stop_sending(&mut self, id: StreamId, error_code: VarInt) -> bool {
         self.materialize_remote(id);
         let max_send_data = self.max_send_data(id);
         let stream = match self
@@ -420,14 +420,16 @@ impl StreamsState {
             .map(get_or_insert_send(max_send_data))
         {
             Some(ss) => ss,
-            None => return,
+            None => return false,
         };
 
-        if stream.try_stop(error_code) {
+        let first = stream.try_stop(error_code);
+        if first {
             self.events
                 .push_back(StreamEvent::Stopped { id, error_code });
             self.on_stream_frame(false, id);
         }
+        first
     }
 
     /// XRAY-PATCH §2: the application let go of a stream it may have held past its end
