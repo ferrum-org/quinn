@@ -214,7 +214,6 @@ impl Assembler {
         // Small gapped frames hold over-allocation below the threshold, so bound the count too.
         if over_allocation > threshold || self.data.len() > COMPACT_THRESHOLD {
             self.defragment();
-            // ngtcp2 uses a threshold of 4000 -- try to be a little more conservative?
             if self.data.len() > MAX_CHUNKS {
                 return Err(TooManyChunks);
             }
@@ -358,7 +357,7 @@ pub(crate) struct TooManyChunks;
 ///
 /// Independent of how much memory those spans over-allocate. A frame is rejected only
 /// if compaction cannot get the count back down to this.
-const MAX_CHUNKS: usize = 1024;
+const MAX_CHUNKS: usize = 16 * 1024;
 
 /// Minimum size of a defragmented chunk that is retained without coalescing.
 ///
@@ -714,6 +713,25 @@ mod test {
         x.insert(offset, Bytes::from_static(b"x"), 1).unwrap();
         x.defragment();
         assert!(x.data.len() <= MAX_CHUNKS);
+    }
+
+    #[test]
+    fn every_other_packet_of_a_window_lost_is_not_rejected() {
+        const PACKET: usize = 1200;
+        const WINDOW: usize = 16 << 20;
+        let mut x = Assembler::new();
+        let data = Bytes::from(vec![0; PACKET]);
+        for offset in (PACKET..WINDOW).step_by(2 * PACKET) {
+            x.insert(offset as u64, data.clone(), PACKET).unwrap();
+        }
+        for offset in (0..WINDOW).step_by(2 * PACKET) {
+            x.insert(offset as u64, data.clone(), PACKET).unwrap();
+        }
+        let mut read = 0;
+        while let Some(bytes) = next(&mut x, usize::MAX) {
+            read += bytes.len();
+        }
+        assert!(read >= WINDOW);
     }
 
     #[test]

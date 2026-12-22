@@ -809,10 +809,22 @@ HTTP/3 advertises the upstream's (`xray-transport-hysteria`
 `upstream_shape`); without it nothing changes. Test:
 `tests::local_ack_delay_is_advertised_and_kept`.
 
+## 41. A stream keeps up to 16384 spans
+
+`connection/assembler.rs` (`MAX_CHUNKS`): the connection was closed with
+`INTERNAL_ERROR` ("too many gaps in stream buffer") once a stream held more
+than 1024 spans that compaction cannot merge. A slow start that overshoots a
+200 ms path loses every other packet for a round trip, which is several
+thousand holes in an 8 MiB stream window, so an honest peer hit it with every
+congestion controller. 16384 spans hold a 32 MiB window with every other
+packet lost (quic-go allows 20000). The bound on memory held per buffered
+byte is unchanged. Upstream issue: quinn-rs/quinn#2955. Test:
+`assembler::test::every_other_packet_of_a_window_lost_is_not_rejected`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (364 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (365 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),
