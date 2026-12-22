@@ -147,6 +147,9 @@ pub struct PathStats {
     /// XRAY-PATCH 48: packets the peer acknowledged, each counted once: unlike a packet received,
     /// one more says that what was sent arrives
     pub acked_packets: u64,
+    /// XRAY-PATCH 52: how many of `lost_packets` were acknowledged after all, within 2 s
+    /// (reordered or delayed, not lost)
+    pub spurious_lost_packets: u64,
     /// The amount of bytes lost on this path
     pub lost_bytes: u64,
     /// The amount of packets sent on this path

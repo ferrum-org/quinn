@@ -6977,3 +6977,146 @@ fn a_peer_that_does_not_hear_is_not_flooded_with_probes() {
     let probes = after.ping + after.immediate_ack - before.ping - before.immediate_ack;
     assert!((5..=20).contains(&probes), "{probes}");
 }
+
+/// XRAY-PATCH 52: `n` client PINGs, 1 ms apart, each in its own packet
+fn pings(pair: &mut Pair, ch: ConnectionHandle, n: usize) {
+    for _ in 0..n {
+        pair.client_conn_mut(ch).ping();
+        pair.drive_client();
+        pair.time += Duration::from_millis(1);
+    }
+}
+
+/// XRAY-PATCH 52: a connection over 50 ms each way, its RTT measured, and
+/// the client's stats
+fn reordering_pair(config: TransportConfig) -> (Pair, ConnectionHandle) {
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(50);
+    let mut client = client_config();
+    client.transport_config(Arc::new(config));
+    let (ch, _) = pair.connect_with(client);
+    pair.drive();
+    pair.client_conn_mut(ch).ping();
+    pair.drive();
+    (pair, ch)
+}
+
+/// 20 client PINGs, two of them held back until after the last: 4 packets
+/// or more late, and up to 5 ms, under RTT/8. How many packets the client
+/// declared lost, and how many of them falsely.
+fn reorder(pair: &mut Pair, ch: ConnectionHandle) -> (u64, u64) {
+    let before = pair.client_conn_mut(ch).stats().path;
+    pings(pair, ch, 20);
+    let held: Vec<_> = pair.server.inbound.drain(14..16).collect();
+    let end = pair.server.inbound.back().unwrap().0;
+    let held = held.into_iter().map(|(_, ecn, packet)| (end, ecn, packet));
+    pair.server.inbound.extend(held);
+    pair.drive();
+    let after = pair.client_conn_mut(ch).stats().path;
+    (
+        after.lost_packets - before.lost_packets,
+        after.spurious_lost_packets - before.spurious_lost_packets,
+    )
+}
+
+/// XRAY-PATCH 52: the first reordering is taken for losses, which the late
+/// ACKs disprove; then it is not, until none was seen for 10 s.
+#[test]
+fn reordering_puts_the_packet_threshold_aside() {
+    let _guard = subscribe();
+    let (mut pair, ch) = reordering_pair(TransportConfig::default());
+    assert_eq!(reorder(&mut pair, ch), (2, 2));
+    assert_eq!(reorder(&mut pair, ch), (0, 0));
+    // Reordering that made no false loss keeps it aside too.
+    pair.time += Duration::from_secs(7);
+    assert_eq!(reorder(&mut pair, ch), (0, 0));
+    pair.time += Duration::from_secs(7);
+    assert_eq!(reorder(&mut pair, ch), (0, 0));
+    pair.time += Duration::from_secs(11);
+    assert_eq!(reorder(&mut pair, ch), (2, 2));
+}
+
+#[test]
+fn reordering_tolerance_can_be_off() {
+    let _guard = subscribe();
+    let mut config = TransportConfig::default();
+    config.reordering_tolerance(false);
+    let (mut pair, ch) = reordering_pair(config);
+    assert_eq!(reorder(&mut pair, ch), (2, 2));
+    assert_eq!(reorder(&mut pair, ch), (2, 2));
+}
+
+/// XRAY-PATCH 52: a real loss is declared by the packet threshold at once,
+/// and on a path that reorders 9/8 RTT after the packet was sent.
+#[test]
+fn a_real_loss_is_declared_in_time_on_a_path_that_reorders() {
+    let _guard = subscribe();
+    let (mut pair, ch) = reordering_pair(TransportConfig::default());
+    let lose_one = |pair: &mut Pair| {
+        let before = pair.client_conn_mut(ch).stats().path;
+        let sent = pair.time + Duration::from_millis(5);
+        pings(pair, ch, 20);
+        pair.server.inbound.remove(5).unwrap();
+        while pair.client_conn_mut(ch).stats().path.lost_packets == before.lost_packets {
+            assert!(pair.step(), "never declared lost");
+        }
+        let took = pair.time - sent;
+        pair.drive();
+        let after = pair.client_conn_mut(ch).stats().path;
+        assert_eq!(after.lost_packets - before.lost_packets, 1);
+        assert_eq!(after.spurious_lost_packets, before.spurious_lost_packets);
+        took
+    };
+    let took = lose_one(&mut pair);
+    assert!(took <= Duration::from_millis(105), "{took:?}");
+    reorder(&mut pair, ch);
+    let took = lose_one(&mut pair);
+    assert!(took > Duration::from_millis(105), "{took:?}");
+    assert!(took <= Duration::from_millis(116), "{took:?}");
+}
+
+/// XRAY-PATCH 48: an ACK of nothing but packets given up for lost is an answer too.
+#[test]
+fn a_late_ack_is_an_answer() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(30);
+    let (client_ch, _) = pair.connect();
+    pair.drive();
+    let stats = |pair: &mut Pair| pair.client_conn_mut(client_ch).stats();
+    let ping = |pair: &mut Pair| {
+        pair.client_conn_mut(client_ch).ping();
+        pair.drive_client();
+        pair.time += Duration::from_millis(1);
+    };
+    // The first of six takes a longer way: the ACKs of the others say it is lost.
+    let lost = stats(&mut pair).path.lost_packets;
+    ping(&mut pair);
+    let mut late = pair.server.inbound.pop_back().unwrap();
+    for _ in 0..5 {
+        ping(&mut pair);
+    }
+    while stats(&mut pair).path.lost_packets == lost {
+        assert!(pair.step());
+    }
+    pair.drive();
+    assert_eq!(stats(&mut pair).unanswered_since, None);
+
+    // The next is lost, and the late one comes: the peer answers.
+    pair.time += Duration::from_millis(1);
+    let sent = pair.time;
+    ping(&mut pair);
+    pair.server.inbound.clear();
+    assert_eq!(stats(&mut pair).unanswered_since, Some(sent));
+    late.0 = pair.time;
+    pair.server.inbound.push_back(late);
+    let spurious = stats(&mut pair).path.spurious_lost_packets;
+    while stats(&mut pair).path.spurious_lost_packets == spurious {
+        pair.drive_server();
+        pair.time += Duration::from_millis(1);
+        pair.client.drive(pair.time, pair.server.addr);
+        pair.client.outbound.clear();
+        assert!(pair.time < sent + Duration::from_millis(500), "no late ACK");
+    }
+    assert_eq!(stats(&mut pair).unanswered_since, None);
+}

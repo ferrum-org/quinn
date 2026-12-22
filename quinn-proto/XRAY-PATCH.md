@@ -977,10 +977,29 @@ the rest. Only the order of queued
 datagrams changes; without the call nothing does. Tests: in
 `connection::datagrams::tests`.
 
+## 52. Reordered packets are not lost packets
+
+`connection/reordering.rs`, `connection/mod.rs` (`on_ack_received`,
+`detect_lost_packets`), `connection/stats.rs` (`spurious_lost_packets`),
+`config/transport.rs` (`reordering_tolerance`, on by default): RFC 9002's
+packet threshold declares a packet lost once one sent 3 later is acknowledged.
+A path that reorders by more turns that into a stream of false losses. The
+late acknowledgment of a packet declared lost proves one; the time threshold
+(9/8 RTT) alone declares losses then, until no reordering past the packet
+threshold has been seen for 10 s. A late acknowledgment is an answer to patch
+48 too. The packets declared lost are remembered for
+2 s, 1024 at most, and each counts once. RFC 9002 section 6.1.1 allows a
+larger threshold after reordering. Tests:
+`tests::reordering_puts_the_packet_threshold_aside`,
+`reordering_tolerance_can_be_off`,
+`a_real_loss_is_declared_in_time_on_a_path_that_reorders`,
+`a_late_ack_is_an_answer`,
+`connection::reordering::tests`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (419 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (427 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

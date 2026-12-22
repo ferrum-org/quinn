@@ -71,6 +71,9 @@ use paths::{PathData, PathResponses};
 
 pub(crate) mod qlog;
 
+mod reordering;
+use reordering::Reordering;
+
 mod send_buffer;
 
 pub(crate) mod sni_slicing;
@@ -193,6 +196,8 @@ pub struct Connection {
     spin: bool,
     /// Packet number spaces: initial, handshake, 1-RTT
     spaces: [PacketSpace; 3],
+    /// XRAY-PATCH 52: reordering seen in the 1-RTT space
+    reordering: Reordering,
     /// Highest usable packet number space
     highest_space: SpaceId,
     /// 1-RTT keys used prior to a key update
@@ -356,6 +361,7 @@ impl Connection {
             probed_when_heard: false,
             moved_in_silence: false,
             bare_probe: false,
+            reordering: Reordering::default(),
             spin_zero: side.is_server()
                 || matches!(
                     config.client_shape,
@@ -1723,6 +1729,8 @@ impl Connection {
         if ack.largest >= self.spaces[space].next_packet_number {
             return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
         }
+        // XRAY-PATCH 52
+        let prior_largest = self.spaces[space].largest_acked_packet;
         let new_largest = {
             let space = &mut self.spaces[space];
             if space.largest_acked_packet.is_none_or(|pn| ack.largest > pn) {
@@ -1745,6 +1753,23 @@ impl Connection {
             self.packet_number_filter.check_ack(space, range.clone())?;
             for (&pn, _) in self.spaces[space].sent_packets.range(range) {
                 newly_acked.insert_one(pn);
+            }
+        }
+
+        // XRAY-PATCH 52: before the return, an ACK may name nothing but
+        // packets already declared lost.
+        if let (SpaceId::Data, Some(largest)) = (space, prior_largest) {
+            let threshold = self.config.packet_threshold.into();
+            let late = self
+                .reordering
+                .on_late_acks(now, ack.iter(), largest, threshold);
+            self.stats.path.spurious_lost_packets += late;
+            self.stats.path.acked_packets += late; // XRAY-PATCH 48
+            if late > 0 {
+                self.stats.unanswered_since = None; // XRAY-PATCH 48
+            }
+            if let Some(oldest) = newly_acked.min() {
+                self.reordering.on_acked(now, oldest, largest, threshold);
             }
         }
 
@@ -1993,7 +2018,14 @@ impl Connection {
         let loss_delay = cmp::max(rtt.mul_f32(self.config.time_threshold), TIMER_GRANULARITY);
 
         let largest_acked_packet = self.spaces[pn_space].largest_acked_packet.unwrap();
-        let packet_threshold = self.config.packet_threshold as u64;
+        // XRAY-PATCH 52: the time threshold alone on a path that reorders.
+        let time_only = pn_space == SpaceId::Data
+            && self.config.reordering_tolerance
+            && self.reordering.tolerated(now);
+        let packet_threshold = match time_only {
+            true => u64::MAX,
+            false => self.config.packet_threshold.into(),
+        };
         let mut size_of_lost_packets = 0u64;
         let mut ect0_lost = 0;
 
@@ -2020,7 +2052,7 @@ impl Connection {
             // However, we avoid this subtraction as it can panic and there's no
             // saturating equivalent of this substraction operation with a Duration.
             let packet_too_old = now.saturating_duration_since(info.time_sent) >= loss_delay;
-            if packet_too_old || largest_acked_packet >= packet + packet_threshold {
+            if packet_too_old || largest_acked_packet >= packet.saturating_add(packet_threshold) {
                 if Some(packet) == in_flight_mtu_probe {
                     // Lost MTU probes are not included in `lost_packets`, because they should not
                     // trigger a congestion control response
@@ -2055,6 +2087,11 @@ impl Connection {
                         .map_or(next_loss_time, |x| cmp::min(x, next_loss_time)),
                 );
                 persistent_congestion_start = None;
+                // XRAY-PATCH 52: the later ones were sent later. A window of
+                // them may wait here, and must not be walked for every ACK.
+                if time_only {
+                    break;
+                }
             }
 
             prev_packet = Some(packet);
@@ -2074,6 +2111,9 @@ impl Connection {
             for &packet in &lost_packets {
                 let info = self.spaces[pn_space].take(packet).unwrap(); // safe: lost_packets is populated just above
                 ect0_lost += usize::from(info.ect0);
+                if pn_space == SpaceId::Data {
+                    self.reordering.on_lost(now, packet); // XRAY-PATCH 52
+                }
                 self.config.qlog_sink.emit_packet_lost(
                     packet,
                     &info,
