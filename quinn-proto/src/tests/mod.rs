@@ -2574,6 +2574,52 @@ fn connection_close_while_congestion_blocked() {
 }
 
 #[test]
+fn lost_close_is_sent_again_past_a_full_window() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    let window = pair.server_conn_mut(server_ch).congestion_window() as usize;
+    pair.server_send(server_ch, s)
+        .write(&vec![7; 4 * window])
+        .unwrap();
+    let mut now = pair.time;
+    let mut buf = Vec::new();
+    loop {
+        let server = pair.server_conn_mut(server_ch);
+        while server.poll_transmit(now, 1, &mut buf).is_some() {
+            buf.clear();
+        }
+        match server.poll_timeout() {
+            Some(at) if at < now + Duration::from_millis(10) => {
+                now = now.max(at);
+                server.handle_timeout(now);
+            }
+            _ => break,
+        }
+    }
+
+    pair.time = now;
+    pair.server_conn_mut(server_ch)
+        .close(now, VarInt(42), Bytes::new());
+    pair.server.drive_outgoing(now);
+    assert_eq!(pair.server.outbound.len(), 1, "no CONNECTION_CLOSE");
+    pair.server.outbound.clear();
+
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive();
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::ConnectionLost {
+            reason: ConnectionError::ApplicationClosed(ApplicationClose {
+                error_code: VarInt(42),
+                ..
+            })
+        })
+    );
+}
+
+#[test]
 fn server_hs_retransmit() {
     let _guard = subscribe();
     let mut pair = Pair::default();

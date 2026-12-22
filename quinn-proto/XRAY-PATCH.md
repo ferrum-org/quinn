@@ -858,10 +858,22 @@ whole packet each until the next one. Upstream issue: quinn-rs/quinn#2955. Test:
 `assembler::test::{every_other_packet_of_a_window_lost_is_not_rejected,
 tiny_frames_do_not_compact_a_full_buffer_every_few_packets}`.
 
+## 43. CONNECTION_CLOSE passes a full congestion window
+
+`connection/mod.rs` (`poll_transmit`): a backport of upstream e556fde4
+(#2787), which is in main and not in 0.11.x. A connection closed with
+stream data pending and its window full never sent CONNECTION_CLOSE, not
+even in answer to the peer's packets: a closed connection reads no ACKs,
+so the window stayed full. The peer waited for its idle timeout. A closing
+connection's packet is now exempt from congestion control and pacing; the
+anti-amplification limit still holds. Tests:
+`tests::connection_close_while_congestion_blocked` (upstream's) and
+`tests::lost_close_is_sent_again_past_a_full_window`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (394 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (396 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),
