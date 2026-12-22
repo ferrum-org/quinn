@@ -3239,10 +3239,12 @@ impl Connection {
                             "STOP_SENDING on unopened stream",
                         ));
                     }
-                    self.streams.received_stop_sending(id, error_code);
                     // XRAY-PATCH: answer at once with RESET_STREAM (RFC 9000 §3.5), as
                     // quic-go does, instead of when the application next writes or drops.
-                    let _ = self.send_stream(id).reset(error_code);
+                    // Only the first stop: a later `reset` is the application letting go.
+                    if self.streams.received_stop_sending(id, error_code) {
+                        let _ = self.send_stream(id).reset(error_code);
+                    }
                 }
                 Frame::RetireConnectionId { sequence } => {
                     let allow_more_cids = self

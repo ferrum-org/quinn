@@ -3091,6 +3091,50 @@ fn stop_before_finish() {
 }
 
 #[test]
+fn a_repeated_stop_sending_keeps_the_stop_code() {
+    let _guard = subscribe();
+    const ERROR: VarInt = VarInt(42);
+    for late in [false, true] {
+        let mut pair = Pair::default();
+        let (client_ch, server_ch) = pair.connect();
+        let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+        pair.client_send(client_ch, s).write(b"hello").unwrap();
+        pair.drive();
+
+        // The first copy is held back until the probes have sent two more.
+        pair.server_recv(server_ch, s).stop(ERROR).unwrap();
+        pair.server.drive(pair.time, pair.client.addr);
+        pair.server.delay_outbound();
+        while pair.server_conn_mut(server_ch).stats().frame_tx.stop_sending < 2 {
+            pair.time = pair.server.next_wakeup().unwrap();
+            pair.server.drive(pair.time, pair.client.addr);
+        }
+        if late {
+            pair.drive();
+            assert_eq!(
+                pair.client_streams(client_ch).send_streams(),
+                0,
+                "freed before the late copy"
+            );
+        }
+        pair.server.finish_delay();
+        pair.drive_server();
+        pair.drive();
+
+        let received = pair.client_conn_mut(client_ch).stats().frame_rx;
+        assert_eq!(received.stop_sending, 3, "late: {late}");
+        assert_matches!(
+            pair.client_send(client_ch, s).write(b"foo"),
+            Err(WriteError::Stopped(ERROR))
+        );
+        assert_matches!(
+            pair.client_send(client_ch, s).finish(),
+            Err(FinishError::Stopped(ERROR))
+        );
+    }
+}
+
+#[test]
 fn stop_during_finish() {
     let _guard = subscribe();
     let mut pair = Pair::default();
