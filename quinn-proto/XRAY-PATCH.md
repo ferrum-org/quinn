@@ -1003,10 +1003,21 @@ type and a length of two bytes, not as its bound of nine, so a message of 1200
 bytes with its header fits a packet of 1252. Test:
 `tests::the_largest_datagram_fills_its_packet`.
 
+## 54. The datagram queue's room without the connection's lock
+
+`with_datagram_room(&room, f)`: from the first `Datagrams::send_buffer_space`
+called while `f` runs on this thread, the atomic `room` follows it, stored
+after every change of the outgoing queue, for as long as the connection lives. A
+connection keeps one such `room`, the last.
+An application that asks before each datagram whether the queue is long took
+the connection's lock twice a datagram; the driver holds that lock through
+`sendmsg`. `send_buffer_space` takes `&mut self` for it. Nothing changes on the
+wire. Test: `the_room_told_is_the_queue_s`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (428 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (429 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

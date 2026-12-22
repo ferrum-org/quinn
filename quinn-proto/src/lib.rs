@@ -47,7 +47,7 @@ pub use crate::connection::{
     Chunk, Chunks, ClosedStream, Connection, ConnectionError, ConnectionStats, Datagrams, Event,
     FinishError, FrameStats, PathStats, ReadError, ReadableError, RecvStream, RttEstimator,
     SendDatagramError, SendStream, ShouldTransmit, StreamEvent, Streams, UdpStats, WriteError,
-    Written, with_datagram_priority,
+    Written, with_datagram_priority, with_datagram_room,
 };
 #[cfg(feature = "qlog")]
 pub use connection::qlog::QlogStream;

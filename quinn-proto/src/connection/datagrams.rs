@@ -1,5 +1,9 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use bytes::Bytes;
 use thiserror::Error;
@@ -14,6 +18,25 @@ use crate::{
 thread_local! {
     /// XRAY-PATCH 51: [`with_datagram_priority`] is running on this thread.
     static PRIORITY: Cell<bool> = const { Cell::new(false) };
+    /// XRAY-PATCH 54: [`with_datagram_room`]'s gauge on this thread.
+    static ROOM: RefCell<Option<Arc<AtomicUsize>>> = const { RefCell::new(None) };
+}
+
+/// XRAY-PATCH 54: from the first [`Datagrams::send_buffer_space`] called while `f` runs on this
+/// thread, `room` follows what that says, for as long as the connection lives or until another
+/// takes its place: a connection keeps one. An application
+/// that wants to know it before each datagram reads it there without the connection's lock: held
+/// by the driver as it builds packets, that lock kept the datagrams of one burst apart, and they
+/// left in several short trains rather than one.
+pub fn with_datagram_room<R>(room: &Arc<AtomicUsize>, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<Arc<AtomicUsize>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ROOM.with(|r| *r.borrow_mut() = self.0.take());
+        }
+    }
+    let _reset = Reset(ROOM.with(|r| r.borrow_mut().replace(room.clone())));
+    f()
 }
 
 /// XRAY-PATCH 51: a datagram queued by [`Datagrams::send`] while `f` runs
@@ -100,6 +123,7 @@ impl Datagrams<'_> {
         } else {
             outgoing.push_back(datagram);
         }
+        self.conn.datagrams.tell_room();
         Ok(())
     }
 
@@ -154,12 +178,14 @@ impl Datagrams<'_> {
     ///
     /// When greater than zero, [`send`](Self::send)ing a datagram of at most this size is
     /// guaranteed not to cause older datagrams to be dropped.
-    pub fn send_buffer_space(&self) -> usize {
-        self.conn
-            .config
-            .datagram_send_buffer_size
-            .saturating_sub(self.conn.datagrams.outgoing.memory_used())
-            .saturating_sub(size_of::<Datagram>())
+    pub fn send_buffer_space(&mut self) -> usize {
+        let buffer = self.conn.config.datagram_send_buffer_size;
+        // XRAY-PATCH 54
+        if let Some(room) = ROOM.with(|r| r.borrow_mut().take()) {
+            self.conn.datagrams.room = Some((room, buffer));
+            self.conn.datagrams.tell_room();
+        }
+        self.conn.datagrams.outgoing.room(buffer)
     }
 }
 
@@ -168,6 +194,8 @@ pub(super) struct DatagramState {
     pub(super) incoming: DatagramBuffer,
     pub(super) outgoing: DatagramBuffer,
     pub(super) send_blocked: bool,
+    /// XRAY-PATCH 54: [`with_datagram_room`]'s gauge, and the buffer's size.
+    room: Option<(Arc<AtomicUsize>, usize)>,
 }
 
 impl DatagramState {
@@ -203,6 +231,13 @@ impl DatagramState {
             data: Bytes::copy_from_slice(&datagram.data),
         });
         Ok(was_empty)
+    }
+
+    /// XRAY-PATCH 54: after every change of the outgoing queue.
+    fn tell_room(&self) {
+        if let Some((room, buffer)) = &self.room {
+            room.store(self.outgoing.room(*buffer), Ordering::Relaxed);
+        }
     }
 
     fn make_space_for(&mut self, datagram_len: usize, send_buffer_size: usize) {
@@ -262,6 +297,7 @@ impl DatagramState {
         self.outgoing.priority = priority;
         self.outgoing.priority_bytes = priority_bytes;
         self.outgoing.let_in = let_in;
+        self.tell_room();
         dropped_any
     }
 
@@ -284,6 +320,7 @@ impl DatagramState {
 
         trace!(len = datagram.data.len(), "DATAGRAM");
         datagram.encode(true, buf);
+        self.tell_room();
         true
     }
 
@@ -395,6 +432,12 @@ impl DatagramBuffer {
             .saturating_add(self.queue.len() * size_of::<Datagram>())
     }
 
+    /// What a buffer of `size` bytes still takes in one datagram
+    fn room(&self, size: usize) -> usize {
+        size.saturating_sub(self.memory_used())
+            .saturating_sub(size_of::<Datagram>())
+    }
+
     pub(super) fn can_send_1rtt(&self, max_size: usize) -> bool {
         self.queue.front().is_some_and(|x| x.size(true) <= max_size)
     }
@@ -427,6 +470,33 @@ mod tests {
         assert!(!packet.as_ptr_range().contains(&queued.as_ptr()));
         drop(packet);
         assert_eq!(state.recv().unwrap(), Bytes::from_static(&[7]));
+    }
+
+    /// XRAY-PATCH 54: the gauge says after every change what the queue takes.
+    #[test]
+    fn the_room_told_is_the_queue_s() {
+        const BUFFER: usize = 10_000;
+        let room = Arc::new(AtomicUsize::new(0));
+        let mut state = DatagramState {
+            room: Some((room.clone(), BUFFER)),
+            ..Default::default()
+        };
+        let told = |state: &DatagramState| {
+            assert_eq!(room.load(Ordering::Relaxed), state.outgoing.room(BUFFER));
+            room.load(Ordering::Relaxed)
+        };
+        for len in [10, 1200, 900, 1100] {
+            state.outgoing.push_back(datagram(len));
+        }
+        state.tell_room();
+        let full = told(&state);
+        assert!(state.write(&mut Vec::new(), 1200));
+        let less = told(&state);
+        assert!(less > full);
+        assert!(state.drop_oversized(1000));
+        assert!(told(&state) > less);
+        assert!(state.write(&mut Vec::new(), 1200));
+        assert_eq!(told(&state), BUFFER - size_of::<Datagram>());
     }
 
     fn datagram(len: usize) -> Datagram {
