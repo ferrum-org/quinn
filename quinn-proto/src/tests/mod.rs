@@ -6832,3 +6832,148 @@ fn a_probe_beside_queued_datagrams_is_never_empty() {
         );
     }
 }
+
+/// XRAY-PATCH 50: a server with a full window and a backed-off probe timeout answers the first
+/// packet it hears after an outage at once; one packet brings one probe.
+#[test]
+fn a_peer_heard_again_is_answered_at_once() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    pair.server_send(server_ch, s)
+        .write(&vec![1; 500_000])
+        .unwrap();
+    let start = pair.time;
+    while pair.time < start + Duration::from_secs(4) {
+        pair.drive_server();
+        pair.client.inbound.clear();
+        pair.time = pair.server.next_wakeup().expect("a probe timeout");
+    }
+    pair.drive_server();
+    pair.client.inbound.clear();
+    let acked = pair.server_conn_mut(server_ch).stats().path.acked_packets;
+
+    // Well before the server's next timeout.
+    pair.client_conn_mut(client_ch).ping();
+    let sent = pair.server_conn_mut(server_ch).stats().udp_tx.datagrams;
+    pair.drive_client();
+    pair.time += pair.latency;
+    pair.drive_server();
+    let answer = pair.server_conn_mut(server_ch).stats().udp_tx.datagrams - sent;
+    assert_eq!(answer, 1);
+    pair.drive();
+    assert!(pair.server_conn_mut(server_ch).stats().path.acked_packets > acked);
+}
+
+/// XRAY-PATCH 50: early data brings no 1-RTT probe from a server whose handshake is not answered
+/// (RFC 9002 6.2.1)
+#[test]
+fn early_data_brings_no_probe_before_the_handshake_is_done() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let config = client_config();
+    let client_ch = pair.begin_connect(config.clone());
+    pair.drive();
+    pair.server.assert_accept();
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(0), [][..].into());
+    pair.drive();
+
+    pair.client
+        .addr
+        .set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
+    let client_ch = pair.begin_connect(config);
+    assert!(pair.client_conn_mut(client_ch).has_0rtt());
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(b"early").unwrap();
+    pair.drive_client();
+    pair.time += pair.latency;
+    pair.drive_server();
+    let server_ch = pair.server.assert_accept();
+    // All the server sends is lost, through two of its timeouts and more.
+    let start = pair.time;
+    while pair.time < start + Duration::from_secs(2) {
+        pair.client.inbound.clear();
+        pair.time = pair.server.next_wakeup().expect("a probe timeout");
+        pair.drive_server();
+    }
+    pair.client.inbound.clear();
+
+    let asked = |pair: &mut Pair| {
+        let sent = pair.server_conn_mut(server_ch).stats().frame_tx;
+        sent.ping + sent.immediate_ack
+    };
+    let (before, heard) = (
+        asked(&mut pair),
+        pair.server_conn_mut(server_ch).stats().udp_rx.datagrams,
+    );
+    pair.client_send(client_ch, s).write(b" data").unwrap();
+    pair.drive_client();
+    pair.time += pair.latency;
+    pair.drive_server();
+    assert!(pair.server_conn_mut(server_ch).stats().udp_rx.datagrams > heard);
+    assert_eq!(asked(&mut pair), before);
+}
+
+/// XRAY-PATCH 50: the ACK that ends an outage answers by itself: no probe past the window and the
+/// pacer follows it.
+#[test]
+fn a_peer_heard_by_its_ack_gets_no_probe() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect();
+    pair.drive();
+    pair.client_conn_mut(client_ch).ping();
+    let stats = |pair: &mut Pair| pair.client_conn_mut(client_ch).stats();
+    let before = stats(&mut pair).path.sent_packets;
+    // The PING and the probes of the first timeout are lost, those of the second arrive.
+    loop {
+        pair.drive_client();
+        if stats(&mut pair).path.sent_packets - before > 3 {
+            break;
+        }
+        pair.server.inbound.clear();
+        pair.time = pair.client.next_wakeup().expect("a probe timeout");
+    }
+    let outage = stats(&mut pair);
+    pair.drive();
+    let after = stats(&mut pair);
+    assert!(after.path.acked_packets > outage.path.acked_packets);
+    assert_eq!(after.frame_tx.ping, outage.frame_tx.ping);
+    assert_eq!(after.frame_tx.immediate_ack, outage.frame_tx.immediate_ack);
+}
+
+/// XRAY-PATCH 50: a peer that is heard but does not hear gets one probe more than the backoff
+/// sends, not one for every packet of its own.
+#[test]
+fn a_peer_that_does_not_hear_is_not_flooded_with_probes() {
+    let _guard = subscribe();
+    let mut server = server_config();
+    let mut transport = TransportConfig::default();
+    let mut cubic = congestion::CubicConfig::default();
+    cubic.initial_window(100_000_000);
+    transport.congestion_controller_factory(Arc::new(cubic));
+    server.transport = Arc::new(transport);
+    let mut pair = Pair::new(Default::default(), server);
+    pair.latency = Duration::from_millis(30);
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    pair.client_conn_mut(client_ch).ping();
+    let before = pair.client_conn_mut(client_ch).stats().frame_tx;
+    let start = pair.time;
+    for i in 0..1000 {
+        pair.time = start + Duration::from_millis(20) * i;
+        let voice = Bytes::from_static(&[7; 160]);
+        pair.server_datagrams(server_ch).send(voice, true).unwrap();
+        pair.drive_server();
+        pair.drive_client();
+        pair.server.inbound.clear();
+    }
+    let after = pair.client_conn_mut(client_ch).stats().frame_tx;
+    assert!(after.datagram == before.datagram && !pair.client_conn_mut(client_ch).is_closed());
+    let probes = after.ping + after.immediate_ack - before.ping - before.immediate_ack;
+    assert!((5..=20).contains(&probes), "{probes}");
+}

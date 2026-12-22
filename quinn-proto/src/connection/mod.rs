@@ -182,6 +182,9 @@ pub struct Connection {
     spin_enabled: bool,
     /// XRAY-PATCH 28: the spin bit is always 0 when not in use (nginx, quic-go)
     spin_zero: bool,
+    /// XRAY-PATCH 50: a peer heard while probe timeouts ran has been sent its probe, and nothing
+    /// has been acknowledged since.
+    probed_when_heard: bool,
     /// XRAY-PATCH 49: moved to a new local address with the peer silent, and not heard since.
     moved_in_silence: bool,
     /// XRAY-PATCH 49: the next packet is a probe that takes no DATAGRAM frames.
@@ -350,6 +353,7 @@ impl Connection {
                 && rng.random_ratio(7, 8)
                 && side.is_client()
                 && config.client_shape == crate::ClientShape::Quinn,
+            probed_when_heard: false,
             moved_in_silence: false,
             bare_probe: false,
             spin_zero: side.is_server()
@@ -1756,7 +1760,6 @@ impl Connection {
             if let Some(info) = self.spaces[space].take(packet) {
                 self.stats.path.acked_packets += 1; // XRAY-PATCH 48
                 self.stats.unanswered_since = None; // XRAY-PATCH 48
-                self.moved_in_silence = false; // XRAY-PATCH 49
                 ect0_acked += usize::from(info.ect0);
                 if space == SpaceId::Data
                     && info.ack_eliciting
@@ -1838,6 +1841,7 @@ impl Connection {
             self.pto_count = 0;
         }
         self.moved_in_silence = false; // XRAY-PATCH 49
+        self.probed_when_heard = false; // XRAY-PATCH 50
 
         // Explicit congestion notification
         if let Some(neqo) = &mut self.path.neqo_ecn {
@@ -3416,6 +3420,19 @@ impl Connection {
         }
 
         let space = &mut self.spaces[SpaceId::Data];
+        // XRAY-PATCH 50: the peer is heard again, and its packet acknowledged nothing new. What was
+        // lost before still fills the congestion window, which holds back even an ACK that data
+        // waits beside, and the probe timeout has backed off by seconds: one probe goes now. One
+        // until something is acknowledged: a peer that is heard may still not hear, and the backoff
+        // stays.
+        if self.highest_space == SpaceId::Data
+            && !self.state.is_handshake()
+            && self.pto_count > 1
+            && !self.probed_when_heard
+        {
+            self.probed_when_heard = true;
+            space.loss_probes = space.loss_probes.max(1);
+        }
         if space
             .pending_acks
             .packet_received(now, number, ack_eliciting, &space.dedup)
