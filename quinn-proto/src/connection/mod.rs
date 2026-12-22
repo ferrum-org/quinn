@@ -3480,6 +3480,9 @@ impl Connection {
             Timer::PathValidation,
             now + 3 * cmp::max(self.pto(SpaceId::Data), prev_pto),
         );
+        // XRAY-PATCH 46: nothing is in flight on the new path. The old path's probe timeout would
+        // count one in the Initial space, which a server past the handshake never sends in again.
+        self.set_loss_detection_timer(now);
     }
 
     /// Handle a change in the local address, i.e. an active migration

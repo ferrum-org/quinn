@@ -6527,3 +6527,56 @@ fn a_failed_migration_does_not_stall_what_was_lost_before() {
     let _ = chunks.finalize();
     assert_eq!(got, b"onetwo");
 }
+
+/// XRAY-PATCH 46: a server shaped like nginx may send nothing to its client's new address yet
+/// (three times a short datagram is no room for a packet), and what is in flight went to the
+/// old one: the old probe timeout must not fire for it.
+#[test]
+fn a_migrated_path_has_no_probe_timeout_of_the_old_one() {
+    let _guard = subscribe();
+    let mut cfg = server_config();
+    let mut transport = TransportConfig::default();
+    transport.server_shape(ServerShape::Nginx);
+    cfg.transport = Arc::new(transport);
+    let mut pair = Pair::new(Default::default(), cfg);
+    pair.latency = Duration::from_millis(50);
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    pair.server_send(server_ch, s).write(&[7; 5000]).unwrap();
+    pair.drive_server();
+    pair.client.inbound.clear();
+
+    pair.client
+        .addr
+        .set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    pair.time += pair.latency;
+    pair.drive_server();
+    assert_eq!(
+        pair.server_conn_mut(server_ch).remote_address(),
+        pair.client.addr
+    );
+    assert!(pair.client.inbound.is_empty(), "no room for a packet yet");
+    // Past its delayed ACK the server has nothing to wake up for until the path validation gives
+    // up (three PTOs of 100 ms and more). The old path's timeout came one PTO after the data.
+    let moved = pair.time;
+    let deadline = moved + Duration::from_secs(1);
+    while let Some(at) = pair.server.next_wakeup().filter(|&at| at < deadline) {
+        let after = (at - moved).as_millis();
+        assert!(!(26..300).contains(&after), "woke up after {after} ms");
+        pair.time = at;
+        pair.drive_server();
+    }
+
+    pair.drive();
+    let mut recv = pair.client_recv(client_ch, s);
+    let mut chunks = recv.read(true).unwrap();
+    let mut got = 0;
+    while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+        got += chunk.bytes.len();
+    }
+    let _ = chunks.finalize();
+    assert_eq!(got, 5000);
+}
