@@ -6464,3 +6464,66 @@ fn an_initial_timeout_does_not_slow_the_finished() {
         assert!(took <= most, "{shape:?}: {took:?}");
     }
 }
+
+/// XRAY-PATCH 45: the server tries an address that does not answer the challenge. An ACK from
+/// there stops its loss timer: it may send no more. Back at the address before, it sends what was
+/// lost on the way there again by itself: the client has nothing to say.
+#[test]
+fn a_failed_migration_does_not_stall_what_was_lost_before() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    for part in [b"one", b"two"] {
+        pair.server_send(server_ch, s).write(part).unwrap();
+        pair.drive_server();
+    }
+    // The second is lost; the first comes after the client has moved.
+    assert_eq!(pair.client.inbound.len(), 2);
+    pair.client.inbound.pop_back();
+    let first = pair.client.inbound.pop_back().unwrap();
+
+    let home = pair.client.addr;
+    pair.client
+        .addr
+        .set_ip(Ipv4Addr::new(127, 0, 0, 2).to_ipv6_mapped().into());
+    let elsewhere = pair.client.addr;
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    pair.drive_server();
+    let remote = |pair: &mut Pair| pair.server_conn_mut(server_ch).remote_address();
+    assert_eq!(remote(&mut pair), elsewhere);
+    pair.client.inbound.clear();
+    pair.client.inbound.push_back(first);
+    pair.drive_client();
+    while pair.server.inbound.is_empty() {
+        pair.time = pair.client.next_wakeup().expect("a delayed ACK");
+        pair.drive_client();
+    }
+    while remote(&mut pair) == elsewhere {
+        pair.drive_server();
+        pair.client.inbound.clear();
+        if remote(&mut pair) == elsewhere {
+            pair.time = pair.server.next_wakeup().expect("path validation");
+        }
+    }
+    pair.client.addr = home;
+
+    // Only the server's own timers from here on.
+    let deadline = pair.time + Duration::from_secs(5);
+    while pair.client.inbound.is_empty() {
+        let wakeup = pair.server.next_wakeup().filter(|&at| at < deadline);
+        pair.time = wakeup.expect("the server fell silent");
+        pair.drive_server();
+    }
+    pair.drive();
+    let mut recv = pair.client_recv(client_ch, s);
+    let mut chunks = recv.read(true).unwrap();
+    let mut got = Vec::new();
+    while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+        got.extend_from_slice(&chunk.bytes);
+    }
+    let _ = chunks.finalize();
+    assert_eq!(got, b"onetwo");
+}

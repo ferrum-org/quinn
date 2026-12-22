@@ -878,10 +878,18 @@ it until the server acknowledged a Handshake packet, so a client whose Initial
 had timed out waited two PTOs to resend a lost Finished. Tests:
 `tests::an_initial_timeout_does_not_slow_the_finished`.
 
+## 45. The loss timer is set again after a failed path validation
+
+`connection/mod.rs` (`on_path_validation_failed`): back on the old path the
+timer still belonged to the new one, so what had been lost before the move
+waited for something else to set it. Backport of upstream 31f7f12f, which is
+in `main` and not in 0.11.x. Test:
+`tests::a_failed_migration_does_not_stall_what_was_lost_before`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (397 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (398 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),
