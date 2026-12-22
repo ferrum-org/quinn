@@ -1750,7 +1750,7 @@ impl Connection {
                 ack_eliciting_acked |= info.ack_eliciting;
 
                 // Notify MTU discovery that a packet was acked, because it might be an MTU probe
-                let mtu_updated = self.path.mtud.on_acked(space, packet);
+                let mtu_updated = self.path.mtud.on_acked(space, packet, info.size);
                 if mtu_updated {
                     self.path
                         .congestion
@@ -2063,6 +2063,15 @@ impl Connection {
                     self.streams.retransmit(frame);
                 }
                 self.spaces[pn_space].pending |= info.retransmits;
+                self.path.mtud.on_non_probe_lost(packet, info.size);
+            }
+
+            if self.path.mtud.black_hole_detected(now) {
+                self.stats.path.black_holes_detected += 1;
+                self.path
+                    .congestion
+                    .on_mtu_update(self.path.mtud.current_mtu());
+                self.datagrams().drop_oversized();
             }
 
             // Don't apply congestion penalty for lost ack-only packets

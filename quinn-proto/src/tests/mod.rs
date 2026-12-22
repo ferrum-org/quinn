@@ -4176,6 +4176,166 @@ fn connect_never_runs_mtud_again() {
 }
 
 #[test]
+fn blackhole_after_mtu_change_repairs_itself() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.mtu = 1500;
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+
+    // Sanity check
+    assert_eq!(pair.client_conn_mut(client_ch).path_mtu(), 1436);
+    assert_eq!(pair.server_conn_mut(server_ch).path_mtu(), 1436);
+
+    // Back to the base MTU
+    pair.mtu = 1200;
+
+    // The payload will be sent in a single packet, because the detected MTU was 1444, but it will
+    // be dropped because the link no longer supports that packet size!
+    let payload = vec![42; 1300];
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(&payload).unwrap();
+    let out_of_bounds = pair.drive_bounded();
+
+    if out_of_bounds {
+        panic!("Connections never reached an idle state");
+    }
+
+    let recv = pair.server_recv(server_ch, s);
+    let buf = stream_chunks(recv);
+
+    // The whole packet arrived in the end
+    assert_eq!(buf.len(), 1300);
+
+    // Sanity checks (black hole detected after 3 lost packets)
+    let client_stats = pair.client_conn_mut(client_ch).stats();
+    assert!(client_stats.path.lost_packets >= 3);
+    assert!(client_stats.path.congestion_events >= 3);
+    assert_eq!(client_stats.path.black_holes_detected, 1);
+}
+
+/// Bytes of `payload` that arrive over a stream of the client's while `pair` runs
+fn upload(
+    pair: &mut Pair,
+    client_ch: ConnectionHandle,
+    server_ch: ConnectionHandle,
+    payload: &[u8],
+    mut on_step: impl FnMut(&mut Pair, usize),
+) -> usize {
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let (mut written, mut received) = (0, 0);
+    for _ in 0..200_000 {
+        if received == payload.len() {
+            break;
+        }
+        while written < payload.len() {
+            match pair.client_send(client_ch, s).write(&payload[written..]) {
+                Ok(n) => written += n,
+                Err(WriteError::Blocked) => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        on_step(pair, received);
+        if !pair.step() {
+            // Idle, but for what is on the way
+            let next = [pair.client.next_wakeup(), pair.server.next_wakeup()];
+            if let Some(next) = next.into_iter().flatten().min() {
+                pair.time = pair.time.max(next);
+            }
+        }
+        let mut recv = pair.server_recv(server_ch, s);
+        let Ok(mut chunks) = recv.read(true) else {
+            continue;
+        };
+        while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+            received += chunk.bytes.len();
+        }
+        let _ = chunks.finalize();
+    }
+    received
+}
+
+/// A 1500-byte path with 40 ms of RTT, its MTU found; the connection never idles out
+fn wide_path() -> (Pair, ConnectionHandle, ConnectionHandle) {
+    let mut transport = TransportConfig::default();
+    transport.initial_mtu(1280).min_mtu(1280);
+    transport.max_idle_timeout(None);
+    let transport = Arc::new(transport);
+    let mut server = server_config();
+    server.transport_config(transport.clone());
+    let mut client = client_config();
+    client.transport_config(transport);
+    let mut pair = Pair::new(Default::default(), server);
+    pair.latency = Duration::from_millis(20);
+    pair.mtu = 1472;
+    let (client_ch, server_ch) = pair.connect_with(client);
+    pair.drive();
+    assert_eq!(pair.client_conn_mut(client_ch).path_mtu(), 1441);
+    (pair, client_ch, server_ch)
+}
+
+/// The path narrows from 1500 to 1350 bytes (1322 of UDP payload) under an upload
+#[test]
+fn an_upload_outlives_a_narrower_path() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = wide_path();
+
+    let payload = vec![42; 1 << 20];
+    let mut narrowed = None;
+    let received = upload(
+        &mut pair,
+        client_ch,
+        server_ch,
+        &payload,
+        |pair, received| {
+            if received > payload.len() / 3 && narrowed.is_none() {
+                pair.mtu = 1322;
+                narrowed = Some(pair.time);
+            }
+        },
+    );
+    assert_eq!(received, payload.len());
+    let took = pair.time - narrowed.unwrap();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    let stats = pair.client_conn_mut(client_ch).stats().path;
+    assert_eq!((stats.black_holes_detected, stats.current_mtu), (1, 1280));
+
+    // A minute later the search finds what the path carries now
+    let probes = stats.sent_plpmtud_probes;
+    pair.time += Duration::from_secs(59);
+    assert_eq!(
+        upload(&mut pair, client_ch, server_ch, &[1; 100], |_, _| ()),
+        100
+    );
+    pair.drive();
+    let stats = pair.client_conn_mut(client_ch).stats().path;
+    assert_eq!(stats.sent_plpmtud_probes, probes);
+    pair.time += Duration::from_secs(2);
+    assert_eq!(
+        upload(&mut pair, client_ch, server_ch, &[1; 100], |_, _| ()),
+        100
+    );
+    pair.drive();
+    let stats = pair.client_conn_mut(client_ch).stats().path;
+    assert!(stats.sent_plpmtud_probes > probes);
+    assert!((1300..=1322).contains(&stats.current_mtu), "{stats:?}");
+}
+
+#[test]
+fn random_loss_is_no_black_hole() {
+    for loss in [0.01, 0.03, 0.05] {
+        let (mut pair, client_ch, server_ch) = wide_path();
+        pair.loss = loss;
+        let payload = vec![42; 8 << 20];
+        let received = upload(&mut pair, client_ch, server_ch, &payload, |_, _| ());
+        assert_eq!(received, payload.len());
+        let stats = pair.client_conn_mut(client_ch).stats().path;
+        assert!(stats.lost_packets > 50, "{stats:?}");
+        assert_eq!((stats.black_holes_detected, stats.current_mtu), (0, 1441));
+    }
+}
+
+#[test]
 fn mtud_probes_include_immediate_ack() {
     let _guard = subscribe();
     let mut pair = Pair::default();
@@ -5397,6 +5557,87 @@ fn path_changes_unblock_oversized_datagrams() {
 }
 
 /// Verify that dropping oversized datagrams will trigger a DatagramsUnblocked event.
+/// Verify that dropping oversized datagrams will trigger a DatagramsUnblocked event.
+#[test]
+fn oversized_datagrams_trigger_unblock() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    // Start the connection with a large MTU.
+    const INITIAL_MTU: usize = 1300;
+    pair.mtu = INITIAL_MTU;
+
+    let mut client_config = client_config();
+    let mut transport_config = TransportConfig::default();
+    let send_buffer_size = transport_config.datagram_send_buffer_size;
+    transport_config.initial_mtu(INITIAL_MTU as u16);
+    client_config.transport_config(transport_config.into());
+
+    let (client_ch, _) = pair.connect_with(client_config);
+
+    // Send datagrams until the send buffer is full.
+    let max_size = pair.client_datagrams(client_ch).max_size().unwrap();
+    let data = vec![0; max_size];
+    loop {
+        match pair
+            .client_datagrams(client_ch)
+            .send(data.clone().into(), false)
+        {
+            Ok(_) => {}
+            Err(SendDatagramError::Blocked(_)) => {
+                break;
+            }
+            Err(e) => panic!("unexpected error: {e}"),
+        }
+    }
+    // Set the MTU to a smaller value so the queued datagrams cannot be sent.
+    pair.mtu = 1200;
+
+    // Drive the pair until black hole detection kicks in and the path MTU is adjusted.
+    while pair.step() {
+        let err = loop {
+            if let Err(e) = pair
+                .client_datagrams(client_ch)
+                .send(data.clone().into(), false)
+            {
+                break e;
+            }
+        };
+        match err {
+            SendDatagramError::Blocked(_) => {
+                // continue with the next step but drain the DatagramsUnblocked events
+                // emitted datagrams were sent out.
+                while let Some(event) = pair.client_conn_mut(client_ch).poll() {
+                    tracing::info!("ignoring connection event: {event:?}");
+                }
+            }
+            SendDatagramError::TooLarge => {
+                // mtu adjusted, break the loop
+                break;
+            }
+            _ => panic!("unexpected error: {err}"),
+        }
+    }
+
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .stats()
+            .path
+            .black_holes_detected,
+        1,
+        "expected a black hole to have been detected",
+    );
+
+    assert_eq!(
+        pair.client_datagrams(client_ch).send_buffer_space(),
+        send_buffer_size - size_of::<Datagram>(),
+        "expected the send buffer to be empty after too large datagrams were dropped",
+    );
+    match pair.client_conn_mut(client_ch).poll() {
+        Some(Event::DatagramsUnblocked) => {}
+        _ => panic!("expected DatagramsUnblocked event"),
+    }
+}
+
 #[test]
 fn ack_bundled_with_datagrams() {
     let _guard = subscribe();
