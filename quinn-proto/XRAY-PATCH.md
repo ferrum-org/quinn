@@ -963,10 +963,24 @@ data asks for no 1-RTT probe (RFC 9002 section 6.2.1). Tests:
 `tests::a_peer_that_does_not_hear_is_not_flooded_with_probes`,
 `tests::early_data_brings_no_probe_before_the_handshake_is_done`.
 
+## 51. Datagrams that go ahead of the queue
+
+`connection/datagrams.rs` (`with_datagram_priority`), `connection/mod.rs`:
+all the datagrams of a connection wait in one queue, so a call's packet waits
+behind the bulk ones queued before it. A datagram queued while
+`with_datagram_priority` runs on the thread goes ahead of the ordinary ones,
+behind earlier priority ones. The priority datagrams hold at most an eighth of
+the send buffer and 16 KiB (past it the oldest of them is dropped), and a full
+queue drops its oldest ordinary datagram first. While both kinds wait, one byte
+in four is an ordinary datagram's, so a lane that is never empty does not stop
+the rest. Only the order of queued
+datagrams changes; without the call nothing does. Tests: in
+`connection::datagrams::tests`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (413 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (419 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),
