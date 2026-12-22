@@ -207,6 +207,7 @@ impl PacketBuilder {
             self.min_size,
             self.datagram_start + (min_size as usize) - self.tag_len,
         );
+        debug_assert!(self.min_size <= self.max_size, "padding past the packet's room");
     }
 
     pub(super) fn finish_and_track(
