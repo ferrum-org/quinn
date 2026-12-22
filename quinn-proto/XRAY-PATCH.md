@@ -819,10 +819,25 @@ Backport of upstream aea1e538 (Jacob Thrane Lund), which is in `main` and not
 in 0.11.x. Test: `tests::migration_mtu_probes_respect_anti_amplification_limit`
 (it expects §17's final size).
 
+## 42. A stream keeps up to 16384 spans
+
+`connection/assembler.rs` (`MAX_CHUNKS`): the connection was closed with
+`INTERNAL_ERROR` ("too many gaps in stream buffer") once a stream held more
+than 1024 spans that compaction cannot merge. A slow start that overshoots a
+200 ms path loses every other packet for a round trip, which is several
+thousand holes in an 8 MiB stream window, so an honest peer hit it with every
+congestion controller. 16384 spans hold a 32 MiB window with every other
+packet lost (quic-go allows 20000). A compaction for over-allocation now also
+waits until an eighth of the spans are new: its cost grows with their number,
+and tiny frames set one off every few packets. So up to 2048 spans may hold a
+whole packet each until the next one. Upstream issue: quinn-rs/quinn#2955. Test:
+`assembler::test::{every_other_packet_of_a_window_lost_is_not_rejected,
+tiny_frames_do_not_compact_a_full_buffer_every_few_packets}`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (364 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (367 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

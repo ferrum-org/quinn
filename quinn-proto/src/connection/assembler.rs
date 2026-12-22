@@ -22,6 +22,8 @@ pub(super) struct Assembler {
     /// aka the stream offset.
     bytes_read: u64,
     end: u64,
+    /// XRAY-PATCH §42: chunks pushed since the last compaction
+    added: usize,
 }
 
 impl Assembler {
@@ -175,6 +177,7 @@ impl Assembler {
                     self.buffered += buffer.bytes.len();
                     self.allocated += buffer.allocation_size;
                     self.data.push(buffer);
+                    self.added += 1;
                     offset = duplicate.start;
                 }
                 bytes.advance((duplicate.end - offset) as usize);
@@ -196,6 +199,7 @@ impl Assembler {
             self.buffered += buffer.bytes.len();
             self.allocated += buffer.allocation_size;
             self.data.push(buffer);
+            self.added += 1;
         }
         // `self.buffered` also counts duplicate bytes, therefore we use
         // `self.end - self.bytes_read` as an upper bound of buffered unique
@@ -212,9 +216,12 @@ impl Assembler {
         // balance between defragmentation overhead and over-allocation.
         let threshold = 32768.max(buffered * 3 / 2);
         // Small gapped frames hold over-allocation below the threshold, so bound the count too.
-        if over_allocation > threshold || self.data.len() > COMPACT_THRESHOLD {
+        // XRAY-PATCH §42: a compaction costs as much as there are chunks, so it waits for a
+        // share of them to be new.
+        let worthwhile = self.added >= self.data.len() / 8;
+        if over_allocation > threshold && worthwhile || self.data.len() > COMPACT_THRESHOLD {
             self.defragment();
-            // ngtcp2 uses a threshold of 4000 -- try to be a little more conservative?
+            self.added = 0;
             if self.data.len() > MAX_CHUNKS {
                 return Err(TooManyChunks);
             }
@@ -358,7 +365,7 @@ pub(crate) struct TooManyChunks;
 ///
 /// Independent of how much memory those spans over-allocate. A frame is rejected only
 /// if compaction cannot get the count back down to this.
-const MAX_CHUNKS: usize = 1024;
+const MAX_CHUNKS: usize = 16 * 1024;
 
 /// Minimum size of a defragmented chunk that is retained without coalescing.
 ///
@@ -714,6 +721,41 @@ mod test {
         x.insert(offset, Bytes::from_static(b"x"), 1).unwrap();
         x.defragment();
         assert!(x.data.len() <= MAX_CHUNKS);
+    }
+
+    #[test]
+    fn every_other_packet_of_a_window_lost_is_not_rejected() {
+        const PACKET: usize = 1200;
+        const WINDOW: usize = 16 << 20;
+        let mut x = Assembler::new();
+        let data = Bytes::from(vec![0; PACKET]);
+        for offset in (PACKET..WINDOW).step_by(2 * PACKET) {
+            x.insert(offset as u64, data.clone(), PACKET).unwrap();
+        }
+        for offset in (0..WINDOW).step_by(2 * PACKET) {
+            x.insert(offset as u64, data.clone(), PACKET).unwrap();
+        }
+        let mut read = 0;
+        while let Some(bytes) = next(&mut x, usize::MAX) {
+            read += bytes.len();
+        }
+        assert!(read >= WINDOW);
+    }
+
+    #[test]
+    fn tiny_frames_do_not_compact_a_full_buffer_every_few_packets() {
+        let mut x = Assembler::new();
+        for i in 0..MAX_CHUNKS as u64 - 1 {
+            x.insert(1 + i * 4, Bytes::from_static(b"abc"), 3).unwrap();
+        }
+        let (mut compactions, frames) = (0, MAX_CHUNKS);
+        for _ in 0..frames {
+            let allocated = x.allocated;
+            x.insert(1, Bytes::from_static(b"a"), 1200).unwrap();
+            compactions += usize::from(x.allocated < allocated);
+        }
+        assert!((1..=8).contains(&compactions), "{compactions} compactions");
+        assert!(x.allocated - x.buffered <= (x.data.len() / 8 + 1) * 1200);
     }
 
     #[test]
