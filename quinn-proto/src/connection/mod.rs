@@ -3892,7 +3892,9 @@ impl Connection {
     fn local_ack_delay_exponent(config: &TransportConfig) -> u8 {
         match config.local_ack_delay {
             Some((_, exponent)) => exponent,
-            None => TransportParameters::default().ack_delay_exponent.into_inner() as u8,
+            None => TransportParameters::default()
+                .ack_delay_exponent
+                .into_inner() as u8,
         }
     }
 
@@ -4741,6 +4743,10 @@ mod congestion_list_tests {
         assert_eq!(list.as_ptr(), pointer);
         release_idle_congestion_list(&mut list, Some(last_sent), last_sent + IDLE_RELEASE);
         assert!(list.is_empty());
-        assert!(list.capacity() <= CONGESTION_LIST_RETAINED, "{}", list.capacity());
+        assert!(
+            list.capacity() <= CONGESTION_LIST_RETAINED,
+            "{}",
+            list.capacity()
+        );
     }
 }

@@ -276,7 +276,12 @@ mod tests {
         let packet = Bytes::from(vec![7u8; 1452]);
         let mut state = DatagramState::default();
         state
-            .received(Datagram { data: packet.slice(10..11) }, &Some(1 << 20))
+            .received(
+                Datagram {
+                    data: packet.slice(10..11),
+                },
+                &Some(1 << 20),
+            )
             .unwrap();
         let queued = state.incoming.queue[0].data.clone();
         assert_eq!(&queued[..], &[7]);

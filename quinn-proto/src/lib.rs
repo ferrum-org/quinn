@@ -59,8 +59,8 @@ mod config;
 #[cfg(feature = "qlog")]
 pub use config::QlogConfig;
 pub use config::{
-    AckFrequencyConfig, ClientConfig, ClientShape, ServerShape, ConfigError, EndpointConfig, IdleTimeout,
-    MtuDiscoveryConfig, ServerConfig, StdSystemTime, TimeSource, TransportConfig,
+    AckFrequencyConfig, ClientConfig, ClientShape, ConfigError, EndpointConfig, IdleTimeout,
+    MtuDiscoveryConfig, ServerConfig, ServerShape, StdSystemTime, TimeSource, TransportConfig,
     ValidationTokenConfig,
 };
 

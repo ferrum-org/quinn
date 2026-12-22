@@ -62,7 +62,9 @@ impl Pacer {
         };
         let elapsed = now.saturating_duration_since(last_sent).as_nanos();
         let refill = (rate as u128 * elapsed / 1_000_000_000).min(u64::MAX as u128) as u64;
-        self.budget_at_last_sent.saturating_add(refill).min(max_burst)
+        self.budget_at_last_sent
+            .saturating_add(refill)
+            .min(max_burst)
     }
 
     /// Return how long we need to wait before sending `bytes_to_send`
@@ -102,7 +104,8 @@ impl Pacer {
                 false => self.last_sent.unwrap_or(now),
             };
             let deficit = (bytes_to_send - budget) as u128;
-            let wait = Duration::from_nanos((deficit * 1_000_000_000).div_ceil(rate as u128) as u64);
+            let wait =
+                Duration::from_nanos((deficit * 1_000_000_000).div_ceil(rate as u128) as u64);
             return Some((now + wait).max(last_sent + GO_MIN_PACING_DELAY));
         }
 
@@ -226,7 +229,14 @@ mod tests {
         );
         assert!(
             Pacer::new(rtt, 30000, 1500, new_instant)
-                .delay(Duration::from_micros(0), 1500, 1500, 3000, None, old_instant)
+                .delay(
+                    Duration::from_micros(0),
+                    1500,
+                    1500,
+                    3000,
+                    None,
+                    old_instant
+                )
                 .is_none()
         );
     }

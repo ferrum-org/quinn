@@ -29,7 +29,7 @@ mod transport;
 #[cfg(feature = "qlog")]
 pub use transport::QlogConfig;
 pub use transport::{
-    AckFrequencyConfig, ClientShape, ServerShape, IdleTimeout, MtuDiscoveryConfig, TransportConfig,
+    AckFrequencyConfig, ClientShape, IdleTimeout, MtuDiscoveryConfig, ServerShape, TransportConfig,
 };
 
 /// Global configuration for the endpoint, affecting all connections

@@ -445,7 +445,8 @@ impl StreamsState {
             hash_map::Entry::Occupied(e) => {
                 if e.get().as_ref().is_some_and(|s| s.is_reset()) {
                     if let Some(stream) = e.remove().filter(|s| s.stop_unseen) {
-                        self.stopped.extend(stream.stop_reason.map(|code| (id, code)));
+                        self.stopped
+                            .extend(stream.stop_reason.map(|code| (id, code)));
                     }
                     self.stream_freed(id, StreamHalf::Send);
                 }
@@ -694,7 +695,8 @@ impl StreamsState {
             let boundary = self
                 .stream_packet_boundary
                 .filter(|_| stream.credit_limited);
-            let (offsets, encode_length) = stream.pending.poll_transmit_bounded(max_buf_size, boundary);
+            let (offsets, encode_length) =
+                stream.pending.poll_transmit_bounded(max_buf_size, boundary);
             let at_boundary = boundary.is_some_and(|boundary| offsets.end % boundary == 0)
                 && stream.pending.has_unsent_data();
             let fin = offsets.end == stream.pending.offset()
@@ -2051,7 +2053,7 @@ mod tests {
             ..TransportParameters::default()
         });
         let (mut pending, state) = (Retransmits::default(), ConnState::Established);
-        let mut open = |client: &mut StreamsState| {
+        let open = |client: &mut StreamsState| {
             Streams {
                 state: client,
                 conn_state: &state,
@@ -2826,7 +2828,7 @@ mod tests {
             .write(data)
             .unwrap()
         };
-        let mut send_all = |server: &mut StreamsState| {
+        let send_all = |server: &mut StreamsState| {
             let mut ends = Vec::new();
             while server.can_send_stream_data() {
                 let mut buf = Vec::with_capacity(1000);

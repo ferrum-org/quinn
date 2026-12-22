@@ -12,17 +12,17 @@ use std::{
 };
 
 use bytes::{Buf, BufMut};
-use rand::{seq::SliceRandom as _, Rng, RngExt};
+use rand::{Rng, RngExt, seq::SliceRandom as _};
 use thiserror::Error;
 
 use crate::{
+    Duration, LOC_CID_COUNT, MAX_CID_SIZE, MAX_STREAM_COUNT, RESET_TOKEN_SIZE, ResetToken, Side,
+    TIMER_GRANULARITY, TransportError, VarInt,
     cid_generator::ConnectionIdGenerator,
     cid_queue::CidQueue,
     coding::{BufExt, BufMutExt, UnexpectedEnd},
     config::{ClientShape, EndpointConfig, ServerConfig, ServerShape, TransportConfig},
     shared::ConnectionId,
-    Duration, ResetToken, Side, TransportError, VarInt, LOC_CID_COUNT, MAX_CID_SIZE,
-    MAX_STREAM_COUNT, RESET_TOKEN_SIZE, TIMER_GRANULARITY,
 };
 
 // Apply a given macro to a list of all the transport parameters having integer types, along with
@@ -255,7 +255,7 @@ impl TransportParameters {
                 self.active_connection_id_limit = VarInt(2);
                 self.max_datagram_frame_size = Some(VarInt(65536));
                 // An id that fills a whole 8-byte varint.
-                const N_MIN: u64 = ((1 << 30) - 27 + 30) / 31;
+                const N_MIN: u64 = ((1u64 << 30) - 27).div_ceil(31);
                 const N_MAX: u64 = ((1 << 62) - 1 - 27) / 31;
                 let id = 31 * rng.random_range(N_MIN..N_MAX) + 27;
                 let len = rng.random_range(0..16);
@@ -1392,7 +1392,7 @@ mod test {
 
     #[test]
     fn historical_chrome_parameters_preserve_shuffle_and_values() {
-        use rand::{rngs::StdRng, SeedableRng};
+        use rand::{SeedableRng, rngs::StdRng};
         for seed in 0..32 {
             let mut config = TransportConfig::default();
             config.client_shape(ClientShape::Chrome);
@@ -1442,7 +1442,7 @@ mod test {
 
     #[test]
     fn historical_firefox_parameters_have_exact_order_and_versions() {
-        use rand::{rngs::StdRng, SeedableRng};
+        use rand::{SeedableRng, rngs::StdRng};
         for datagrams in [false, true] {
             for seed in 0..32 {
                 let mut config = TransportConfig::default();
@@ -1488,7 +1488,7 @@ mod test {
     /// GREASE version (its capture: `results/ff156-quic-reference.txt`).
     #[test]
     fn firefox_parameters_are_firefox_156s() {
-        use rand::{rngs::StdRng, SeedableRng};
+        use rand::{SeedableRng, rngs::StdRng};
         let mut config = TransportConfig::default();
         config
             .client_shape(ClientShape::Firefox)
@@ -1549,7 +1549,7 @@ mod test {
     /// `listen ... quic` and nothing else set).
     #[test]
     fn nginx_default_limits_encode_like_the_capture() {
-        use rand::{rngs::StdRng, SeedableRng};
+        use rand::{SeedableRng, rngs::StdRng};
         const CAPTURED: &str = "0404808300000901030802408005048001000006048001000007048001000001\
                                 04800124f803048000fff70e01020b01190a0103";
         let mut config = TransportConfig::default();
@@ -1583,7 +1583,7 @@ mod test {
     /// GREASE, `grease_quic_bit` or `min_ack_delay`.
     #[test]
     fn nginx_server_parameters_follow_nginx() {
-        use rand::{rngs::StdRng, SeedableRng};
+        use rand::{SeedableRng, rngs::StdRng};
         let mut config = TransportConfig::default();
         config
             .server_shape(ServerShape::Nginx)
