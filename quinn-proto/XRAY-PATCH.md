@@ -831,7 +831,7 @@ in 0.11.x. Test: `tests::migration_mtu_probes_respect_anti_amplification_limit`
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (366 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (367 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),
