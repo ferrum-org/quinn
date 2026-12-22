@@ -5566,6 +5566,60 @@ fn held_stream_window_grows_only_once_raised() {
     assert!(round(&mut pair) > 1 << 20, "the raised window once read");
 }
 
+/// XRAY-PATCH 33: a stream of which little was read (a request's headers)
+/// keeps its advertised credit after the raise, so many such streams leave
+/// the connection's window to the one that is read.
+#[test]
+fn raised_window_waits_for_half_the_advertised_credit() {
+    let _guard = subscribe();
+    let mut transport = TransportConfig::default();
+    transport
+        .stream_receive_window(VarInt::from_u32(65_536))
+        .receive_window(VarInt::from_u32(8_585_216))
+        .raised_stream_receive_window(Some(VarInt::from_u32(8 << 20)))
+        .max_stream_receive_window(VarInt::from_u32(8 << 20))
+        .max_receive_window(VarInt::from_u32(20 << 20));
+    let server = ServerConfig {
+        transport: Arc::new(transport),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let (client_ch, server_ch) = pair.connect();
+    pair.server_conn_mut(server_ch)
+        .set_receive_window(VarInt::from_u32(8_585_216));
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let data = vec![7; 1 << 20];
+    let mut send = |pair: &mut Pair| {
+        let mut sent = 0;
+        for _ in 0..20 {
+            let written = pair.client_send(client_ch, s).write(&data);
+            sent += written.unwrap_or(0);
+            pair.drive();
+        }
+        sent
+    };
+    let read = |pair: &mut Pair, most: usize| {
+        let mut left = most;
+        let mut recv = pair.server_recv(server_ch, s);
+        let mut chunks = recv.read(true).unwrap();
+        while left > 0 {
+            let Ok(Some(chunk)) = chunks.next(left) else {
+                break;
+            };
+            left -= chunk.bytes.len();
+        }
+        let _ = chunks.finalize();
+        pair.drive();
+        most - left
+    };
+    assert_eq!(send(&mut pair), 65_536);
+    assert_eq!(pair.server_streams(server_ch).accept(Dir::Uni), Some(s));
+    assert_eq!(read(&mut pair, 32_767), 32_767);
+    assert_eq!(send(&mut pair), 0, "still the advertised credit");
+    assert_eq!(read(&mut pair, 1), 1);
+    assert!(send(&mut pair) > 1 << 20, "the raised window");
+}
+
 /// XRAY-PATCH 27: the ECN codepoint of each datagram a client of `shape`
 /// sends to a server of `server` while connecting and uploading 64 KiB, in
 /// runs of (codepoint, datagrams, those starting with a long header).

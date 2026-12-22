@@ -628,8 +628,13 @@ auth, with `set_max_concurrent_bi_streams`) makes the raised value the
 stream window, keeps the advertised credit for each new peer stream (patch
 22's `limit_peer_stream_credit`: the window applies once the stream is read,
 so a new stream's first round trip still carries at most 64 KiB) and turns
-auto-tuning on up to the configured ceilings. Tests:
+auto-tuning on up to the configured ceilings. A stream gets more than its
+advertised credit once half of that was read (`raised_credit_after`), so one
+of which only a request's headers were read, its body waiting for its turn
+(XHTTP packet-up), never takes the connection's window from the one that is
+read. Tests:
 `tests::held_stream_window_grows_only_once_raised`,
+`tests::raised_window_waits_for_half_the_advertised_credit`,
 `transport_parameters::test::nginx_default_limits_encode_like_the_capture`
 (byte for byte the captured parameters up to the connection IDs).
 
