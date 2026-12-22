@@ -4327,8 +4327,8 @@ fn an_upload_outlives_a_narrower_path() {
 /// behind are still lost and delivered then
 #[test]
 fn random_loss_is_no_black_hole() {
-    for loss in [0.01, 0.03, 0.05] {
-        for seed in 0..8 {
+    for (loss, uploads) in [(0.01, 5), (0.03, 5), (0.05, 40)] {
+        for seed in 0..uploads {
             let (mut pair, client_ch, server_ch) = wide_path();
             // Fast before the search starts over: an ACK then tells of many losses
             upload(&mut pair, client_ch, server_ch, &[42; 4 << 20], |_, _| ());
