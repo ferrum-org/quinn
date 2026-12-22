@@ -577,6 +577,13 @@ after the client's next datagram; the fleet on c28edb45 sent 1200, 1200,
 Initial both send 3600. Tests:
 `tests::nginx_server_sends_exactly_three_times_to_an_unvalidated_address`.
 
+A cut datagram with a PATH_CHALLENGE or PATH_RESPONSE is not padded to 1200
+bytes, as in nginx (`ngx_quic_send_path_challenge` asks for no minimum when
+`ngx_quic_path_limit` is below 1200). Padding it wrote PADDING past the end of
+a STREAM frame that filled the packet and so carried no length: the peer read
+the zeros as stream data, and a download went on corrupted after the client's
+address changed. Test: `tests::a_download_stays_whole_while_the_client_migrates`.
+
 ## 31. Long-header packets are Not-ECT
 
 `connection/mod.rs` (`marks_ect0`, `poll_transmit`'s batch, `on_ack_received`),
@@ -797,7 +804,7 @@ HTTP/3 advertises the upstream's (`xray-transport-hysteria`
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (360 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (362 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_stream`, `stop_before_finish` and `stop_opens_bidi` (§2: the stream
 is reset and freed, so a later write fails with `ClosedStream`),

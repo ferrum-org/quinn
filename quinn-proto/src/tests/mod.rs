@@ -707,6 +707,45 @@ fn nginx_server_switches_when_the_client_migrates() {
 }
 
 #[test]
+fn a_download_stays_whole_while_the_client_migrates() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, _) = begin_connect_to_shape(ServerShape::Nginx, client_config(), 8);
+    pair.drive();
+    let server_ch = pair.server.assert_accept();
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    let whole: Vec<u8> = (0..400_000u32).map(|i| (i % 251) as u8 + 1).collect();
+    let (mut written, mut read, mut moves) = (0, 0, 0);
+    for _ in 0..4000 {
+        if read >= moves * 20_000 {
+            let port = CLIENT_PORTS.lock().unwrap().next().unwrap();
+            pair.client.addr.set_port(port);
+            pair.client_conn_mut(client_ch).ping();
+            moves += 1;
+        }
+        if written < whole.len() {
+            if let Ok(n) = pair.server_send(server_ch, s).write(&whole[written..]) {
+                written += n;
+            }
+        }
+        pair.step();
+        let mut recv = pair.client_recv(client_ch, s);
+        let Ok(mut chunks) = recv.read(true) else {
+            continue;
+        };
+        while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+            let end = read + chunk.bytes.len();
+            assert!(chunk.bytes == whole[read..end], "bytes {read}..{end}");
+            read = end;
+        }
+        let _ = chunks.finalize();
+        if read == whole.len() {
+            return;
+        }
+    }
+    panic!("{read} bytes read of {written}");
+}
+
+#[test]
 fn lifecycle() {
     let _guard = subscribe();
     let mut pair = Pair::default();

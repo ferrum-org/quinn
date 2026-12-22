@@ -1053,7 +1053,8 @@ impl Connection {
                     && self.datagrams.outgoing.is_empty()),
                 "SendableFrames was {can_send:?}, but only ACKs have been written"
             );
-            pad_datagram |= sent.requires_padding;
+            pad_datagram |=
+                sent.requires_padding && buf_capacity - datagram_start >= usize::from(min_mtu);
             // Browser-shaped clients put Initials in separate datagrams
             // (patches 22 and 38). Like Go's `noCoalescing`, Chrome never
             // coalesces an Initial, ACK-only ones included, and pads it fully.
