@@ -7120,3 +7120,37 @@ fn a_late_ack_is_an_answer() {
     }
     assert_eq!(stats(&mut pair).unanswered_since, None);
 }
+
+/// XRAY-PATCH 53: the largest datagram fills a packet of the path's size to the last three bytes,
+/// those of the longest packet number; one byte more is refused.
+#[test]
+fn the_largest_datagram_fills_its_packet() {
+    let _guard = subscribe();
+    let mut pair = firefox_pair(server_config());
+    let mut config = firefox_client_config(None);
+    let mut transport = TransportConfig::default();
+    transport
+        .client_shape(ClientShape::Firefox)
+        .initial_mtu(1252)
+        .min_mtu(1252)
+        .mtu_discovery_config(None);
+    config.transport_config(Arc::new(transport));
+    let (ch, sh) = pair.connect_with(config);
+    pair.drive();
+    let max = pair.client_datagrams(ch).max_size().unwrap();
+    // Hysteria's message of 1200 bytes with the header of its compact framing.
+    assert!(max >= 1200 + 13, "{max}");
+    let data = Bytes::from(vec![7; max]);
+    pair.client_datagrams(ch).send(data.clone(), false).unwrap();
+    pair.drive_client();
+    let sizes: Vec<_> = pair.server.inbound.iter().map(|p| p.2.len()).collect();
+    assert_eq!(sizes.len(), 1, "{sizes:?}");
+    assert!((1249..=1252).contains(&sizes[0]), "{sizes:?}");
+    pair.drive();
+    assert_eq!(pair.server_datagrams(sh).recv(), Some(data));
+    assert_matches!(
+        pair.client_datagrams(ch)
+            .send(vec![7; max + 1].into(), false),
+        Err(SendDatagramError::TooLarge)
+    );
+}

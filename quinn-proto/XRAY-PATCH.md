@@ -996,10 +996,17 @@ larger threshold after reordering. Tests:
 `a_late_ack_is_an_answer`,
 `connection::reordering::tests`.
 
+## 53. A datagram may fill its packet
+
+`connection/datagrams.rs` (`max_size`): the frame's overhead is counted as the
+type and a length of two bytes, not as its bound of nine, so a message of 1200
+bytes with its header fits a packet of 1252. Test:
+`tests::the_largest_datagram_fills_its_packet`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (427 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (428 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

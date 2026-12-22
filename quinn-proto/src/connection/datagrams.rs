@@ -42,6 +42,9 @@ pub fn with_datagram_priority<R>(f: impl FnOnce() -> R) -> R {
 /// call's delay.
 const MAX_LANE: usize = 16 * 1024;
 
+/// XRAY-PATCH 53: the bytes of a DATAGRAM frame beside its data, up to 16383 of them.
+const DATAGRAM_OVERHEAD: usize = 1 + 2;
+
 /// API to control datagram traffic
 pub struct Datagrams<'a> {
     pub(super) conn: &'a mut Connection,
@@ -128,9 +131,12 @@ impl Datagrams<'_> {
         // We use the conservative overhead bound for any packet number, reducing the budget by at
         // most 3 bytes, so that PN size fluctuations don't cause users sending maximum-size
         // datagrams to suffer avoidable packet loss.
+        // XRAY-PATCH 53: the frame's own overhead, not its bound: a type and a length of two
+        // bytes for any size a packet holds. A message of 1200 bytes and its header fit a packet
+        // of 1252 (Firefox's), where the bound's six bytes more made two of it.
         let max_size = self.conn.path.current_mtu() as usize
             - self.conn.predict_1rtt_overhead(None)
-            - Datagram::SIZE_BOUND;
+            - DATAGRAM_OVERHEAD;
         let limit = match self.conn.peer_params.max_datagram_frame_size {
             Some(size) => size.into_inner(),
             None => self.conn.config.assume_peer_max_datagram_frame_size?,
