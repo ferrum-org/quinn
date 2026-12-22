@@ -809,6 +809,16 @@ HTTP/3 advertises the upstream's (`xray-transport-hysteria`
 `upstream_shape`); without it nothing changes. Test:
 `tests::local_ack_delay_is_advertised_and_kept`.
 
+## 41. No MTU probes on an unvalidated path
+
+`connection/mod.rs` (the probe in `poll_transmit`): MTU probes skip the
+anti-amplification check, so after a peer's address change the server sent
+them beyond three times what it had received from the new address, out of the
+budget its PATH_CHALLENGE needed. They now wait for the PATH_RESPONSE.
+Backport of upstream aea1e538 (Jacob Thrane Lund), which is in `main` and not
+in 0.11.x. Test: `tests::migration_mtu_probes_respect_anti_amplification_limit`
+(it expects §17's final size).
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
