@@ -128,12 +128,14 @@ pub struct StreamsState {
     pub(super) buffered_data: u64,
     /// XRAY-PATCH §2: the stop codes of freed streams the application still holds
     pub(super) stopped: FxHashMap<StreamId, VarInt>,
+    /// XRAY-PATCH: total quantity of outgoing data not yet acknowledged
+    pub(super) unacked_data: u64,
     /// Configured upper bound for `buffered_data`.
     ///
     /// Note this may be less than `buffered_data` if the user has set a new value.
     pub(super) send_window: u64,
     /// XRAY-PATCH: the connection keeps this at twice its congestion window, a
-    /// second bound for `buffered_data` (quic-go buffers about one window).
+    /// bound for `unacked_data` (quic-go buffers about one window).
     pub(crate) congestion_limit: u64,
     /// Configured upper bound for how much unacked data the peer can send us per stream
     pub(super) stream_receive_window: u64,
@@ -203,6 +205,7 @@ impl StreamsState {
             data_recvd: 0,
             buffered_data: 0,
             stopped: FxHashMap::default(),
+            unacked_data: 0,
             send_window,
             congestion_limit: u64::MAX,
             stream_receive_window: stream_receive_window.into(),
@@ -299,6 +302,7 @@ impl StreamsState {
         self.data_sent = 0;
         self.buffered_data = 0;
         self.stopped.clear();
+        self.unacked_data = 0;
         self.connection_blocked.clear();
         self.data_blocked_limit = None;
     }
@@ -783,9 +787,10 @@ impl StreamsState {
             return;
         }
         let id = frame.id;
-        let buffered = stream.pending.buffered();
+        let (buffered, unacked) = (stream.pending.buffered(), stream.pending.unacked());
         let finished = stream.ack(frame);
         self.buffered_data -= buffered - stream.pending.buffered();
+        self.unacked_data -= unacked - stream.pending.unacked();
         if !finished {
             // The stream is unfinished or may still need retransmits
             return;
@@ -909,11 +914,8 @@ impl StreamsState {
     pub(crate) fn write_limit(&self) -> u64 {
         (self.max_data - self.data_sent)
             // `send_window` can be set after construction to something *less* than `buffered_data`
-            .min(
-                self.send_window
-                    .min(self.congestion_limit)
-                    .saturating_sub(self.buffered_data),
-            )
+            .min(self.send_window.saturating_sub(self.buffered_data))
+            .min(self.congestion_limit.saturating_sub(self.unacked_data))
     }
 
     /// Yield stream events
@@ -2091,6 +2093,42 @@ mod tests {
         });
         send(&mut client, held, &let_go);
         assert!(client.stopped.is_empty());
+    }
+
+    #[test]
+    fn data_acked_past_a_hole_makes_room_under_the_congestion_limit() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_uni: 1u32.into(),
+            initial_max_data: 10_000u32.into(),
+            initial_max_stream_data_uni: 10_000u32.into(),
+            ..TransportParameters::default()
+        });
+        server.congestion_limit = 1000;
+        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+        let id = Streams {
+            state: &mut server,
+            conn_state: &state,
+        }
+        .open(Dir::Uni)
+        .unwrap();
+        let mut stream = SendStream {
+            id,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        assert_eq!(stream.write(&[0; 2000]), Ok(1000));
+        assert_eq!(server.write_limit(), 0);
+        let ack = |offsets| frame::StreamMeta {
+            id,
+            offsets,
+            fin: false,
+        };
+        server.received_ack_of(ack(100..1000));
+        assert_eq!(server.write_limit(), 900);
+        server.received_ack_of(ack(0..100));
+        assert_eq!(server.write_limit(), 1000);
     }
 
     #[test]
