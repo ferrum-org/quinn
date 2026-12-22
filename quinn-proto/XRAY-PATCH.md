@@ -301,7 +301,12 @@ and a minute later the path is searched again, with §17's probes. quic-go
 never lowers what it found, so when the path's MTU fell in the middle of a
 transfer every full packet was lost for good and the connection stood until
 it was closed; Chromium goes back to the size it started from, neqo searches
-again. Nothing on the wire differs until the detection. Tests:
+again. Nothing on the wire differs until the detection.
+
+With upstream's open PR 2921 (4d6a01ad, entrophis): a delivery smaller than
+the last probe counts against the losses before it too. Without it an ACK that
+told of a successful probe and of four ordinary losses was taken for a black
+hole; §17's search runs under traffic, so 5% loss was enough. Tests:
 `connection::mtud::tests::mtu_discovery_never_runs_again`,
 `tests::connect_never_runs_mtud_again`,
 `tests::an_upload_outlives_a_narrower_path`,
@@ -828,7 +833,7 @@ in 0.11.x. Test: `tests::migration_mtu_probes_respect_anti_amplification_limit`
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (384 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (388 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

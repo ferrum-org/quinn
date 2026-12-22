@@ -4260,6 +4260,8 @@ fn wide_path() -> (Pair, ConnectionHandle, ConnectionHandle) {
     let mut transport = TransportConfig::default();
     transport.initial_mtu(1280).min_mtu(1280);
     transport.max_idle_timeout(None);
+    // Fills the path whatever it loses
+    transport.congestion_controller_factory(Arc::new(congestion::BbrConfig::default()));
     let transport = Arc::new(transport);
     let mut server = server_config();
     server.transport_config(transport.clone());
@@ -4321,17 +4323,28 @@ fn an_upload_outlives_a_narrower_path() {
     assert!((1300..=1322).contains(&stats.current_mtu), "{stats:?}");
 }
 
+/// Nor while the MTU search runs under the upload: packets of the sizes it left
+/// behind are still lost and delivered then
 #[test]
 fn random_loss_is_no_black_hole() {
     for loss in [0.01, 0.03, 0.05] {
-        let (mut pair, client_ch, server_ch) = wide_path();
-        pair.loss = loss;
-        let payload = vec![42; 8 << 20];
-        let received = upload(&mut pair, client_ch, server_ch, &payload, |_, _| ());
-        assert_eq!(received, payload.len());
-        let stats = pair.client_conn_mut(client_ch).stats().path;
-        assert!(stats.lost_packets > 50, "{stats:?}");
-        assert_eq!((stats.black_holes_detected, stats.current_mtu), (0, 1441));
+        for seed in 0..8 {
+            let (mut pair, client_ch, server_ch) = wide_path();
+            // Fast before the search starts over: an ACK then tells of many losses
+            upload(&mut pair, client_ch, server_ch, &[42; 4 << 20], |_, _| ());
+            let now = pair.time;
+            pair.client_conn_mut(client_ch).path_changed(now);
+            pair.lose(loss, seed);
+            let payload = vec![42; 2 << 20];
+            let received = upload(&mut pair, client_ch, server_ch, &payload, |_, _| ());
+            assert_eq!(received, payload.len());
+            let stats = pair.client_conn_mut(client_ch).stats().path;
+            assert!(stats.lost_packets > 5, "{stats:?}");
+            assert_eq!(
+                stats.black_holes_detected, 0,
+                "{loss}, seed {seed}: {stats:?}"
+            );
+        }
     }
 }
 

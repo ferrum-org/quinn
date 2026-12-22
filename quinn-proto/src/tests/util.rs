@@ -37,7 +37,7 @@ pub(super) struct Pair {
     /// Simulates the maximum size allowed for UDP payloads by the link (packets exceeding this size will be dropped)
     pub(super) mtu: usize,
     /// The share of datagrams the link loses at random
-    pub(super) loss: f64,
+    loss: f64,
     loss_rng: StdRng,
     /// Simulates explicit congestion notification
     pub(super) congestion_experienced: bool,
@@ -96,6 +96,12 @@ impl Pair {
             congestion_experienced: false,
             client_ecn: None,
         }
+    }
+
+    /// Makes the link lose this share of the datagrams from now on
+    pub(super) fn lose(&mut self, loss: f64, seed: u64) {
+        self.loss = loss;
+        self.loss_rng = StdRng::seed_from_u64(seed);
     }
 
     /// Returns whether the connection is not idle
