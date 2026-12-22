@@ -92,7 +92,7 @@ impl PathData {
                 .as_ref()
                 .filter(|_| allow_mtud)
                 .map_or(
-                    MtuDiscovery::disabled(config.get_initial_mtu()),
+                    MtuDiscovery::disabled(config.get_initial_mtu(), config.min_mtu),
                     |mtud_config| {
                         MtuDiscovery::new(
                             config.get_initial_mtu(),
@@ -150,7 +150,7 @@ impl PathData {
             .congestion_controller_factory
             .clone()
             .build(now, config.get_initial_mtu());
-        self.mtud.reset(config.get_initial_mtu());
+        self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
         self.pacing = Pacer::new(
             self.rtt.get(),
             self.congestion.initial_window(),

@@ -873,7 +873,13 @@ impl Default for QlogConfig {
 /// [`TransportConfig::initial_mtu`]) and the largest of the three smallest lost sizes kept
 /// (at first the minimum of [`MtuDiscoveryConfig::upper_bound`] and the peer's
 /// `max_udp_payload_size`), until they are within [`MtuDiscoveryConfig::minimum_change`] + 1.
-/// Like quic-go, there is no black hole detection: the discovered MTU never shrinks.
+///
+/// # Black hole detection
+///
+/// If, at some point, the network path no longer accepts packets of the detected size, packet loss
+/// will eventually trigger black hole detection and reset the detected MTU to
+/// [`TransportConfig::min_mtu`]. In that case, MTU discovery will be triggered again after
+/// [`MtuDiscoveryConfig::black_hole_cooldown`].
 ///
 /// # Interaction between peers
 ///
@@ -884,6 +890,7 @@ impl Default for QlogConfig {
 pub struct MtuDiscoveryConfig {
     pub(crate) upper_bound: u16,
     pub(crate) minimum_change: u16,
+    pub(crate) black_hole_cooldown: Duration,
 }
 
 impl MtuDiscoveryConfig {
@@ -899,6 +906,16 @@ impl MtuDiscoveryConfig {
         self
     }
 
+    /// Specifies the amount of time that MTU discovery should wait after a black hole was detected
+    /// before running again. Defaults to one minute.
+    ///
+    /// Black hole detection can be spuriously triggered in case of congestion, so it makes sense to
+    /// try MTU discovery again after a short period of time.
+    pub fn black_hole_cooldown(&mut self, value: Duration) -> &mut Self {
+        self.black_hole_cooldown = value;
+        self
+    }
+
     /// Specifies the minimum MTU change to stop the MTU discovery phase.
     /// Defaults to 20.
     pub fn minimum_change(&mut self, value: u16) -> &mut Self {
@@ -911,6 +928,7 @@ impl Default for MtuDiscoveryConfig {
     fn default() -> Self {
         Self {
             upper_bound: 1452,
+            black_hole_cooldown: Duration::from_secs(60),
             minimum_change: 20,
         }
     }

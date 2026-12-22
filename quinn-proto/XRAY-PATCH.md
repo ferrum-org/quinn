@@ -297,18 +297,33 @@ three smallest lost sizes kept (to the smallest after a loss), done within
 `mtu_discovery_waits_five_rtts_between_probes` (upstream's search tests take
 quic-go's sizes), `xray-server` e2e `hysteria_datagram_sizes_match_go`.
 
-## 18. One MTU search per path, no black hole detection
+## 18. One MTU search per path, unless a black hole is found
 
-`connection/mtud.rs` (`MtuDiscovery`, `Phase::Complete`), `connection/mod.rs`
-(`detect_lost_packets`), `config/transport.rs` (`MtuDiscoveryConfig`) and
-`connection/stats.rs`: quinn searched again 600 s after a search ended
-(`interval`) and, when lost packets looked like a smaller path MTU, dropped
-the MTU to `min_mtu` and searched again a minute later (`black_hole_cooldown`).
-quic-go's `mtuFinder` searches once per path and never lowers what it found,
-so neither happens: `interval`, `black_hole_cooldown`, `BlackHoleDetector`
-and `PathStats::black_holes_detected` are gone. Tests:
+`connection/mtud.rs` (`EnabledMtuDiscovery::poll_transmit`,
+`Phase::Complete`) and `config/transport.rs` (`MtuDiscoveryConfig`): quinn
+searched again 600 s after a search ended (`interval`). quic-go's `mtuFinder`
+searches once per path, so `interval` is gone and a finished search is final.
+
+Upstream's black hole detection stays, `black_hole_cooldown` included: four
+loss bursts that a smaller path MTU would explain drop the MTU to `min_mtu`,
+and a minute later the path is searched again, with §17's probes. quic-go
+never lowers what it found, so when the path's MTU fell in the middle of a
+transfer every full packet was lost for good and the connection stood until
+it was closed. Nothing on the wire differs until the detection.
+
+With upstream's open PR 2921 (4d6a01ad, entrophis): a delivery smaller than
+the last probe counts against the losses before it too. Without it an ACK that
+told of a successful probe and of four ordinary losses was taken for a black
+hole; §17's search runs under traffic, so 5% loss was enough. The PR keeps
+only the newest delivery, so a stream's short last packet hid the larger ones
+delivered just before it; here every delivery counts that no newer one matches
+in size (`deliveries`, at most one per size above `min_mtu`). Tests:
+`connection::mtud::tests::smaller_delivery_keeps_larger_evidence`,
+`connection::mtud::tests::deliveries_are_bounded_and_complete`,
 `connection::mtud::tests::mtu_discovery_never_runs_again`,
-`tests::connect_never_runs_mtud_again` (upstream's black hole tests removed).
+`tests::connect_never_runs_mtud_again`,
+`tests::an_upload_outlives_a_narrower_path`,
+`tests::random_loss_is_no_black_hole`, and upstream's own.
 
 ## 19. quic-go's handshake idle timeout
 
@@ -846,7 +861,7 @@ tiny_frames_do_not_compact_a_full_buffer_every_few_packets}`.
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (367 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (394 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

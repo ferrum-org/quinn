@@ -1,16 +1,19 @@
 use crate::{Duration, Instant, MAX_UDP_PAYLOAD, MtuDiscoveryConfig, packet::SpaceId};
+use std::cmp;
 use tracing::trace;
 
 /// Implements Datagram Packetization Layer Path Maximum Transmission Unit Discovery
 ///
-/// See [`MtuDiscoveryConfig`] for details. XRAY-PATCH §18: like quic-go, one search per path, no
-/// black hole detection: the discovered MTU never shrinks.
+/// See [`MtuDiscoveryConfig`] for details. XRAY-PATCH §18: like quic-go, one search per path; a
+/// black hole starts another.
 #[derive(Clone)]
 pub(crate) struct MtuDiscovery {
     /// Detected MTU for the path
     current_mtu: u16,
     /// The state of the MTU discovery, if enabled
     state: Option<EnabledMtuDiscovery>,
+    /// The state of the black hole detector
+    black_hole_detector: BlackHoleDetector,
 }
 
 impl MtuDiscovery {
@@ -25,10 +28,11 @@ impl MtuDiscovery {
             "initial_max_udp_payload_size must be at least {min_mtu}"
         );
 
-        let mut mtud = Self {
-            current_mtu: initial_plpmtu,
-            state: Some(EnabledMtuDiscovery::new(config)),
-        };
+        let mut mtud = Self::with_state(
+            initial_plpmtu,
+            min_mtu,
+            Some(EnabledMtuDiscovery::new(config)),
+        );
 
         // We might be migrating an existing connection to a new path, in which case the transport
         // parameters have already been transmitted, and we already know the value of
@@ -41,19 +45,25 @@ impl MtuDiscovery {
     }
 
     /// MTU discovery will be disabled and the current MTU will be fixed to the provided value
-    pub(crate) fn disabled(plpmtu: u16) -> Self {
+    pub(crate) fn disabled(plpmtu: u16, min_mtu: u16) -> Self {
+        Self::with_state(plpmtu, min_mtu, None)
+    }
+
+    fn with_state(current_mtu: u16, min_mtu: u16, state: Option<EnabledMtuDiscovery>) -> Self {
         Self {
-            current_mtu: plpmtu,
-            state: None,
+            current_mtu,
+            state,
+            black_hole_detector: BlackHoleDetector::new(min_mtu),
         }
     }
 
-    pub(super) fn reset(&mut self, current_mtu: u16) {
+    pub(super) fn reset(&mut self, current_mtu: u16, min_mtu: u16) {
         self.current_mtu = current_mtu;
         if let Some(state) = self.state.take() {
             self.state = Some(EnabledMtuDiscovery::new(state.config));
             self.on_peer_max_udp_payload_size_received(state.peer_max_udp_payload_size);
         }
+        self.black_hole_detector = BlackHoleDetector::new(min_mtu);
     }
 
     /// Returns the current MTU
@@ -89,8 +99,10 @@ impl MtuDiscovery {
         self.current_mtu = self.current_mtu.min(peer_max_udp_payload_size);
 
         if let Some(state) = self.state.as_mut() {
-            // We should never send probes before the connection has been fully established and we
-            // have received the peer's transport parameters.
+            // It is possible for black hole detection to trigger before the connection has been
+            // fully established, if the initial MTU is greater the minimum MTU. We should never
+            // send probes before the connection has been fully established and we have received
+            // the peer's transport parameters though.
             debug_assert!(
                 !matches!(state.phase, Phase::Searching(_)),
                 "Transport parameters received after MTU probing started"
@@ -102,7 +114,7 @@ impl MtuDiscovery {
     /// Notifies the [`MtuDiscovery`] that a packet has been ACKed
     ///
     /// Returns true if the packet was an MTU probe
-    pub(crate) fn on_acked(&mut self, space: SpaceId, pn: u64) -> bool {
+    pub(crate) fn on_acked(&mut self, space: SpaceId, pn: u64, len: u16) -> bool {
         // MTU probes are only sent in application data space
         if space != SpaceId::Data {
             return false;
@@ -116,8 +128,11 @@ impl MtuDiscovery {
         {
             self.current_mtu = new_mtu;
             trace!(current_mtu = self.current_mtu, "new MTU detected");
+
+            self.black_hole_detector.on_probe_acked(pn, len);
             true
         } else {
+            self.black_hole_detector.on_non_probe_acked(pn, len);
             false
         }
     }
@@ -138,6 +153,33 @@ impl MtuDiscovery {
         if let Some(state) = &mut self.state {
             state.on_probe_lost();
         }
+    }
+
+    /// Notifies the [`MtuDiscovery`] that a non-probe packet was lost
+    ///
+    /// When done notifying of lost packets, [`MtuDiscovery::black_hole_detected`] must be called, to
+    /// ensure the last loss burst is properly processed and to trigger black hole recovery logic if
+    /// necessary.
+    pub(crate) fn on_non_probe_lost(&mut self, pn: u64, len: u16) {
+        self.black_hole_detector.on_non_probe_lost(pn, len);
+    }
+
+    /// Returns true if a black hole was detected
+    ///
+    /// Calling this function will close the previous loss burst. If a black hole is detected, the
+    /// current MTU will be reset to `min_mtu`.
+    pub(crate) fn black_hole_detected(&mut self, now: Instant) -> bool {
+        if !self.black_hole_detector.black_hole_detected() {
+            return false;
+        }
+
+        self.current_mtu = self.black_hole_detector.min_mtu;
+
+        if let Some(state) = &mut self.state {
+            state.on_black_hole_detected(now);
+        }
+
+        true
     }
 }
 
@@ -166,7 +208,12 @@ impl EnabledMtuDiscovery {
         current_mtu: u16,
         next_pn: u64,
     ) -> Option<u16> {
-        if let Phase::Initial = self.phase {
+        let start = match self.phase {
+            Phase::Initial => true,
+            Phase::Complete(Some(next_mtud_activation)) => now >= next_mtud_activation,
+            Phase::Searching(_) | Phase::Complete(None) => false,
+        };
+        if start {
             self.phase = Phase::Searching(SearchState::new(
                 current_mtu,
                 self.peer_max_udp_payload_size,
@@ -182,7 +229,7 @@ impl EnabledMtuDiscovery {
             return None;
         }
         if state.done() {
-            self.phase = Phase::Complete;
+            self.phase = Phase::Complete(None);
             return None;
         }
         let size = state.next_probe(now, rtt)?;
@@ -205,10 +252,18 @@ impl EnabledMtuDiscovery {
 
     /// Called when the in-flight MTU probe was lost
     fn on_probe_lost(&mut self) {
+        // We might no longer be searching, e.g. if a black hole was detected
         if let Phase::Searching(state) = &mut self.phase {
             state.in_flight_probe = None;
             state.on_probe_lost();
         }
+    }
+
+    /// Called when a black hole is detected
+    fn on_black_hole_detected(&mut self, now: Instant) {
+        // Stop searching, if applicable, and set the timer
+        let next_mtud_activation = now + self.config.black_hole_cooldown;
+        self.phase = Phase::Complete(Some(next_mtud_activation));
     }
 }
 
@@ -218,8 +273,9 @@ enum Phase {
     Initial,
     /// We are currently searching for a higher PMTU
     Searching(SearchState),
-    /// Searching has completed, for good (quic-go searches once)
-    Complete,
+    /// Searching has completed, for good (quic-go searches once), or, after a black hole, will be
+    /// triggered again at the provided instant
+    Complete(Option<Instant>),
 }
 
 /// XRAY-PATCH §17: quic-go's `mtuFinder`. One probe at a time, 5 RTTs after
@@ -314,10 +370,217 @@ impl SearchState {
     }
 }
 
+/// Judges whether packet loss might indicate a drop in MTU
+///
+/// Our MTU black hole detection scheme is a heuristic based on the order in which packets were sent
+/// (the packet number order), their sizes, and which are deemed lost.
+///
+/// First, contiguous groups of lost packets ("loss bursts") are aggregated, because a group of
+/// packets all lost together were probably lost for the same reason.
+///
+/// A loss burst is deemed "suspicious" if it contains no packets that are (a) smaller than the
+/// minimum MTU or (b) smaller than a more recent acknowledged packet, because such a burst could be
+/// fully explained by a reduction in MTU.
+///
+/// When the number of suspicious loss bursts exceeds [`BLACK_HOLE_THRESHOLD`], we judge the
+/// evidence for an MTU black hole to be sufficient.
+#[derive(Clone)]
+struct BlackHoleDetector {
+    /// Packet loss bursts currently considered suspicious
+    suspicious_loss_bursts: Vec<LossBurst>,
+    /// Loss burst currently being aggregated, if any
+    current_loss_burst: Option<CurrentLossBurst>,
+    /// Packet number of the biggest packet larger than `min_mtu` which we've received
+    /// acknowledgment of more recently than any suspicious loss burst, if any
+    largest_post_loss_packet: u64,
+    /// The maximum of `min_mtu` and the size of `largest_post_loss_packet`, or exactly `min_mtu` if
+    /// no larger packets have been received since the most recent loss burst.
+    acked_mtu: u16,
+    /// Packet numbers and sizes of the delivered packets larger than `min_mtu` that no more recently
+    /// transmitted delivery matches in size. The numbers go up and the sizes down, so there are at
+    /// most as many as sizes between `min_mtu` and the MTU. Unlike `acked_mtu`, this includes packets
+    /// smaller than the largest size seen, which is most traffic once MTU discovery has reached the
+    /// path MTU.
+    deliveries: Vec<(u64, u16)>,
+    /// The UDP payload size guaranteed to be supported by the network
+    min_mtu: u16,
+}
+
+impl BlackHoleDetector {
+    fn new(min_mtu: u16) -> Self {
+        Self {
+            suspicious_loss_bursts: Vec::with_capacity(BLACK_HOLE_THRESHOLD + 1),
+            current_loss_burst: None,
+            largest_post_loss_packet: 0,
+            acked_mtu: min_mtu,
+            deliveries: Vec::new(),
+            min_mtu,
+        }
+    }
+
+    /// Records a delivered packet as evidence against loss bursts sent before it
+    fn record_delivery(&mut self, pn: u64, len: u16) {
+        // Bursts containing packets no larger than `min_mtu` are never suspicious
+        if len <= self.min_mtu {
+            return;
+        }
+        let newer = self.deliveries.partition_point(|&(other, _)| other < pn);
+        if self.largest_delivery_from(newer) >= len {
+            return;
+        }
+        let larger = self.deliveries[..newer].partition_point(|&(_, other)| other > len);
+        self.deliveries.splice(larger..newer, [(pn, len)]);
+    }
+
+    /// Size of the largest of `deliveries` from `index` on, which is the first, or 0
+    fn largest_delivery_from(&self, index: usize) -> u16 {
+        self.deliveries.get(index).map_or(0, |&(_, len)| len)
+    }
+
+    fn on_probe_acked(&mut self, pn: u64, len: u16) {
+        self.record_delivery(pn, len);
+        // MTU probes are always larger than the previous MTU, so no previous loss bursts are
+        // suspicious. At most one MTU probe is in flight at a time, so we don't need to worry about
+        // reordering between them.
+        self.suspicious_loss_bursts.clear();
+        self.acked_mtu = len;
+        // This might go backwards, but that's okay: a successful ACK means we haven't yet judged a
+        // more recently sent packet lost, and we just want to track the largest packet that's been
+        // successfully delivered more recently than a loss.
+        self.largest_post_loss_packet = pn;
+    }
+
+    fn on_non_probe_acked(&mut self, pn: u64, len: u16) {
+        self.record_delivery(pn, len);
+        if len < self.acked_mtu {
+            // Smaller than the largest delivery seen since the most recent suspicious loss burst.
+            // It cannot raise `acked_mtu`, but `record_delivery` keeps it as evidence against the
+            // loss bursts it follows.
+            return;
+        }
+        if len == self.acked_mtu {
+            // Another delivery of the largest size seen since the most recent suspicious loss
+            // burst. It doesn't raise `acked_mtu`, but loss bursts that precede it cannot be
+            // explained by an MTU reduction either, so remember it as the newest such delivery.
+            self.largest_post_loss_packet = self.largest_post_loss_packet.max(pn);
+            return;
+        }
+        self.acked_mtu = len;
+        // This might go backwards, but that's okay as described in `on_probe_acked`.
+        self.largest_post_loss_packet = pn;
+        // Loss bursts packets smaller than this are retroactively deemed non-suspicious.
+        self.suspicious_loss_bursts
+            .retain(|burst| burst.smallest_packet_size > len);
+    }
+
+    fn on_non_probe_lost(&mut self, pn: u64, len: u16) {
+        // A loss burst is a group of consecutive packets that are declared lost, so a distance
+        // greater than 1 indicates a new burst
+        let end_last_burst = self
+            .current_loss_burst
+            .as_ref()
+            .is_some_and(|current| pn - current.latest_non_probe != 1);
+
+        if end_last_burst {
+            self.finish_loss_burst();
+        }
+
+        self.current_loss_burst = Some(CurrentLossBurst {
+            latest_non_probe: pn,
+            smallest_packet_size: self
+                .current_loss_burst
+                .map_or(len, |prev| cmp::min(prev.smallest_packet_size, len)),
+        });
+    }
+
+    fn black_hole_detected(&mut self) -> bool {
+        self.finish_loss_burst();
+
+        if self.suspicious_loss_bursts.len() <= BLACK_HOLE_THRESHOLD {
+            return false;
+        }
+
+        self.suspicious_loss_bursts.clear();
+
+        true
+    }
+
+    /// Marks the end of the current loss burst, checking whether it was suspicious
+    fn finish_loss_burst(&mut self) {
+        let Some(burst) = self.current_loss_burst.take() else {
+            return;
+        };
+        let newer = self
+            .deliveries
+            .partition_point(|&(pn, _)| pn <= burst.latest_non_probe);
+        // If a loss burst contains a packet smaller than the minimum MTU or a more recently
+        // transmitted packet, it is not suspicious.
+        if burst.smallest_packet_size <= self.min_mtu
+            || (burst.latest_non_probe < self.largest_post_loss_packet
+                && burst.smallest_packet_size <= self.acked_mtu)
+            || burst.smallest_packet_size <= self.largest_delivery_from(newer)
+        {
+            return;
+        }
+        // The loss burst is now deemed suspicious.
+
+        // A suspicious loss burst more recent than `largest_post_loss_packet` invalidates it. This
+        // makes `acked_mtu` a conservative approximation. Ideally we'd update `safe_mtu` and
+        // `largest_post_loss_packet` to describe the largest acknowledged packet sent later than
+        // this burst, but that would require tracking the size of an unpredictable number of
+        // recently acknowledged packets, and erring on the side of false positives is safe.
+        if burst.latest_non_probe > self.largest_post_loss_packet {
+            self.acked_mtu = self.min_mtu;
+        }
+
+        let burst = LossBurst {
+            smallest_packet_size: burst.smallest_packet_size,
+        };
+
+        if self.suspicious_loss_bursts.len() <= BLACK_HOLE_THRESHOLD {
+            self.suspicious_loss_bursts.push(burst);
+            return;
+        }
+
+        // To limit memory use, only track the most suspicious loss bursts.
+        let smallest = self
+            .suspicious_loss_bursts
+            .iter_mut()
+            .min_by_key(|prev| prev.smallest_packet_size)
+            .filter(|prev| prev.smallest_packet_size < burst.smallest_packet_size);
+        if let Some(smallest) = smallest {
+            *smallest = burst;
+        }
+    }
+
+    #[cfg(test)]
+    fn suspicious_loss_burst_count(&self) -> usize {
+        self.suspicious_loss_bursts.len()
+    }
+
+    #[cfg(test)]
+    fn largest_non_probe_lost(&self) -> Option<u64> {
+        self.current_loss_burst.as_ref().map(|x| x.latest_non_probe)
+    }
+}
+
+#[derive(Copy, Clone)]
+struct LossBurst {
+    smallest_packet_size: u16,
+}
+
+#[derive(Copy, Clone)]
+struct CurrentLossBurst {
+    smallest_packet_size: u16,
+    latest_non_probe: u64,
+}
+
 /// quic-go `maxLostMTUProbes`: the lost probe sizes a search keeps
 const MAX_LOST_PROBES: usize = 3;
 /// quic-go `InvalidByteCount`: an unused [`SearchState::lost`] slot
 const NO_SIZE: u16 = u16::MAX;
+/// Maximum number of suspicious loss bursts that will not trigger black hole detection
+const BLACK_HOLE_THRESHOLD: usize = 3;
 
 #[cfg(test)]
 mod tests {
@@ -325,6 +588,8 @@ mod tests {
     use crate::Duration;
     use crate::MAX_UDP_PAYLOAD;
     use crate::packet::SpaceId;
+    use assert_matches::assert_matches;
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
 
     fn default_mtud() -> MtuDiscovery {
         let config = MtuDiscoveryConfig::default();
@@ -332,7 +597,7 @@ mod tests {
     }
 
     fn completed(mtud: &MtuDiscovery) -> bool {
-        matches!(mtud.state.as_ref().unwrap().phase, Phase::Complete)
+        matches!(mtud.state.as_ref().unwrap().phase, Phase::Complete(_))
     }
 
     const RTT: Duration = Duration::from_millis(100);
@@ -363,7 +628,7 @@ mod tests {
             probed_sizes.push(probe_size);
 
             if probe_size <= link_payload_size_limit {
-                mtud.on_acked(SpaceId::Data, probe_pn);
+                mtud.on_acked(SpaceId::Data, probe_pn, probe_size);
             } else {
                 mtud.on_probe_lost();
             }
@@ -373,7 +638,7 @@ mod tests {
 
     #[test]
     fn mtu_discovery_disabled_does_nothing() {
-        let mut mtud = MtuDiscovery::disabled(1_200);
+        let mut mtud = MtuDiscovery::disabled(1_200, 1_200);
         let probe_size = mtud.poll_transmit(Instant::now(), RTT, 0);
         assert_eq!(probe_size, None);
     }
@@ -451,7 +716,7 @@ mod tests {
             None
         );
         assert_eq!(mtud.poll_transmit(now + 5 * RTT, RTT, 1), Some(1326));
-        mtud.on_acked(SpaceId::Data, 1);
+        mtud.on_acked(SpaceId::Data, 1, 1_326);
         assert_eq!(mtud.poll_transmit(now + 9 * RTT, RTT, 2), None);
         assert_eq!(mtud.poll_transmit(now + 10 * RTT, RTT, 2), Some(1389));
     }
@@ -490,5 +755,368 @@ mod tests {
         assert_eq!(mtud.poll_transmit(later, RTT, 1_000), None);
         assert_eq!(mtud.next_probe_time(RTT), None);
         assert!(completed(&mtud));
+    }
+
+    #[test]
+    fn black_hole_detector_ignores_burst_containing_non_suspicious_packet() {
+        let mut mtud = default_mtud();
+        mtud.on_non_probe_lost(2, 1300);
+        mtud.on_non_probe_lost(3, 1300);
+        assert_eq!(mtud.black_hole_detector.largest_non_probe_lost(), Some(3));
+        assert_eq!(mtud.black_hole_detector.suspicious_loss_burst_count(), 0);
+
+        mtud.on_non_probe_lost(4, 800);
+        assert!(!mtud.black_hole_detected(Instant::now()));
+        assert_eq!(mtud.black_hole_detector.largest_non_probe_lost(), None);
+        assert_eq!(mtud.black_hole_detector.suspicious_loss_burst_count(), 0);
+    }
+
+    #[test]
+    fn black_hole_detector_counts_burst_containing_only_suspicious_packets() {
+        let mut mtud = default_mtud();
+        mtud.on_non_probe_lost(2, 1300);
+        mtud.on_non_probe_lost(3, 1300);
+        assert_eq!(mtud.black_hole_detector.largest_non_probe_lost(), Some(3));
+        assert_eq!(mtud.black_hole_detector.suspicious_loss_burst_count(), 0);
+
+        assert!(!mtud.black_hole_detected(Instant::now()));
+        assert_eq!(mtud.black_hole_detector.largest_non_probe_lost(), None);
+        assert_eq!(mtud.black_hole_detector.suspicious_loss_burst_count(), 1);
+    }
+
+    #[test]
+    fn black_hole_detector_ignores_empty_burst() {
+        let mut mtud = default_mtud();
+        assert!(!mtud.black_hole_detected(Instant::now()));
+        assert_eq!(mtud.black_hole_detector.suspicious_loss_burst_count(), 0);
+    }
+
+    #[test]
+    fn mtu_discovery_disabled_lost_four_packet_bursts_triggers_black_hole_detection() {
+        let mut mtud = MtuDiscovery::disabled(1_400, 1_250);
+        let now = Instant::now();
+
+        for i in 0..4 {
+            // The packets are never contiguous, so each one has its own burst
+            mtud.on_non_probe_lost(i * 2, 1300);
+        }
+
+        assert!(mtud.black_hole_detected(now));
+        assert_eq!(mtud.current_mtu, 1250);
+        assert_matches!(mtud.state, None);
+    }
+
+    #[test]
+    fn mtu_discovery_lost_two_packet_bursts_does_not_trigger_black_hole_detection() {
+        let mut mtud = default_mtud();
+        let now = Instant::now();
+
+        for i in 0..2 {
+            mtud.on_non_probe_lost(i, 1300);
+            assert!(!mtud.black_hole_detected(now));
+        }
+    }
+
+    #[test]
+    fn mtu_discovery_lost_four_packet_bursts_triggers_black_hole_detection_and_resets_timer() {
+        let mut mtud = default_mtud();
+        let now = Instant::now();
+
+        for i in 0..4 {
+            // The packets are never contiguous, so each one has its own burst
+            mtud.on_non_probe_lost(i * 2, 1300);
+        }
+
+        assert!(mtud.black_hole_detected(now));
+        assert_eq!(mtud.current_mtu, 1200);
+        if let Phase::Complete(next_mtud_activation) = mtud.state.unwrap().phase {
+            assert_eq!(next_mtud_activation, Some(now + Duration::from_secs(60)));
+        } else {
+            panic!("Unexpected MTUD phase!");
+        }
+    }
+
+    // Loss of packets larger than have been acknowledged should indicate a black hole
+    #[test]
+    fn simple_black_hole_detection() {
+        let mut bhd = BlackHoleDetector::new(1200);
+        bhd.on_non_probe_acked((BLACK_HOLE_THRESHOLD + 1) as u64 * 2, 1300);
+        for i in 0..BLACK_HOLE_THRESHOLD {
+            bhd.on_non_probe_lost(i as u64 * 2, 1400);
+        }
+        // But not before `BLACK_HOLE_THRESHOLD + 1` bursts
+        assert!(!bhd.black_hole_detected());
+        bhd.on_non_probe_lost(BLACK_HOLE_THRESHOLD as u64 * 2, 1400);
+        assert!(bhd.black_hole_detected());
+    }
+
+    // Loss of packets followed in transmission order by confirmation of a larger packet should not
+    // indicate a black hole
+    #[test]
+    fn non_suspicious_bursts() {
+        let mut bhd = BlackHoleDetector::new(1200);
+        bhd.on_non_probe_acked((BLACK_HOLE_THRESHOLD + 1) as u64 * 2, 1500);
+        for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
+            bhd.on_non_probe_lost(i as u64 * 2, 1400);
+        }
+        assert!(!bhd.black_hole_detected());
+    }
+
+    // Loss of packets smaller than have been acknowledged previously should still indicate a black
+    // hole
+    #[test]
+    fn dynamic_mtu_reduction() {
+        let mut bhd = BlackHoleDetector::new(1200);
+        bhd.on_non_probe_acked(0, 1500);
+        for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
+            bhd.on_non_probe_lost(i as u64 * 2, 1400);
+        }
+        assert!(bhd.black_hole_detected());
+    }
+
+    // Bursts containing heterogeneous packets are judged based on the smallest
+    #[test]
+    fn mixed_non_suspicious_bursts() {
+        let mut bhd = BlackHoleDetector::new(1200);
+        bhd.on_non_probe_acked((BLACK_HOLE_THRESHOLD + 1) as u64 * 3, 1400);
+        for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
+            bhd.on_non_probe_lost(i as u64 * 3, 1500);
+            bhd.on_non_probe_lost(i as u64 * 3 + 1, 1300);
+        }
+        assert!(!bhd.black_hole_detected());
+    }
+
+    // Multi-packet bursts are only counted once
+    #[test]
+    fn bursts_count_once() {
+        let mut bhd = BlackHoleDetector::new(1200);
+        bhd.on_non_probe_acked((BLACK_HOLE_THRESHOLD + 1) as u64 * 3, 1400);
+        for i in 0..(BLACK_HOLE_THRESHOLD) {
+            bhd.on_non_probe_lost(i as u64 * 3, 1500);
+            bhd.on_non_probe_lost(i as u64 * 3 + 1, 1500);
+        }
+        assert!(!bhd.black_hole_detected());
+        bhd.on_non_probe_lost(BLACK_HOLE_THRESHOLD as u64 * 3, 1500);
+        assert!(bhd.black_hole_detected());
+    }
+
+    // Non-suspicious bursts don't interfere with detection of suspicious bursts
+    #[test]
+    fn interleaved_bursts() {
+        let mut bhd = BlackHoleDetector::new(1200);
+        bhd.on_non_probe_acked((BLACK_HOLE_THRESHOLD + 1) as u64 * 4, 1400);
+        for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
+            bhd.on_non_probe_lost(i as u64 * 4, 1500);
+            bhd.on_non_probe_lost(i as u64 * 4 + 2, 1300);
+        }
+        assert!(bhd.black_hole_detected());
+    }
+
+    // Bursts that are non-suspicious before a delivered packet become suspicious past it
+    #[test]
+    fn suspicious_after_acked() {
+        let mut bhd = BlackHoleDetector::new(1200);
+        bhd.on_non_probe_acked((BLACK_HOLE_THRESHOLD + 1) as u64 * 2, 1400);
+        for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
+            bhd.on_non_probe_lost(i as u64 * 2, 1300);
+        }
+        assert!(
+            !bhd.black_hole_detected(),
+            "1300 byte losses preceding a 1400 byte delivery are not suspicious"
+        );
+        for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
+            bhd.on_non_probe_lost((BLACK_HOLE_THRESHOLD as u64 + 1 + i as u64) * 2, 1300);
+        }
+        assert!(
+            bhd.black_hole_detected(),
+            "1300 byte losses following a 1400 byte delivery are suspicious"
+        );
+    }
+
+    // Loss bursts that precede the delivery of another packet of the largest size seen so far
+    // are not suspicious: that delivery proves the path still carries packets of that size, even
+    // though it does not raise `acked_mtu`. This is the steady state of a bulk transfer, where
+    // every packet is full-size and one ACK typically both confirms new packets and reveals
+    // older losses.
+    #[test]
+    fn equal_size_delivery_clears_preceding_bursts() {
+        let mut bhd = BlackHoleDetector::new(1200);
+        // A full-size packet was delivered long ago...
+        bhd.on_non_probe_acked(0, 1400);
+        // ...and a newer full-size packet is delivered now, before loss detection runs
+        bhd.on_non_probe_acked((BLACK_HOLE_THRESHOLD + 1) as u64 * 2, 1400);
+        // Loss detection then reveals bursts that were transmitted before that delivery
+        for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
+            bhd.on_non_probe_lost(i as u64 * 2 + 1, 1400);
+        }
+        assert!(
+            !bhd.black_hole_detected(),
+            "full-size losses preceding a full-size delivery are not suspicious"
+        );
+        // Full-size losses transmitted after the last delivery are still suspicious
+        for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
+            bhd.on_non_probe_lost((BLACK_HOLE_THRESHOLD as u64 + 1 + i as u64) * 2 + 1, 1400);
+        }
+        assert!(
+            bhd.black_hole_detected(),
+            "full-size losses following the last full-size delivery are suspicious"
+        );
+    }
+
+    // Acknowledgment of a packet marks prior loss bursts with the same packet size as
+    // non-suspicious
+    #[test]
+    fn retroactively_non_suspicious() {
+        let mut bhd = BlackHoleDetector::new(1200);
+        for i in 0..BLACK_HOLE_THRESHOLD {
+            bhd.on_non_probe_lost(i as u64 * 2, 1400);
+        }
+        bhd.on_non_probe_acked(BLACK_HOLE_THRESHOLD as u64 * 2, 1400);
+        bhd.on_non_probe_lost(BLACK_HOLE_THRESHOLD as u64 * 2 + 1, 1400);
+        assert!(!bhd.black_hole_detected());
+    }
+
+    // Loss bursts that precede the delivery of a packet at least as large are not suspicious,
+    // even when that packet is smaller than `acked_mtu`. This is the steady state of traffic
+    // whose packets are mostly below the path MTU, such as DATAGRAM frames carrying tunneled
+    // packets: MTU discovery reaches the full size, but nearly every later packet is smaller.
+    #[test]
+    fn sub_mtu_delivery_clears_preceding_bursts() {
+        let mut bhd = BlackHoleDetector::new(1200);
+        // A full-size packet (e.g. an MTU probe) was delivered long ago...
+        bhd.on_non_probe_acked(0, 1452);
+        // ...and a newer, smaller packet is delivered now, before loss detection runs
+        bhd.on_non_probe_acked((BLACK_HOLE_THRESHOLD + 1) as u64 * 2, 1300);
+        // Loss detection then reveals bursts of the same smaller size, transmitted before it
+        for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
+            bhd.on_non_probe_lost(i as u64 * 2 + 1, 1300);
+        }
+        assert!(
+            !bhd.black_hole_detected(),
+            "1300 byte losses preceding a 1300 byte delivery are not suspicious"
+        );
+        // Losses transmitted after the last delivery are still suspicious
+        for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
+            bhd.on_non_probe_lost((BLACK_HOLE_THRESHOLD as u64 + 1 + i as u64) * 2 + 1, 1300);
+        }
+        assert!(
+            bhd.black_hole_detected(),
+            "1300 byte losses following the last delivery are suspicious"
+        );
+    }
+
+    // A newer delivery smaller than the lost packets is no evidence against an MTU reduction
+    #[test]
+    fn smaller_delivery_does_not_clear_larger_bursts() {
+        let mut bhd = BlackHoleDetector::new(1200);
+        bhd.on_non_probe_acked(0, 1452);
+        bhd.on_non_probe_acked((BLACK_HOLE_THRESHOLD + 1) as u64 * 2, 1300);
+        for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
+            bhd.on_non_probe_lost(i as u64 * 2 + 1, 1452);
+        }
+        assert!(
+            bhd.black_hole_detected(),
+            "1452 byte losses followed only by a 1300 byte delivery are suspicious"
+        );
+    }
+
+    // The most recently transmitted delivery is the evidence, whatever its size relative to
+    // `acked_mtu`
+    #[test]
+    fn newest_delivery_is_the_evidence() {
+        let mut bhd = BlackHoleDetector::new(1200);
+        bhd.on_non_probe_acked(0, 1452);
+        bhd.on_non_probe_acked(100, 1300);
+        bhd.on_non_probe_acked(101, 1400);
+        for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
+            bhd.on_non_probe_lost(i as u64 * 2 + 1, 1350);
+        }
+        assert!(
+            !bhd.black_hole_detected(),
+            "the newest delivery, 1400 bytes, clears the earlier 1350 byte losses"
+        );
+    }
+
+    // An acknowledgment of an older packet arriving late does not replace newer evidence
+    #[test]
+    fn late_older_acknowledgment_keeps_newer_evidence() {
+        let mut bhd = BlackHoleDetector::new(1200);
+        bhd.on_non_probe_acked(0, 1452);
+        bhd.on_non_probe_acked(101, 1300);
+        bhd.on_non_probe_acked(100, 1250);
+        for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
+            bhd.on_non_probe_lost(i as u64 * 2 + 1, 1300);
+        }
+        assert!(
+            !bhd.black_hole_detected(),
+            "packet 101 (1300 bytes) still clears the earlier 1300 byte losses"
+        );
+    }
+
+    // A small packet delivered after a large one leaves the large one's evidence in place
+    #[test]
+    fn smaller_delivery_keeps_larger_evidence() {
+        let mut bhd = BlackHoleDetector::new(1200);
+        bhd.on_probe_acked(0, 1400);
+        bhd.on_non_probe_acked(100, 1366);
+        bhd.on_non_probe_acked(101, 1304);
+        for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
+            bhd.on_non_probe_lost(i as u64 * 2 + 1, 1366);
+        }
+        assert!(
+            !bhd.black_hole_detected(),
+            "packet 100 (1366 bytes) clears the earlier 1366 byte losses"
+        );
+        for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
+            bhd.on_non_probe_lost(i as u64 * 2 + 103, 1366);
+        }
+        assert!(
+            bhd.black_hole_detected(),
+            "1366 byte losses after packet 100 are suspicious"
+        );
+    }
+
+    // In whatever order packets are acknowledged, `deliveries` answers as the full history would
+    // and holds each size at most once
+    #[test]
+    fn deliveries_are_bounded_and_complete() {
+        const MIN: u16 = 1200;
+        const MAX: u16 = 1240;
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut bhd = BlackHoleDetector::new(MIN);
+        let mut history = Vec::new();
+        for n in 0..5_000u64 {
+            let pn = n + rng.random_range(0..400);
+            if history.iter().any(|&(other, _)| other == pn) {
+                continue;
+            }
+            let len = rng.random_range(MIN - 5..=MAX);
+            bhd.record_delivery(pn, len);
+            history.push((pn, len));
+            assert!(
+                bhd.deliveries
+                    .windows(2)
+                    .all(|w| w[0].0 < w[1].0 && w[0].1 > w[1].1)
+            );
+            assert!(bhd.deliveries.len() <= usize::from(MAX - MIN));
+
+            let lost = rng.random_range(0..n + 400);
+            let expected = history
+                .iter()
+                .filter(|&&(pn, len)| pn > lost && len > MIN)
+                .map(|&(_, len)| len)
+                .max();
+            let index = bhd.deliveries.partition_point(|&(pn, _)| pn <= lost);
+            assert_eq!(bhd.largest_delivery_from(index), expected.unwrap_or(0));
+        }
+
+        // The longest it gets: every size once, the largest first
+        let mut bhd = BlackHoleDetector::new(MIN);
+        for (pn, len) in (MIN - 5..=MAX).rev().enumerate() {
+            bhd.record_delivery(pn as u64, len);
+        }
+        assert_eq!(bhd.deliveries.len(), usize::from(MAX - MIN));
+        bhd.record_delivery(1_000, MAX);
+        assert_eq!(bhd.deliveries, [(1_000, MAX)]);
     }
 }

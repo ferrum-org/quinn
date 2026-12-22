@@ -13,6 +13,7 @@ use std::{
 use assert_matches::assert_matches;
 use bytes::BytesMut;
 use lazy_static::lazy_static;
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rustls::{
     KeyLogFile,
     client::WebPkiServerVerifier,
@@ -35,6 +36,9 @@ pub(super) struct Pair {
     pub(super) time: Instant,
     /// Simulates the maximum size allowed for UDP payloads by the link (packets exceeding this size will be dropped)
     pub(super) mtu: usize,
+    /// The share of datagrams the link loses at random
+    loss: f64,
+    loss_rng: StdRng,
     /// Simulates explicit congestion notification
     pub(super) congestion_experienced: bool,
     // One-way
@@ -84,12 +88,20 @@ impl Pair {
             epoch: now,
             time: now,
             mtu: DEFAULT_MTU,
+            loss: 0.0,
+            loss_rng: StdRng::seed_from_u64(1),
             latency: Duration::ZERO,
             spins: 0,
             last_spin: false,
             congestion_experienced: false,
             client_ecn: None,
         }
+    }
+
+    /// Makes the link lose this share of the datagrams from now on
+    pub(super) fn lose(&mut self, loss: f64, seed: u64) {
+        self.loss = loss;
+        self.loss_rng = StdRng::seed_from_u64(seed);
     }
 
     /// Returns whether the connection is not idle
@@ -151,6 +163,10 @@ impl Pair {
                 info!(packet_size, "dropping packet (max size exceeded)");
                 continue;
             }
+            if self.loss_rng.random_bool(self.loss) {
+                info!(packet_size, "dropping packet (random loss)");
+                continue;
+            }
             if buffer[0] & packet::LONG_HEADER_FORM == 0 {
                 let spin = buffer[0] & packet::SPIN_BIT != 0;
                 self.spins += (spin == self.last_spin) as u64;
@@ -181,6 +197,10 @@ impl Pair {
             let packet_size = packet_size(&packet, &buffer);
             if packet_size > self.mtu {
                 info!(packet_size, "dropping packet (max size exceeded)");
+                continue;
+            }
+            if self.loss_rng.random_bool(self.loss) {
+                info!(packet_size, "dropping packet (random loss)");
                 continue;
             }
             if let Some(ref socket) = self.server.socket {
