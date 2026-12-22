@@ -205,8 +205,12 @@ impl PacketBuilder {
         // already.
         self.min_size = Ord::max(
             self.min_size,
-            self.datagram_start + (min_size as usize) - self.tag_len,
+            // XRAY-PATCH 30: a datagram cut to the anti-amplification limit has
+            // less room (RFC 9000 8.2.1), and its last STREAM frame, without a
+            // length, would take the padding for data.
+            (self.datagram_start + (min_size as usize) - self.tag_len).min(self.max_size),
         );
+        debug_assert!(self.min_size <= self.max_size, "padding past the packet's room");
     }
 
     pub(super) fn finish_and_track(

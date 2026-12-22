@@ -479,6 +479,58 @@ fn nginx_server_sends_exactly_three_times_to_an_unvalidated_address() {
     }
 }
 
+/// XRAY-PATCH 30: the datagram cut to the anti-amplification limit of a new
+/// client address carries a PATH_CHALLENGE, which asks for padding to 1200
+/// bytes. Its STREAM frame may have no length and reach to the packet's end,
+/// so padding would arrive as stream data.
+#[test]
+fn a_datagram_cut_to_the_limit_is_not_padded_into_stream_data() {
+    let _guard = subscribe();
+    let (mut zeros, mut excess) = (0, 0);
+    for size in 1..100 {
+        let mut cfg = server_config();
+        let mut transport = TransportConfig::default();
+        transport.server_shape(ServerShape::Nginx);
+        cfg.transport = Arc::new(transport);
+        let mut pair = Pair::new(Default::default(), cfg);
+        let (client_ch, server_ch) = pair.connect();
+        pair.drive();
+        let s = pair.client_streams(client_ch).open(Dir::Bi).unwrap();
+        pair.client_send(client_ch, s).write(b"get").unwrap();
+        pair.drive();
+        pair.client
+            .addr
+            .set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
+        pair.client_send(client_ch, s)
+            .write(&vec![1; size])
+            .unwrap();
+        pair.drive_client();
+        let data = vec![0xAB; 20_000];
+        assert_eq!(
+            pair.server_send(server_ch, s).write(&data).unwrap(),
+            data.len()
+        );
+        let received: usize = pair.server.inbound.iter().map(|(_, _, d)| d.len()).sum();
+        pair.server.drive(pair.time, pair.client.addr);
+        let sent: usize = (pair.server.outbound.iter())
+            .filter(|(transmit, _)| transmit.destination == pair.client.addr)
+            .map(|(_, d)| d.len())
+            .sum();
+        excess = excess.max(sent.saturating_sub(3 * received));
+        pair.drive();
+        let mut recv = pair.client_recv(client_ch, s);
+        let mut chunks = recv.read(true).unwrap();
+        let mut got = Vec::new();
+        while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+            got.extend_from_slice(&chunk.bytes);
+        }
+        let _ = chunks.finalize();
+        assert_eq!(got.len(), data.len());
+        zeros = zeros.max(got.iter().filter(|b| **b == 0).count());
+    }
+    assert_eq!((zeros, excess), (0, 0), "zeros, bytes past the limit");
+}
+
 /// XRAY-PATCH 28: the first byte of a datagram's short-header packet.
 fn short_header_first_byte(mut datagram: &[u8]) -> Option<u8> {
     use crate::coding::Codec;
@@ -652,6 +704,45 @@ fn nginx_server_switches_when_the_client_migrates() {
     let client = pair.client_conn_mut(client_ch);
     assert_eq!(client.stats().frame_rx.retire_connection_id, 1);
     assert!(!client.is_closed());
+}
+
+#[test]
+fn a_download_stays_whole_while_the_client_migrates() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, _) = begin_connect_to_shape(ServerShape::Nginx, client_config(), 8);
+    pair.drive();
+    let server_ch = pair.server.assert_accept();
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    let whole: Vec<u8> = (0..400_000u32).map(|i| (i % 251) as u8 + 1).collect();
+    let (mut written, mut read, mut moves) = (0, 0, 0);
+    for _ in 0..4000 {
+        if read >= moves * 20_000 {
+            let port = CLIENT_PORTS.lock().unwrap().next().unwrap();
+            pair.client.addr.set_port(port);
+            pair.client_conn_mut(client_ch).ping();
+            moves += 1;
+        }
+        if written < whole.len() {
+            if let Ok(n) = pair.server_send(server_ch, s).write(&whole[written..]) {
+                written += n;
+            }
+        }
+        pair.step();
+        let mut recv = pair.client_recv(client_ch, s);
+        let Ok(mut chunks) = recv.read(true) else {
+            continue;
+        };
+        while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+            let end = read + chunk.bytes.len();
+            assert!(chunk.bytes == whole[read..end], "bytes {read}..{end}");
+            read = end;
+        }
+        let _ = chunks.finalize();
+        if read == whole.len() {
+            return;
+        }
+    }
+    panic!("{read} bytes read of {written}");
 }
 
 #[test]
