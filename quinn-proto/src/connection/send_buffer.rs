@@ -23,6 +23,8 @@ pub(super) struct SendBuffer {
     /// offset in `unacked`
     // TODO: Recover storage from these by compacting (#700)
     acks: RangeSet,
+    /// XRAY-PATCH: total size of `acks`
+    acked_len: usize,
     /// Previously transmitted ranges deemed lost
     retransmits: RangeSet,
 }
@@ -47,13 +49,16 @@ impl SendBuffer {
         range.start = base_offset.max(range.start);
         range.end = base_offset.max(range.end);
 
-        self.acks.insert(range);
+        let len = range.end - range.start;
+        let known: u64 = self.acks.replace(range).map(|r| r.end - r.start).sum();
+        self.acked_len += (len - known) as usize;
 
         while self.acks.min() == Some(self.offset - self.unacked_len as u64) {
             let prefix = self.acks.pop_min().unwrap();
             let mut to_advance = (prefix.end - prefix.start) as usize;
 
             self.unacked_len -= to_advance;
+            self.acked_len -= to_advance;
             while to_advance > 0 {
                 let front = self
                     .unacked_segments
@@ -204,6 +209,11 @@ impl SendBuffer {
     /// There may be sent unacknowledged data even when this is false.
     pub(super) fn has_unsent_data(&self) -> bool {
         self.unsent != self.offset || !self.retransmits.is_empty()
+    }
+
+    /// XRAY-PATCH: bytes written and not yet acknowledged
+    pub(super) fn unacked(&self) -> u64 {
+        (self.unacked_len - self.acked_len) as u64
     }
 
     /// Bytes still retained from application writes, including acknowledged data
@@ -424,6 +434,22 @@ mod tests {
         buf.ack(0..16);
         assert_eq!(aggregate_unacked(&buf), &MSG[23..]);
         assert!(buf.acks.is_empty());
+    }
+
+    #[test]
+    fn unacked_leaves_out_ranges_acked_past_a_hole() {
+        let mut buf = SendBuffer::new();
+        buf.write(vec![0; 100].into());
+        buf.ack(20..40);
+        assert_eq!(buf.unacked(), 80);
+        buf.ack(30..60);
+        assert_eq!(buf.unacked(), 60);
+        buf.ack(10..70);
+        assert_eq!(buf.unacked(), 40);
+        buf.ack(0..10);
+        assert_eq!(buf.unacked(), 30);
+        buf.ack(0..100);
+        assert_eq!(buf.unacked(), 0);
     }
 
     fn aggregate_unacked(buf: &SendBuffer) -> Vec<u8> {
