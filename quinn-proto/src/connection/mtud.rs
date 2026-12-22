@@ -396,10 +396,12 @@ struct BlackHoleDetector {
     /// The maximum of `min_mtu` and the size of `largest_post_loss_packet`, or exactly `min_mtu` if
     /// no larger packets have been received since the most recent loss burst.
     acked_mtu: u16,
-    /// Packet number and size of the most recently transmitted delivered packet larger than
-    /// `min_mtu`, if any. Unlike `acked_mtu`, this includes packets smaller than the largest size
-    /// seen, which is most traffic once MTU discovery has reached the path MTU.
-    latest_delivery: Option<(u64, u16)>,
+    /// Packet numbers and sizes of the delivered packets larger than `min_mtu` that no more recently
+    /// transmitted delivery matches in size. The numbers go up and the sizes down, so there are at
+    /// most as many as sizes between `min_mtu` and the MTU. Unlike `acked_mtu`, this includes packets
+    /// smaller than the largest size seen, which is most traffic once MTU discovery has reached the
+    /// path MTU.
+    deliveries: Vec<(u64, u16)>,
     /// The UDP payload size guaranteed to be supported by the network
     min_mtu: u16,
 }
@@ -411,18 +413,28 @@ impl BlackHoleDetector {
             current_loss_burst: None,
             largest_post_loss_packet: 0,
             acked_mtu: min_mtu,
-            latest_delivery: None,
+            deliveries: Vec::new(),
             min_mtu,
         }
     }
 
     /// Records a delivered packet as evidence against loss bursts sent before it
     fn record_delivery(&mut self, pn: u64, len: u16) {
-        // Bursts containing packets no larger than `min_mtu` are never suspicious, and an
-        // acknowledgment of an older packet must not replace evidence about a newer one
-        if len > self.min_mtu && self.latest_delivery.is_none_or(|(latest, _)| pn > latest) {
-            self.latest_delivery = Some((pn, len));
+        // Bursts containing packets no larger than `min_mtu` are never suspicious
+        if len <= self.min_mtu {
+            return;
         }
+        let newer = self.deliveries.partition_point(|&(other, _)| other < pn);
+        if self.largest_delivery_from(newer) >= len {
+            return;
+        }
+        let larger = self.deliveries[..newer].partition_point(|&(_, other)| other > len);
+        self.deliveries.splice(larger..newer, [(pn, len)]);
+    }
+
+    /// Size of the largest of `deliveries` from `index` on, which is the first, or 0
+    fn largest_delivery_from(&self, index: usize) -> u16 {
+        self.deliveries.get(index).map_or(0, |&(_, len)| len)
     }
 
     fn on_probe_acked(&mut self, pn: u64, len: u16) {
@@ -498,14 +510,15 @@ impl BlackHoleDetector {
         let Some(burst) = self.current_loss_burst.take() else {
             return;
         };
+        let newer = self
+            .deliveries
+            .partition_point(|&(pn, _)| pn <= burst.latest_non_probe);
         // If a loss burst contains a packet smaller than the minimum MTU or a more recently
         // transmitted packet, it is not suspicious.
         if burst.smallest_packet_size <= self.min_mtu
             || (burst.latest_non_probe < self.largest_post_loss_packet
                 && burst.smallest_packet_size <= self.acked_mtu)
-            || self.latest_delivery.is_some_and(|(pn, len)| {
-                burst.latest_non_probe < pn && burst.smallest_packet_size <= len
-            })
+            || burst.smallest_packet_size <= self.largest_delivery_from(newer)
         {
             return;
         }
@@ -576,6 +589,7 @@ mod tests {
     use crate::MAX_UDP_PAYLOAD;
     use crate::packet::SpaceId;
     use assert_matches::assert_matches;
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
 
     fn default_mtud() -> MtuDiscovery {
         let config = MtuDiscoveryConfig::default();
@@ -1037,5 +1051,72 @@ mod tests {
             !bhd.black_hole_detected(),
             "packet 101 (1300 bytes) still clears the earlier 1300 byte losses"
         );
+    }
+
+    // A small packet delivered after a large one leaves the large one's evidence in place
+    #[test]
+    fn smaller_delivery_keeps_larger_evidence() {
+        let mut bhd = BlackHoleDetector::new(1200);
+        bhd.on_probe_acked(0, 1400);
+        bhd.on_non_probe_acked(100, 1366);
+        bhd.on_non_probe_acked(101, 1304);
+        for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
+            bhd.on_non_probe_lost(i as u64 * 2 + 1, 1366);
+        }
+        assert!(
+            !bhd.black_hole_detected(),
+            "packet 100 (1366 bytes) clears the earlier 1366 byte losses"
+        );
+        for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
+            bhd.on_non_probe_lost(i as u64 * 2 + 103, 1366);
+        }
+        assert!(
+            bhd.black_hole_detected(),
+            "1366 byte losses after packet 100 are suspicious"
+        );
+    }
+
+    // In whatever order packets are acknowledged, `deliveries` answers as the full history would
+    // and holds each size at most once
+    #[test]
+    fn deliveries_are_bounded_and_complete() {
+        const MIN: u16 = 1200;
+        const MAX: u16 = 1240;
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut bhd = BlackHoleDetector::new(MIN);
+        let mut history = Vec::new();
+        for n in 0..5_000u64 {
+            let pn = n + rng.random_range(0..400);
+            if history.iter().any(|&(other, _)| other == pn) {
+                continue;
+            }
+            let len = rng.random_range(MIN - 5..=MAX);
+            bhd.record_delivery(pn, len);
+            history.push((pn, len));
+            assert!(
+                bhd.deliveries
+                    .windows(2)
+                    .all(|w| w[0].0 < w[1].0 && w[0].1 > w[1].1)
+            );
+            assert!(bhd.deliveries.len() <= usize::from(MAX - MIN));
+
+            let lost = rng.random_range(0..n + 400);
+            let expected = history
+                .iter()
+                .filter(|&&(pn, len)| pn > lost && len > MIN)
+                .map(|&(_, len)| len)
+                .max();
+            let index = bhd.deliveries.partition_point(|&(pn, _)| pn <= lost);
+            assert_eq!(bhd.largest_delivery_from(index), expected.unwrap_or(0));
+        }
+
+        // The longest it gets: every size once, the largest first
+        let mut bhd = BlackHoleDetector::new(MIN);
+        for (pn, len) in (MIN - 5..=MAX).rev().enumerate() {
+            bhd.record_delivery(pn as u64, len);
+        }
+        assert_eq!(bhd.deliveries.len(), usize::from(MAX - MIN));
+        bhd.record_delivery(1_000, MAX);
+        assert_eq!(bhd.deliveries, [(1_000, MAX)]);
     }
 }

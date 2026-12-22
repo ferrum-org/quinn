@@ -309,13 +309,17 @@ loss bursts that a smaller path MTU would explain drop the MTU to `min_mtu`,
 and a minute later the path is searched again, with §17's probes. quic-go
 never lowers what it found, so when the path's MTU fell in the middle of a
 transfer every full packet was lost for good and the connection stood until
-it was closed; Chromium goes back to the size it started from, neqo searches
-again. Nothing on the wire differs until the detection.
+it was closed. Nothing on the wire differs until the detection.
 
 With upstream's open PR 2921 (4d6a01ad, entrophis): a delivery smaller than
 the last probe counts against the losses before it too. Without it an ACK that
 told of a successful probe and of four ordinary losses was taken for a black
-hole; §17's search runs under traffic, so 5% loss was enough. Tests:
+hole; §17's search runs under traffic, so 5% loss was enough. The PR keeps
+only the newest delivery, so a stream's short last packet hid the larger ones
+delivered just before it; here every delivery counts that no newer one matches
+in size (`deliveries`, at most one per size above `min_mtu`). Tests:
+`connection::mtud::tests::smaller_delivery_keeps_larger_evidence`,
+`connection::mtud::tests::deliveries_are_bounded_and_complete`,
 `connection::mtud::tests::mtu_discovery_never_runs_again`,
 `tests::connect_never_runs_mtud_again`,
 `tests::an_upload_outlives_a_narrower_path`,
@@ -857,7 +861,7 @@ tiny_frames_do_not_compact_a_full_buffer_every_few_packets}`.
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (392 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (394 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),
