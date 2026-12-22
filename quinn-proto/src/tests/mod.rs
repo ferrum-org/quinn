@@ -627,7 +627,7 @@ fn spin_bit_follows_the_shape() {
         .into_iter()
         .flat_map(|c| [(c.clone(), ServerShape::Nginx), (c, ServerShape::Quinn)])
     {
-        let (client, server) = spin_bits(shape, config);
+        let (client, server) = spin_bits(shape, config.clone());
         let sizes = (client.len(), server.len());
         assert!(
             sizes.0 > 10 && sizes.1 > 10,
@@ -640,7 +640,11 @@ fn spin_bit_follows_the_shape() {
         match name {
             "quic-go" | "chrome" => assert!(client.iter().all(|spin| !spin), "{name}: {client:?}"),
             // a random bit per packet: both values, and no long runs
+            // (ten connections: one sends about 19 packets, where chance alone makes such runs)
             "firefox" => {
+                let client: Vec<bool> = (0..10)
+                    .flat_map(|_| spin_bits(shape, config.clone()).0)
+                    .collect();
                 assert!(
                     client.contains(&true) && client.contains(&false),
                     "{client:?}"
@@ -3105,7 +3109,13 @@ fn a_repeated_stop_sending_keeps_the_stop_code() {
         pair.server_recv(server_ch, s).stop(ERROR).unwrap();
         pair.server.drive(pair.time, pair.client.addr);
         pair.server.delay_outbound();
-        while pair.server_conn_mut(server_ch).stats().frame_tx.stop_sending < 2 {
+        while pair
+            .server_conn_mut(server_ch)
+            .stats()
+            .frame_tx
+            .stop_sending
+            < 2
+        {
             pair.time = pair.server.next_wakeup().unwrap();
             pair.server.drive(pair.time, pair.client.addr);
         }
@@ -5945,8 +5955,10 @@ fn firefox_first_packet_numbers_and_initial_cids_vary_like_neqo() {
         "one time in eight above 32"
     );
     assert!(lengths.iter().all(|l| (8..=20).contains(l)));
+    // 9 in 16 are 8 bytes long: 112 of 200, give or take 7; an even choice would make 15.
+    // `firefox_initial_cid_lengths_are_neqos` checks the exact distribution.
     assert!(
-        lengths.iter().filter(|l| **l == 8).count() > 100,
+        lengths.iter().filter(|l| **l == 8).count() > 75,
         "{lengths:?}"
     );
     assert!(lengths.iter().any(|l| *l > 8));

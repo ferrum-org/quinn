@@ -15,8 +15,8 @@ use crate::{
 };
 
 mod recv;
-use recv::{Recv, WindowTuning};
 pub use recv::{Chunks, ReadError, ReadableError};
+use recv::{Recv, WindowTuning};
 
 mod send;
 pub(crate) use send::{ByteSlice, BytesArray};

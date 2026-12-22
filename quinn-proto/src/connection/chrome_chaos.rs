@@ -1,7 +1,7 @@
 //! Chrome's Initial-packet CRYPTO/PING/PADDING layout.
 //!
 //! Follows Google QUICHE's `QuicChaosProtector` at
-//! https://github.com/google/quiche/blob/417bcfe3af25a4be858e8c3bd2a9d7cb36e44a53/quiche/quic/core/quic_chaos_protector.cc
+//! <https://github.com/google/quiche/blob/417bcfe3af25a4be858e8c3bd2a9d7cb36e44a53/quiche/quic/core/quic_chaos_protector.cc>
 //! Only the serialized payload changes: packet size, CRYPTO ranges, and the
 //! sender's retransmission records remain the same.
 
@@ -264,7 +264,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use bytes::Bytes;
-    use rand::{rngs::StdRng, SeedableRng};
+    use rand::{SeedableRng, rngs::StdRng};
 
     use super::*;
     use crate::frame;

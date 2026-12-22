@@ -57,7 +57,9 @@ fn handshake_timeout() {
     const IDLE_TIMEOUT: Duration = Duration::from_millis(500);
     let mut transport_config = crate::TransportConfig::default();
     transport_config
-        .max_idle_timeout(Some(IDLE_TIMEOUT.try_into().unwrap()))
+        // XRAY-PATCH §19: until the handshake completes quic-go's handshake idle timeout (5 s by
+        // default) applies, not `max_idle_timeout`.
+        .handshake_idle_timeout(Some(IDLE_TIMEOUT))
         .initial_rtt(Duration::from_millis(10));
     client_config.transport_config(Arc::new(transport_config));
 
