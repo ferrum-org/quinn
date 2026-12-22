@@ -870,10 +870,18 @@ anti-amplification limit still holds. Tests:
 `tests::connection_close_while_congestion_blocked` (upstream's) and
 `tests::lost_close_is_sent_again_past_a_full_window`.
 
+## 44. Discarded keys reset the PTO count
+
+`connection/mod.rs` (`discard_space`): RFC 9002 A.11 resets the PTO count when
+a packet number space is discarded, as neqo, quic-go and nginx do. quinn kept
+it until the server acknowledged a Handshake packet, so a client whose Initial
+had timed out waited two PTOs to resend a lost Finished. Tests:
+`tests::an_initial_timeout_does_not_slow_the_finished`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (396 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (397 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

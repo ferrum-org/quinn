@@ -6419,3 +6419,48 @@ fn packet_ending_just_past_a_boundary_ends_the_gso_batch() {
         }
     }
 }
+
+/// XRAY-PATCH 44: how long after a client's lost Finished flight the server has it, on a path
+/// whose first round trip was slower than the Initial's timeout.
+fn lost_finished_flight(shape: ClientShape) -> Duration {
+    let _guard = subscribe();
+    let mut pair = firefox_pair(server_config());
+    pair.latency = Duration::from_millis(155);
+    let mut transport = TransportConfig::default();
+    transport
+        .client_shape(shape)
+        .initial_rtt(Duration::from_millis(150))
+        .mtu_discovery_config(None);
+    let mut config = client_config();
+    config.transport_config(Arc::new(transport));
+    let begin = pair.time;
+    let client_ch = pair.begin_connect(config);
+    while pair.client_conn_mut(client_ch).is_handshaking() {
+        assert!(pair.step(), "no handshake");
+    }
+    let server_ch = pair.server.assert_accept();
+    assert!(pair.server_conn_mut(server_ch).is_handshaking());
+    let lost = pair.time;
+    assert!(lost - begin >= Duration::from_millis(310));
+    pair.server.inbound.clear();
+    while pair.server_conn_mut(server_ch).is_handshaking() {
+        assert!(pair.step(), "the Finished never came");
+    }
+    pair.time - lost
+}
+
+/// XRAY-PATCH 44: the Initial's timeout does not double the wait for the Handshake space: neqo,
+/// quic-go and nginx reset the PTO count when they discard a space (RFC 9002 A.11).
+#[test]
+fn an_initial_timeout_does_not_slow_the_finished() {
+    // One PTO after a sample of 310 ms (310 + 4 x 155), then a round trip
+    let most = Duration::from_millis(930 + 310 + 10);
+    for shape in [
+        ClientShape::Firefox,
+        ClientShape::QuicGo,
+        ClientShape::Quinn,
+    ] {
+        let took = lost_finished_flight(shape);
+        assert!(took <= most, "{shape:?}: {took:?}");
+    }
+}

@@ -2539,6 +2539,8 @@ impl Connection {
         for packet in sent_packets.into_values() {
             self.remove_in_flight(&packet);
         }
+        // XRAY-PATCH 44: RFC 9002 A.11, and neqo, quic-go and nginx: new keys are progress
+        self.pto_count = 0;
         self.set_loss_detection_timer(now)
     }
 
