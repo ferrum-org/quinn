@@ -445,7 +445,8 @@ impl StreamsState {
             hash_map::Entry::Occupied(e) => {
                 if e.get().as_ref().is_some_and(|s| s.is_reset()) {
                     if let Some(stream) = e.remove().filter(|s| s.stop_unseen) {
-                        self.stopped.extend(stream.stop_reason.map(|code| (id, code)));
+                        self.stopped
+                            .extend(stream.stop_reason.map(|code| (id, code)));
                     }
                     self.stream_freed(id, StreamHalf::Send);
                 }
@@ -694,7 +695,8 @@ impl StreamsState {
             let boundary = self
                 .stream_packet_boundary
                 .filter(|_| stream.credit_limited);
-            let (offsets, encode_length) = stream.pending.poll_transmit_bounded(max_buf_size, boundary);
+            let (offsets, encode_length) =
+                stream.pending.poll_transmit_bounded(max_buf_size, boundary);
             let at_boundary = boundary.is_some_and(|boundary| offsets.end % boundary == 0)
                 && stream.pending.has_unsent_data();
             let fin = offsets.end == stream.pending.offset()

@@ -43,7 +43,7 @@ pub(super) fn first_packet_ranges(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::{rngs::StdRng, SeedableRng};
+    use rand::{SeedableRng, rngs::StdRng};
 
     #[test]
     fn chrome_head_and_tail_leave_the_middle_for_later() {

@@ -3105,7 +3105,13 @@ fn a_repeated_stop_sending_keeps_the_stop_code() {
         pair.server_recv(server_ch, s).stop(ERROR).unwrap();
         pair.server.drive(pair.time, pair.client.addr);
         pair.server.delay_outbound();
-        while pair.server_conn_mut(server_ch).stats().frame_tx.stop_sending < 2 {
+        while pair
+            .server_conn_mut(server_ch)
+            .stats()
+            .frame_tx
+            .stop_sending
+            < 2
+        {
             pair.time = pair.server.next_wakeup().unwrap();
             pair.server.drive(pair.time, pair.client.addr);
         }
