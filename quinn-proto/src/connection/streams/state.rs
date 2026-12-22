@@ -126,6 +126,8 @@ pub struct StreamsState {
     data_recvd: u64,
     /// Total quantity of outgoing data retained in send buffers, including acknowledged data
     pub(super) buffered_data: u64,
+    /// XRAY-PATCH §2: the stop codes of freed streams the application still holds
+    pub(super) stopped: FxHashMap<StreamId, VarInt>,
     /// Configured upper bound for `buffered_data`.
     ///
     /// Note this may be less than `buffered_data` if the user has set a new value.
@@ -200,6 +202,7 @@ impl StreamsState {
             data_sent: 0,
             data_recvd: 0,
             buffered_data: 0,
+            stopped: FxHashMap::default(),
             send_window,
             congestion_limit: u64::MAX,
             stream_receive_window: stream_receive_window.into(),
@@ -295,6 +298,7 @@ impl StreamsState {
         self.send_streams = 0;
         self.data_sent = 0;
         self.buffered_data = 0;
+        self.stopped.clear();
         self.connection_blocked.clear();
         self.data_blocked_limit = None;
     }
@@ -407,7 +411,7 @@ impl StreamsState {
 
     /// Process incoming `STOP_SENDING` frame
     #[allow(unreachable_pub)] // fuzzing only
-    pub fn received_stop_sending(&mut self, id: StreamId, error_code: VarInt) {
+    pub fn received_stop_sending(&mut self, id: StreamId, error_code: VarInt) -> bool {
         self.materialize_remote(id);
         let max_send_data = self.max_send_data(id);
         let stream = match self
@@ -416,13 +420,22 @@ impl StreamsState {
             .map(get_or_insert_send(max_send_data))
         {
             Some(ss) => ss,
-            None => return,
+            None => return false,
         };
 
-        if stream.try_stop(error_code) {
+        let first = stream.try_stop(error_code);
+        if first {
             self.events
                 .push_back(StreamEvent::Stopped { id, error_code });
             self.on_stream_frame(false, id);
+        }
+        first
+    }
+
+    /// XRAY-PATCH §2: the application let go of a stream it may have held past its end
+    pub(super) fn forget_stop(&mut self, id: StreamId) {
+        if self.stopped.remove(&id).is_some() {
+            shrink_stream_map(&mut self.stopped);
         }
     }
 
@@ -430,8 +443,10 @@ impl StreamsState {
         match self.send.entry(id) {
             hash_map::Entry::Vacant(_) => {}
             hash_map::Entry::Occupied(e) => {
-                if let Some(SendState::ResetSent) = e.get().as_ref().map(|s| s.state) {
-                    e.remove_entry();
+                if e.get().as_ref().is_some_and(|s| s.is_reset()) {
+                    if let Some(stream) = e.remove().filter(|s| s.stop_unseen) {
+                        self.stopped.extend(stream.stop_reason.map(|code| (id, code)));
+                    }
                     self.stream_freed(id, StreamHalf::Send);
                 }
             }
@@ -1947,7 +1962,8 @@ mod tests {
         assert_eq!(stream.write(&[]), Err(WriteError::Stopped(error_code)));
 
         stream.reset(0u32.into()).unwrap();
-        assert_eq!(stream.write(&[]), Err(WriteError::ClosedStream));
+        // XRAY-PATCH §2: the reset is the answer to the stop (upstream: `ClosedStream`).
+        assert_eq!(stream.write(&[]), Err(WriteError::Stopped(error_code)));
 
         // A duplicate frame is a no-op
         stream.state.received_stop_sending(id, error_code);
@@ -2024,6 +2040,55 @@ mod tests {
 
         assert!(!server.can_send_stream_data());
         assert_eq!(server.pending.len(), 0);
+    }
+
+    #[test]
+    fn a_stop_is_remembered_only_while_the_application_holds_the_stream() {
+        const CODE: VarInt = VarInt::from_u32(7);
+        let mut client = make(Side::Client);
+        client.set_params(&TransportParameters {
+            initial_max_streams_uni: 3u32.into(),
+            ..TransportParameters::default()
+        });
+        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+        let mut open = |client: &mut StreamsState| {
+            Streams {
+                state: client,
+                conn_state: &state,
+            }
+            .open(Dir::Uni)
+            .unwrap()
+        };
+        let [held, finished, dropped] = [(); 3].map(|()| open(&mut client));
+        let mut send = |client: &mut StreamsState, id, act: &dyn Fn(&mut SendStream<'_>)| {
+            act(&mut SendStream {
+                id,
+                state: client,
+                pending: &mut pending,
+                conn_state: &state,
+            })
+        };
+        let let_go = |stream: &mut SendStream<'_>| {
+            assert_eq!(stream.finish(), Err(crate::FinishError::Stopped(CODE)));
+            assert!(stream.reset(CODE).is_err());
+        };
+        send(&mut client, finished, &|stream| stream.finish().unwrap());
+        for id in [held, finished, dropped] {
+            client.received_stop_sending(id, CODE);
+            send(&mut client, id, &|stream| stream.reset(CODE).unwrap());
+        }
+        send(&mut client, dropped, &let_go);
+        for id in [held, finished, dropped] {
+            client.reset_acked(id);
+        }
+        assert_eq!(client.send_streams, 0);
+        assert_eq!(client.stopped.keys().collect::<Vec<_>>(), [&held]);
+        send(&mut client, held, &|stream| {
+            assert_eq!(stream.write(b"x"), Err(WriteError::Stopped(CODE)));
+            assert_eq!(stream.stopped(), Ok(Some(CODE)));
+        });
+        send(&mut client, held, &let_go);
+        assert!(client.stopped.is_empty());
     }
 
     #[test]

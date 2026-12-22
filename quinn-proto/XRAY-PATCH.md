@@ -45,10 +45,15 @@ stream, and so the peer's stream credit (MAX_STREAMS), until then: the
 Hysteria connection-rate benchmark (1024 streams, client stops them after its
 1 s idle timeout) lost ~5% against quic-go, which resets immediately
 (RFC 9000 §3.5: an endpoint that receives STOP_SENDING MUST send
-RESET_STREAM). Once the reset is acknowledged the stream is freed, so a later
-write fails with `ClosedStream` instead of `Stopped`; h3 and the relays treat
-both as the end of the stream. Test: `xray-quic`
-`stop_sending_is_answered_with_reset_stream_at_once`.
+RESET_STREAM). Once the reset is acknowledged the stream is freed, but its stop
+code is kept (`StreamsState::stopped`) until the application lets go of the
+stream: `write` and `finish` report `Stopped`, as upstream, so
+`quinn::SendStream::finish` stays harmless on a stream whose peer answered
+early. A stream the application had finished leaves nothing behind. Only the
+first STOP_SENDING resets: a copy that a probe sent changes nothing. Tests:
+`xray-quic` `stop_sending_is_answered_with_reset_stream_at_once`,
+`a_repeated_stop_sending_keeps_the_stop_code`,
+`a_stop_is_remembered_only_while_the_application_holds_the_stream`.
 
 ## 3. MAX_STREAMS for every freed stream
 
@@ -807,9 +812,9 @@ HTTP/3 advertises the upstream's (`xray-transport-hysteria`
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (362 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (364 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
-`stop_stream`, `stop_before_finish` and `stop_opens_bidi` (§2: the stream
-is reset and freed, so a later write fails with `ClosedStream`),
+`stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
+acknowledged, and still reports `Stopped`),
 `data_blocked_not_sent_for_local_send_window` (§1: past the send window the
 stream still takes its 16 KiB).
