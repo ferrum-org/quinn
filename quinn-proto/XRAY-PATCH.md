@@ -809,6 +809,16 @@ HTTP/3 advertises the upstream's (`xray-transport-hysteria`
 `upstream_shape`); without it nothing changes. Test:
 `tests::local_ack_delay_is_advertised_and_kept`.
 
+## 41. No MTU probes on an unvalidated path
+
+`connection/mod.rs` (the probe in `poll_transmit`): MTU probes skip the
+anti-amplification check, so after a peer's address change the server sent
+them beyond three times what it had received from the new address, out of the
+budget its PATH_CHALLENGE needed. They now wait for the PATH_RESPONSE.
+Backport of upstream aea1e538 (Jacob Thrane Lund), which is in `main` and not
+in 0.11.x. Test: `tests::migration_mtu_probes_respect_anti_amplification_limit`
+(it expects §17's final size).
+
 ## 42. A stream keeps up to 16384 spans
 
 `connection/assembler.rs` (`MAX_CHUNKS`): the connection was closed with
@@ -827,7 +837,7 @@ tiny_frames_do_not_compact_a_full_buffer_every_few_packets}`.
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (366 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (367 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),
