@@ -90,7 +90,16 @@ Hysteria servers grew 10-29 MiB of live heap on a 20 Mbit/s path with 16
 downloads. quic-go's `Write` returns once the packer took the data, so it holds
 about one window in flight. Writes now stop at twice the congestion window
 (one window in flight, one queued behind it) or `send_window`, whichever is
-smaller. Test: `xray-quic` `writes_buffer_at_most_two_congestion_windows`.
+smaller. The two windows count only unacknowledged bytes
+(`SendBuffer::unacked`): the send buffer also keeps what the peer acknowledged
+past a lost packet, and counting that too stopped the writer until the
+retransmission was acknowledged; the connection then was application-limited
+and its congestion window did not grow. NewReno on a 0.2 ms path with 3% loss
+sent at 124 Mbit/s, upstream at 165, now at 162. `send_window` still counts
+all kept bytes. Tests: `xray-quic`
+`writes_buffer_at_most_two_congestion_windows`,
+`data_acked_past_a_hole_makes_room_under_the_congestion_limit`,
+`unacked_leaves_out_ranges_acked_past_a_hole`.
 
 ## 6. Receive windows auto-tune like quic-go's
 
@@ -812,7 +821,7 @@ HTTP/3 advertises the upstream's (`xray-transport-hysteria`
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (364 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (366 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),
