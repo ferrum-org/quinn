@@ -19,6 +19,9 @@ pub(super) struct Send {
     pub(super) data_blocked_limit: Option<u64>,
     /// The reason the peer wants us to stop, if `STOP_SENDING` was received
     pub(super) stop_reason: Option<VarInt>,
+    /// XRAY-PATCH §2: the stop came before the application finished or reset the stream, and it
+    /// has not let go of the stream since
+    pub(super) stop_unseen: bool,
     /// XRAY-PATCH: everything up to `max_data` had been sent when the peer
     /// last raised it: the peer's credit limits this stream, and packets end
     /// at `TransportConfig::stream_packet_boundary`.
@@ -36,6 +39,7 @@ impl Send {
             connection_blocked: false,
             data_blocked_limit: None,
             stop_reason: None,
+            stop_unseen: false,
             credit_limited: false,
         })
     }
@@ -64,11 +68,11 @@ impl Send {
         source: &mut S,
         limit: u64,
     ) -> Result<Written, WriteError> {
-        if !self.is_writable() {
-            return Err(WriteError::ClosedStream);
-        }
         if let Some(error_code) = self.stop_reason {
             return Err(WriteError::Stopped(error_code));
+        }
+        if !self.is_writable() {
+            return Err(WriteError::ClosedStream);
         }
         let budget = self.max_data - self.pending.offset();
         if budget == 0 {
@@ -110,6 +114,7 @@ impl Send {
     pub(super) fn try_stop(&mut self, error_code: VarInt) -> bool {
         if self.stop_reason.is_none() {
             self.stop_reason = Some(error_code);
+            self.stop_unseen = self.is_writable();
             true
         } else {
             false

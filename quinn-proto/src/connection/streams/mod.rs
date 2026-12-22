@@ -259,7 +259,10 @@ impl<'a> SendStream<'a> {
             .send
             .get_mut(&self.id)
             .map(get_or_insert_send(max_send_data))
-            .ok_or(WriteError::ClosedStream)?;
+            .ok_or_else(|| match self.state.stopped.get(&self.id) {
+                Some(&code) => WriteError::Stopped(code),
+                None => WriteError::ClosedStream,
+            })?;
 
         // XRAY-PATCH: a stream holding less than IDLE_STREAM_WRITE may write up to it past
         // the shared send window, so bulk streams holding it cannot delay a small reply,
@@ -315,7 +318,10 @@ impl<'a> SendStream<'a> {
             Some(Some(s)) => Ok(s.stop_reason),
             Some(None) => Ok(None),
             None if self.state.remote_unopened(self.id) => Ok(None),
-            None => Err(ClosedStream { _private: () }),
+            None => match self.state.stopped.get(&self.id) {
+                Some(&code) => Ok(Some(code)),
+                None => Err(ClosedStream { _private: () }),
+            },
         }
     }
 
@@ -332,7 +338,10 @@ impl<'a> SendStream<'a> {
             .send
             .get_mut(&self.id)
             .map(get_or_insert_send(max_send_data))
-            .ok_or(FinishError::ClosedStream)?;
+            .ok_or_else(|| match self.state.stopped.get(&self.id) {
+                Some(&code) => FinishError::Stopped(code),
+                None => FinishError::ClosedStream,
+            })?;
 
         let was_pending = stream.is_pending();
         stream.finish()?;
@@ -349,6 +358,7 @@ impl<'a> SendStream<'a> {
     /// - when applied to a receive stream
     pub fn reset(&mut self, error_code: VarInt) -> Result<(), ClosedStream> {
         self.state.materialize_remote(self.id);
+        self.state.forget_stop(self.id);
         let max_send_data = self.state.max_send_data(self.id);
         let stream = self
             .state
@@ -358,6 +368,7 @@ impl<'a> SendStream<'a> {
             .ok_or(ClosedStream { _private: () })?;
 
         if matches!(stream.state, SendState::ResetSent) {
+            stream.stop_unseen = false;
             // Redundant reset call
             return Err(ClosedStream { _private: () });
         }

@@ -1187,14 +1187,13 @@ fn stop_stream() {
     );
     assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream) if stream == s);
 
-    // XRAY-PATCH §2: reset at once and freed once acknowledged (upstream: `Stopped(ERROR)`).
     assert_matches!(
         pair.client_send(client_ch, s).write(b"foo"),
-        Err(WriteError::ClosedStream)
+        Err(WriteError::Stopped(ERROR))
     );
     assert_matches!(
         pair.client_send(client_ch, s).finish(),
-        Err(FinishError::ClosedStream)
+        Err(FinishError::Stopped(ERROR))
     );
 }
 
@@ -2780,7 +2779,7 @@ fn stop_opens_bidi() {
 
     assert_matches!(
         pair.server_send(server_ch, s).write(b"foo"),
-        Err(WriteError::ClosedStream)
+        Err(WriteError::Stopped(ERROR))
     );
     assert_matches!(
         pair.server_conn_mut(server_ch).poll(),
@@ -3085,10 +3084,9 @@ fn stop_before_finish() {
     pair.server_recv(server_ch, s).stop(ERROR).unwrap();
     pair.drive();
 
-    // XRAY-PATCH §2: reset at once and freed once acknowledged (upstream: `Stopped(ERROR)`).
     assert_matches!(
         pair.client_send(client_ch, s).finish(),
-        Err(FinishError::ClosedStream)
+        Err(FinishError::Stopped(ERROR))
     );
 }
 
