@@ -100,7 +100,8 @@ impl Assembler {
         }
     }
 
-    /// Copy fragmented chunk data to new chunks backed by a single buffer
+    /// Copy fragmented chunk data to new chunks, each backed by a buffer of its own: in a shared
+    /// one a single chunk that stays would hold the memory of all the others, uncounted.
     ///
     /// This makes sure we're not unnecessarily holding on to many larger allocations.
     /// We merge contiguous chunks in the process of doing so.
@@ -111,20 +112,19 @@ impl Assembler {
         let old = mem::replace(&mut self.data, new);
         let mut buffers = old.into_sorted_vec();
         self.buffered = 0;
-        let mut fragmented_buffered = 0;
         let mut offset = 0;
         for chunk in buffers.iter_mut().rev() {
             chunk.try_mark_defragment(offset);
             let size = chunk.bytes.len();
             offset = chunk.offset + size as u64;
             self.buffered += size;
-            if !chunk.defragmented || size < min_chunk_size {
-                fragmented_buffered += size;
-            }
         }
         self.allocated = self.buffered;
-        let mut buffer = BytesMut::with_capacity(fragmented_buffered);
-        let mut offset = 0;
+        // Contiguous chunks to be joined
+        let mut run = Vec::<Bytes>::new();
+        let mut run_len = 0;
+        let mut start = 0;
+        let mut end = 0;
         for chunk in buffers.into_iter().rev() {
             // bytes might be empty after try_mark_defragment
             if chunk.bytes.is_empty() {
@@ -135,19 +135,29 @@ impl Assembler {
                 continue;
             }
             // Overlap is resolved by try_mark_defragment
-            if chunk.offset != offset + (buffer.len() as u64) {
-                if !buffer.is_empty() {
-                    self.data
-                        .push(Buffer::new_defragmented(offset, buffer.split().freeze()));
-                }
-                offset = chunk.offset;
+            if chunk.offset != end || run_len >= MAX_JOINED {
+                self.push_joined(start, &mut run);
+                start = chunk.offset;
+                run_len = 0;
             }
-            buffer.extend_from_slice(&chunk.bytes);
+            end = chunk.offset + chunk.bytes.len() as u64;
+            run_len += chunk.bytes.len();
+            run.push(chunk.bytes);
         }
-        if !buffer.is_empty() {
-            self.data
-                .push(Buffer::new_defragmented(offset, buffer.split().freeze()));
+        self.push_joined(start, &mut run);
+    }
+
+    /// Push the contiguous chunks of `run`, which start at `offset`, as one
+    fn push_joined(&mut self, offset: u64, run: &mut Vec<Bytes>) {
+        if run.is_empty() {
+            return;
         }
+        let mut joined = BytesMut::with_capacity(run.iter().map(Bytes::len).sum());
+        for bytes in run.drain(..) {
+            joined.extend_from_slice(&bytes);
+        }
+        self.data
+            .push(Buffer::new_defragmented(offset, joined.freeze()));
     }
 
     // Note: If a packet contains many frames from the same stream, the estimated over-allocation
@@ -219,10 +229,14 @@ impl Assembler {
         // XRAY-PATCH §42: a compaction costs as much as there are chunks, so it waits for a
         // share of them to be new.
         let worthwhile = self.added >= self.data.len() / 8;
-        if over_allocation > threshold && worthwhile || self.data.len() > COMPACT_THRESHOLD {
+        let full = over_allocation > threshold && worthwhile || self.data.len() > COMPACT_THRESHOLD;
+        // A backlog of whole packets is joined early, a reader takes it in fewer chunks. Behind
+        // gaps there is nothing to join, so it waits until the count has doubled.
+        let crowded = self.data.len() > MERGE_THRESHOLD && self.added >= self.data.len() / 2;
+        if full || crowded {
             self.defragment();
             self.added = 0;
-            if self.data.len() > MAX_CHUNKS {
+            if full && self.data.len() > MAX_CHUNKS {
                 return Err(TooManyChunks);
             }
         }
@@ -369,15 +383,21 @@ const MAX_CHUNKS: usize = 16 * 1024;
 
 /// Minimum size of a defragmented chunk that is retained without coalescing.
 ///
-/// Chunks below this size will be copied on every compaction. 128 bytes balances
-/// being cheap to copy while reducing the overhead of many small buffer nodes.
-const MIN_RETAINED_CHUNK_SIZE: usize = 128;
+/// Chunks below this size will be copied on every compaction. Above the size of a packet, so
+/// that packets next to each other are joined, and what was joined is not copied again.
+const MIN_RETAINED_CHUNK_SIZE: usize = 4096;
 
 /// Chunk count past which `insert` compacts before deciding whether to reject
 ///
 /// Above `MAX_CHUNKS` so a flood of mergeable frames cannot force a defragmentation
 /// per frame.
 const COMPACT_THRESHOLD: usize = 2 * MAX_CHUNKS;
+
+/// The most bytes joined into one chunk, about: a reader that takes a part of it holds it all
+const MAX_JOINED: usize = 256 * 1024;
+
+/// Chunk count past which `insert` joins the chunks that have no gap between them
+const MERGE_THRESHOLD: usize = 2 * 1024;
 
 #[cfg(test)]
 mod test {
@@ -740,6 +760,63 @@ mod test {
             read += bytes.len();
         }
         assert!(read >= WINDOW);
+    }
+
+    #[test]
+    fn a_backlog_of_whole_packets_is_joined() {
+        // A reader that falls behind gets a few large chunks, not one per packet
+        const PACKET: usize = 1200;
+        let mut x = Assembler::new();
+        for i in 0..4096u64 {
+            x.insert(i * PACKET as u64, Bytes::from(vec![0; PACKET]), PACKET)
+                .unwrap();
+        }
+        assert!(x.data.len() <= MERGE_THRESHOLD, "{} chunks", x.data.len());
+        let longest = x.data.iter().map(|chunk| chunk.bytes.len()).max();
+        assert!(longest < Some(MAX_JOINED + PACKET), "{longest:?}");
+        let mut read = 0;
+        while let Some(chunk) = x.read(usize::MAX, true) {
+            assert_eq!(chunk.offset, read);
+            read += chunk.bytes.len() as u64;
+        }
+        assert_eq!(read, 4096 * PACKET as u64);
+    }
+
+    #[test]
+    fn a_joined_chunk_holds_no_memory_of_others() {
+        // Islands of small frames are joined at each compaction. One chunk of each time stays; were
+        // it to share its buffer with the rest, it would keep the memory of all of them.
+        let mut x = Assembler::new();
+        for i in 0..100u64 {
+            for half in 0..2 {
+                let offset = 1 + i * 10_000 + half * 2048;
+                x.insert(offset, Bytes::from(vec![0; 2048]), 2048).unwrap();
+            }
+        }
+        x.defragment();
+        assert_eq!(x.data.len(), 100);
+        for chunk in x.data {
+            // The only owner of an exact buffer gives it back without a copy
+            let Ok(bytes) = chunk.bytes.try_into_mut() else {
+                panic!("shares its buffer");
+            };
+            assert!(bytes.capacity() <= 4096, "holds {}", bytes.capacity());
+        }
+    }
+
+    #[test]
+    fn gaps_do_not_compact_every_packet() {
+        // Nothing can be joined across a gap, so the work must not repeat for each packet
+        const PACKET: usize = 1200;
+        let mut x = Assembler::new();
+        let mut compactions = 0;
+        for i in 0..14_000u64 {
+            x.insert(2 * i * PACKET as u64, Bytes::from(vec![0; PACKET]), PACKET)
+                .unwrap();
+            compactions += usize::from(x.added == 0);
+        }
+        assert!(compactions <= 4, "{compactions} compactions");
+        assert_eq!(x.data.len(), 14_000);
     }
 
     #[test]

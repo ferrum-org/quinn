@@ -854,9 +854,16 @@ congestion controller. 16384 spans hold a 32 MiB window with every other
 packet lost (quic-go allows 20000). A compaction for over-allocation now also
 waits until an eighth of the spans are new: its cost grows with their number,
 and tiny frames set one off every few packets. So up to 2048 spans may hold a
-whole packet each until the next one. Upstream issue: quinn-rs/quinn#2955. Test:
+whole packet each until the next one. Upstream issue: quinn-rs/quinn#2955.
+
+Packets with no gap between them are joined once there are more than 2048 spans
+(`MERGE_THRESHOLD`): the reader takes them as few chunks. A pass that finds
+little to join waits until the count has doubled. A joined chunk has a buffer
+of its own, of about 256 KiB at most (`MAX_JOINED`). Tests:
 `assembler::test::{every_other_packet_of_a_window_lost_is_not_rejected,
-tiny_frames_do_not_compact_a_full_buffer_every_few_packets}`.
+tiny_frames_do_not_compact_a_full_buffer_every_few_packets,
+a_backlog_of_whole_packets_is_joined, a_joined_chunk_holds_no_memory_of_others,
+gaps_do_not_compact_every_packet}`.
 
 ## 43. CONNECTION_CLOSE passes a full congestion window
 
@@ -870,10 +877,96 @@ anti-amplification limit still holds. Tests:
 `tests::connection_close_while_congestion_blocked` (upstream's) and
 `tests::lost_close_is_sent_again_past_a_full_window`.
 
+## 44. Discarded keys reset the PTO count
+
+`connection/mod.rs` (`discard_space`): RFC 9002 A.11 resets the PTO count when
+a packet number space is discarded, as neqo, quic-go and nginx do. quinn kept
+it until the server acknowledged a Handshake packet, so a client whose Initial
+had timed out waited two PTOs to resend a lost Finished. Tests:
+`tests::an_initial_timeout_does_not_slow_the_finished`.
+
+## 45. The loss timer is set again after a failed path validation
+
+`connection/mod.rs` (`on_path_validation_failed`): back on the old path the
+timer still belonged to the new one, so what had been lost before the move
+waited for something else to set it. Backport of upstream 31f7f12f, which is
+in `main` and not in 0.11.x. Test:
+`tests::a_failed_migration_does_not_stall_what_was_lost_before`.
+
+## 46. A migrated path starts without the old one's probe timeout
+
+`connection/mod.rs` (`migrate`): the old path's loss detection timer fired
+with nothing in flight on the new one, which failed a debug assertion; a
+release build woke once for nothing. A server whose anti-amplification budget
+has no room for a packet to the new address gets there every time. The timer is
+set again for the new path. Test:
+`tests::a_migrated_path_has_no_probe_timeout_of_the_old_one`.
+
+## 47. A client is heard from its new address at once
+
+`connection/mod.rs` (`local_address_changed`): the PING of an address change
+waited for the congestion window, still full of what the old address lost, so
+for a backed-off probe timeout. It goes as a probe, and the back-off starts
+over: one probe however often it is called before the next packet. The probe
+goes past the window, as every probe may (RFC 9002 section 7.5). Test:
+`tests::a_client_speaks_from_its_new_address_at_once`.
+
+## 48. What a client needs to know to leave a dead path
+
+`connection/stats.rs`, `connection/mod.rs` (`stats`, `on_packet_authenticated`,
+`on_ack_received`), `connection/packet_builder.rs`. A client that would move a
+silent connection to another socket asks `Connection::stats`:
+
+- `peer_disables_migration`: the peer sent `disable_active_migration`, which
+  forbids the move (RFC 9000 section 18.2);
+- `path.acked_packets`: packets the peer acknowledged, each once. Unlike a
+  received packet, one more says that what was sent arrives;
+- `last_rx`: when the last packet that authenticated came, what quinn's own
+  keep-alive counts from;
+- `unanswered_since`: when the first ack-eliciting packet was sent since a
+  packet was last newly acknowledged or keys were discarded, `None` with none
+  sent since.
+
+The times are ones quinn has at hand: no clock is read and nothing changes on
+the wire. Tests: `tests::stats_tell_that_the_peer_disables_migration`,
+`tests::acked_packets_count_what_arrived_not_what_came_back`,
+`tests::stats_tell_when_a_packet_came_and_since_when_none_is_acknowledged`,
+`tests::a_discarded_space_leaves_nothing_unanswered`.
+
+## 49. Probes after a move in silence leave the queued datagrams alone
+
+`connection/mod.rs` (`local_address_changed`, `poll_transmit`,
+`populate_packet`): patch 47 starts the probe timeout over at each new local
+address, and every probe is filled from the datagram queue, which nothing
+sends again. A client that changes its address because its peer is silent, with
+a full window, so spent everything a call had queued on a path that may be as
+dead as the one before. After such a move, until a packet is acknowledged, a
+probe carries a PING or retransmitted data and no DATAGRAM frame, and a packet
+is not started for datagrams alone; the first packet from the new address still
+takes what fits. A move with no probe timeout behind it changes nothing. Tests:
+`tests::probes_after_a_move_in_silence_keep_the_queued_datagrams`,
+`tests::a_probe_beside_queued_datagrams_is_never_empty`.
+
+## 50. A peer heard again after an outage is answered at once
+
+`connection/mod.rs` (`process_payload`): with the window full of what an outage
+lost, data that waits holds back even the ACK of what comes in, and the probe
+timeout has backed off by seconds, so a server that heard its client again
+stayed silent until that timeout. The first 1-RTT packet after two or more
+unanswered probe timeouts, if it acknowledges nothing new itself, now lets one
+probe go, which takes the ACK with it. The back-off stays, and there is no
+second such probe before something is acknowledged: a peer that is heard but
+does not hear gets one probe more. Not before the handshake is done: early
+data asks for no 1-RTT probe (RFC 9002 section 6.2.1). Tests:
+`tests::a_peer_heard_again_is_answered_at_once`,
+`tests::a_peer_heard_by_its_ack_gets_no_probe`,
+`tests::a_peer_that_does_not_hear_is_not_flooded_with_probes`,
+`tests::early_data_brings_no_probe_before_the_handshake_is_done`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (396 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (413 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

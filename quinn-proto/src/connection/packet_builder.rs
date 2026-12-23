@@ -270,6 +270,7 @@ impl PacketBuilder {
         if size != 0 {
             if ack_eliciting {
                 conn.spaces[space_id].time_of_last_ack_eliciting_packet = Some(now);
+                conn.stats.unanswered_since.get_or_insert(now); // XRAY-PATCH 48
                 if conn.permit_idle_reset {
                     conn.reset_idle_timeout(now, space_id);
                 }
