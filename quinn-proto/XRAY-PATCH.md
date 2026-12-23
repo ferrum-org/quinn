@@ -854,9 +854,16 @@ congestion controller. 16384 spans hold a 32 MiB window with every other
 packet lost (quic-go allows 20000). A compaction for over-allocation now also
 waits until an eighth of the spans are new: its cost grows with their number,
 and tiny frames set one off every few packets. So up to 2048 spans may hold a
-whole packet each until the next one. Upstream issue: quinn-rs/quinn#2955. Test:
+whole packet each until the next one. Upstream issue: quinn-rs/quinn#2955.
+
+Packets with no gap between them are joined once there are more than 2048 spans
+(`MERGE_THRESHOLD`): the reader takes them as few chunks. A pass that finds
+little to join waits until the count has doubled. A joined chunk has a buffer
+of its own, of about 256 KiB at most (`MAX_JOINED`). Tests:
 `assembler::test::{every_other_packet_of_a_window_lost_is_not_rejected,
-tiny_frames_do_not_compact_a_full_buffer_every_few_packets}`.
+tiny_frames_do_not_compact_a_full_buffer_every_few_packets,
+a_backlog_of_whole_packets_is_joined, a_joined_chunk_holds_no_memory_of_others,
+gaps_do_not_compact_every_packet}`.
 
 ## 43. CONNECTION_CLOSE passes a full congestion window
 
@@ -959,7 +966,7 @@ data asks for no 1-RTT probe (RFC 9002 section 6.2.1). Tests:
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (410 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (413 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),
