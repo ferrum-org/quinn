@@ -52,7 +52,7 @@ mod chrome_initial;
 mod datagrams;
 
 use datagrams::DatagramState;
-pub use datagrams::{Datagrams, SendDatagramError};
+pub use datagrams::{Datagrams, SendDatagramError, with_datagram_priority, with_datagram_room};
 
 mod mtud;
 mod neqo_ecn;
@@ -70,6 +70,9 @@ pub use paths::RttEstimator;
 use paths::{PathData, PathResponses};
 
 pub(crate) mod qlog;
+
+mod reordering;
+use reordering::Reordering;
 
 mod send_buffer;
 
@@ -182,10 +185,19 @@ pub struct Connection {
     spin_enabled: bool,
     /// XRAY-PATCH 28: the spin bit is always 0 when not in use (nginx, quic-go)
     spin_zero: bool,
+    /// XRAY-PATCH 50: a peer heard while probe timeouts ran has been sent its probe, and nothing
+    /// has been acknowledged since.
+    probed_when_heard: bool,
+    /// XRAY-PATCH 49: moved to a new local address with the peer silent, and not heard since.
+    moved_in_silence: bool,
+    /// XRAY-PATCH 49: the next packet is a probe that takes no DATAGRAM frames.
+    bare_probe: bool,
     /// Outgoing spin bit state
     spin: bool,
     /// Packet number spaces: initial, handshake, 1-RTT
     spaces: [PacketSpace; 3],
+    /// XRAY-PATCH 52: reordering seen in the 1-RTT space
+    reordering: Reordering,
     /// Highest usable packet number space
     highest_space: SpaceId,
     /// 1-RTT keys used prior to a key update
@@ -346,6 +358,10 @@ impl Connection {
                 && rng.random_ratio(7, 8)
                 && side.is_client()
                 && config.client_shape == crate::ClientShape::Quinn,
+            probed_when_heard: false,
+            moved_in_silence: false,
+            bare_probe: false,
+            reordering: Reordering::default(),
             spin_zero: side.is_server()
                 || matches!(
                     config.client_shape,
@@ -632,6 +648,14 @@ impl Connection {
             let pn = self.packet_number_filter.peek(&self.spaces[SpaceId::Data]);
             let frame_space_1rtt =
                 segment_size.saturating_sub(self.predict_1rtt_overhead(Some(pn)));
+
+            // XRAY-PATCH 49: the probes after a move in silence leave the queued datagrams alone:
+            // nothing sends one again, and the path is likely as dead. The first packet
+            // from the new address takes what fits.
+            self.bare_probe = self.moved_in_silence
+                && self.pto_count > 0
+                && space_id == SpaceId::Data
+                && self.spaces[space_id].loss_probes > 0;
 
             // Is there data or a close message to send in this space?
             let can_send = self.space_can_send(space_id, frame_space_1rtt);
@@ -1439,6 +1463,8 @@ impl Connection {
                     debug!("path validation failed");
                     if let Some((_, prev)) = self.prev_path.take() {
                         self.path = prev;
+                        // XRAY-PATCH 45 (upstream 31f7f12f)
+                        self.set_loss_detection_timer(now);
                     }
                     self.path.challenge = None;
                     self.path.challenge_pending = false;
@@ -1508,6 +1534,7 @@ impl Connection {
         stats.path.min_rtt = self.path.rtt.min();
         stats.path.cwnd = self.path.congestion.window();
         stats.path.current_mtu = self.path.mtud.current_mtu();
+        stats.peer_disables_migration = self.peer_params.disable_active_migration;
 
         stats
     }
@@ -1702,6 +1729,8 @@ impl Connection {
         if ack.largest >= self.spaces[space].next_packet_number {
             return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
         }
+        // XRAY-PATCH 52
+        let prior_largest = self.spaces[space].largest_acked_packet;
         let new_largest = {
             let space = &mut self.spaces[space];
             if space.largest_acked_packet.is_none_or(|pn| ack.largest > pn) {
@@ -1727,9 +1756,31 @@ impl Connection {
             }
         }
 
+        // XRAY-PATCH 52: before the return, an ACK may name nothing but
+        // packets already declared lost.
+        if let (SpaceId::Data, Some(largest)) = (space, prior_largest) {
+            let threshold = self.config.packet_threshold.into();
+            let late = self
+                .reordering
+                .on_late_acks(now, ack.iter(), largest, threshold);
+            self.stats.path.spurious_lost_packets += late;
+            self.stats.path.acked_packets += late; // XRAY-PATCH 48
+            if late > 0 {
+                self.stats.unanswered_since = None; // XRAY-PATCH 48
+            }
+            if let Some(oldest) = newly_acked.min() {
+                self.reordering.on_acked(now, oldest, largest, threshold);
+            }
+        }
+
         if newly_acked.is_empty() {
             return Ok(());
         }
+
+        // XRAY-PATCH 55: before the ACK is taken in, it may be the last of a whole window.
+        self.path
+            .congestion
+            .on_stream_data(self.streams.has_unacked_data());
 
         let mut ack_eliciting_acked = false;
         let mut ect0_acked = 0;
@@ -1737,6 +1788,8 @@ impl Connection {
         self.congestion_acked.clear();
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
+                self.stats.path.acked_packets += 1; // XRAY-PATCH 48
+                self.stats.unanswered_since = None; // XRAY-PATCH 48
                 ect0_acked += usize::from(info.ect0);
                 if space == SpaceId::Data
                     && info.ack_eliciting
@@ -1817,6 +1870,8 @@ impl Connection {
         if self.peer_completed_address_validation() {
             self.pto_count = 0;
         }
+        self.moved_in_silence = false; // XRAY-PATCH 49
+        self.probed_when_heard = false; // XRAY-PATCH 50
 
         // Explicit congestion notification
         if let Some(neqo) = &mut self.path.neqo_ecn {
@@ -1968,7 +2023,14 @@ impl Connection {
         let loss_delay = cmp::max(rtt.mul_f32(self.config.time_threshold), TIMER_GRANULARITY);
 
         let largest_acked_packet = self.spaces[pn_space].largest_acked_packet.unwrap();
-        let packet_threshold = self.config.packet_threshold as u64;
+        // XRAY-PATCH 52: the time threshold alone on a path that reorders.
+        let time_only = pn_space == SpaceId::Data
+            && self.config.reordering_tolerance
+            && self.reordering.tolerated(now);
+        let packet_threshold = match time_only {
+            true => u64::MAX,
+            false => self.config.packet_threshold.into(),
+        };
         let mut size_of_lost_packets = 0u64;
         let mut ect0_lost = 0;
 
@@ -1995,7 +2057,7 @@ impl Connection {
             // However, we avoid this subtraction as it can panic and there's no
             // saturating equivalent of this substraction operation with a Duration.
             let packet_too_old = now.saturating_duration_since(info.time_sent) >= loss_delay;
-            if packet_too_old || largest_acked_packet >= packet + packet_threshold {
+            if packet_too_old || largest_acked_packet >= packet.saturating_add(packet_threshold) {
                 if Some(packet) == in_flight_mtu_probe {
                     // Lost MTU probes are not included in `lost_packets`, because they should not
                     // trigger a congestion control response
@@ -2030,6 +2092,11 @@ impl Connection {
                         .map_or(next_loss_time, |x| cmp::min(x, next_loss_time)),
                 );
                 persistent_congestion_start = None;
+                // XRAY-PATCH 52: the later ones were sent later. A window of
+                // them may wait here, and must not be walked for every ACK.
+                if time_only {
+                    break;
+                }
             }
 
             prev_packet = Some(packet);
@@ -2049,6 +2116,9 @@ impl Connection {
             for &packet in &lost_packets {
                 let info = self.spaces[pn_space].take(packet).unwrap(); // safe: lost_packets is populated just above
                 ect0_lost += usize::from(info.ect0);
+                if pn_space == SpaceId::Data {
+                    self.reordering.on_lost(now, packet); // XRAY-PATCH 52
+                }
                 self.config.qlog_sink.emit_packet_lost(
                     packet,
                     &info,
@@ -2231,6 +2301,7 @@ impl Connection {
         is_1rtt: bool,
     ) {
         self.total_authed_packets += 1;
+        self.stats.last_rx = Some(now); // XRAY-PATCH 48
         self.reset_keep_alive(now);
         self.reset_idle_timeout(now, space_id);
         self.permit_idle_reset = true;
@@ -2539,6 +2610,9 @@ impl Connection {
         for packet in sent_packets.into_values() {
             self.remove_in_flight(&packet);
         }
+        // XRAY-PATCH 44: RFC 9002 A.11, and neqo, quic-go and nginx: new keys are progress
+        self.pto_count = 0;
+        self.stats.unanswered_since = None; // XRAY-PATCH 48: nobody will acknowledge these
         self.set_loss_detection_timer(now)
     }
 
@@ -3391,6 +3465,19 @@ impl Connection {
         }
 
         let space = &mut self.spaces[SpaceId::Data];
+        // XRAY-PATCH 50: the peer is heard again, and its packet acknowledged nothing new. What was
+        // lost before still fills the congestion window, which holds back even an ACK that data
+        // waits beside, and the probe timeout has backed off by seconds: one probe goes now. One
+        // until something is acknowledged: a peer that is heard may still not hear, and the backoff
+        // stays.
+        if self.highest_space == SpaceId::Data
+            && !self.state.is_handshake()
+            && self.pto_count > 1
+            && !self.probed_when_heard
+        {
+            self.probed_when_heard = true;
+            space.loss_probes = space.loss_probes.max(1);
+        }
         if space
             .pending_acks
             .packet_received(now, number, ack_eliciting, &space.dedup)
@@ -3476,12 +3563,23 @@ impl Connection {
             Timer::PathValidation,
             now + 3 * cmp::max(self.pto(SpaceId::Data), prev_pto),
         );
+        // XRAY-PATCH 46: nothing is in flight on the new path. The old path's probe timeout would
+        // count one in the Initial space, which a server past the handshake never sends in again.
+        self.set_loss_detection_timer(now);
     }
 
     /// Handle a change in the local address, i.e. an active migration
     pub fn local_address_changed(&mut self) {
         self.update_rem_cid();
         self.ping();
+        // XRAY-PATCH 47: the PING goes now. What the address before lost still fills the
+        // congestion window, and the probe timeout had backed off by seconds.
+        if self.highest_space == SpaceId::Data {
+            self.moved_in_silence |= self.pto_count > 0; // XRAY-PATCH 49
+            self.pto_count = 0;
+            let probes = &mut self.spaces[SpaceId::Data].loss_probes;
+            *probes = (*probes).max(1);
+        }
     }
 
     /// Switch to a previously unused remote connection ID, if possible
@@ -3810,7 +3908,10 @@ impl Connection {
 
         // DATAGRAM
         let mut sent_datagrams = false;
-        while buf.len() + Datagram::SIZE_BOUND < max_size && space_id == SpaceId::Data {
+        while buf.len() + Datagram::SIZE_BOUND < max_size
+            && space_id == SpaceId::Data
+            && !self.bare_probe
+        {
             match self.datagrams.write(buf, max_size) {
                 true => {
                     sent_datagrams = true;
@@ -4196,7 +4297,7 @@ impl Connection {
                 .as_ref()
                 .is_some_and(|(_, x)| x.challenge_pending)
             || !self.path_responses.is_empty()
-            || self.datagrams.outgoing.can_send_1rtt(max_size)
+            || (!self.bare_probe && self.datagrams.outgoing.can_send_1rtt(max_size))
     }
 
     /// Update counters to account for a packet becoming acknowledged, lost, or abandoned

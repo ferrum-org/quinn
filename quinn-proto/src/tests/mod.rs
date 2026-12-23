@@ -1920,6 +1920,114 @@ fn stream_data_blocked() {
     assert_eq!(stats.frame_tx.data_blocked, 0);
 }
 
+/// XRAY-PATCH 55: counts the ACKs with stream data left, and those without.
+#[derive(Clone, Default)]
+struct StreamData(Arc<[std::sync::atomic::AtomicU32; 2]>);
+
+impl StreamData {
+    /// Since the last call.
+    fn take(&self) -> [u32; 2] {
+        [0, 1].map(|i| self.0[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl crate::congestion::ControllerFactory for StreamData {
+    fn build(self: Arc<Self>, _: Instant, _: u16) -> Box<dyn crate::congestion::Controller> {
+        Box::new((*self).clone())
+    }
+}
+
+impl crate::congestion::Controller for StreamData {
+    fn on_stream_data(&mut self, unacked: bool) {
+        self.0[usize::from(!unacked)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn on_congestion_event(&mut self, _: Instant, _: Instant, _: bool, _: u64) {}
+    fn on_mtu_update(&mut self, _: u16) {}
+    fn window(&self) -> u64 {
+        1 << 14
+    }
+    fn clone_box(&self) -> Box<dyn crate::congestion::Controller> {
+        Box::new(self.clone())
+    }
+    fn initial_window(&self) -> u64 {
+        1 << 14
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+
+/// XRAY-PATCH 55: datagrams alone are no stream data, a download's are until the last ACK.
+#[test]
+fn a_controller_hears_of_stream_data() {
+    let _guard = subscribe();
+    let heard = StreamData::default();
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(heard.clone()));
+    let mut client = client_config();
+    client.transport_config(Arc::new(transport));
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect_with(client);
+    pair.drive();
+    heard.take();
+
+    for _ in 0..20 {
+        pair.client_datagrams(client_ch)
+            .send(Bytes::from_static(&[0; 1000]), true)
+            .unwrap();
+    }
+    pair.drive();
+    let [with, without] = heard.take();
+    assert!(with == 0 && without > 0, "{with} {without}");
+
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(&[0; 200_000]).unwrap();
+    pair.drive();
+    let [with, _] = heard.take();
+    assert!(with > 0);
+
+    // Its last byte is acknowledged: datagrams alone again.
+    pair.client_datagrams(client_ch)
+        .send(Bytes::from_static(&[0; 1000]), true)
+        .unwrap();
+    pair.drive();
+    let [with, without] = heard.take();
+    assert!(with == 0 && without > 0, "{with} {without}");
+}
+
+/// XRAY-PATCH 55: so has a download that waits for the receiver's window, with
+/// the ACK of its last byte too.
+#[test]
+fn a_download_held_up_by_the_window_has_stream_data() {
+    let _guard = subscribe();
+    let server = ServerConfig {
+        transport: Arc::new(TransportConfig {
+            stream_receive_window: 20_000u32.into(),
+            ..TransportConfig::default()
+        }),
+        ..server_config()
+    };
+    let heard = StreamData::default();
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(heard.clone()));
+    let mut client = client_config();
+    client.transport_config(Arc::new(transport));
+    let mut pair = Pair::new(Default::default(), server);
+    let (client_ch, _) = pair.connect_with(client);
+    pair.drive();
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let written = pair.client_send(client_ch, s).write(&[0; 200_000]);
+    assert_eq!(written, Ok(20_000));
+    assert_matches!(
+        pair.client_send(client_ch, s).write(&[0]),
+        Err(WriteError::Blocked)
+    );
+    heard.take();
+    pair.drive();
+    let [with, without] = heard.take();
+    assert!(with > 0 && without == 0, "{with} {without}");
+}
+
 #[test]
 fn data_blocked_not_sent_under_limit() {
     let _guard = subscribe();
@@ -6418,4 +6526,739 @@ fn packet_ending_just_past_a_boundary_ends_the_gso_batch() {
             assert!(sizes.1 < rest as u64 + 7 * 40, "prefix {prefix}: {sizes:?}");
         }
     }
+}
+
+/// XRAY-PATCH 44: how long after a client's lost Finished flight the server has it, on a path
+/// whose first round trip was slower than the Initial's timeout.
+fn lost_finished_flight(shape: ClientShape) -> Duration {
+    let _guard = subscribe();
+    let mut pair = firefox_pair(server_config());
+    pair.latency = Duration::from_millis(155);
+    let mut transport = TransportConfig::default();
+    transport
+        .client_shape(shape)
+        .initial_rtt(Duration::from_millis(150))
+        .mtu_discovery_config(None);
+    let mut config = client_config();
+    config.transport_config(Arc::new(transport));
+    let begin = pair.time;
+    let client_ch = pair.begin_connect(config);
+    while pair.client_conn_mut(client_ch).is_handshaking() {
+        assert!(pair.step(), "no handshake");
+    }
+    let server_ch = pair.server.assert_accept();
+    assert!(pair.server_conn_mut(server_ch).is_handshaking());
+    let lost = pair.time;
+    assert!(lost - begin >= Duration::from_millis(310));
+    pair.server.inbound.clear();
+    while pair.server_conn_mut(server_ch).is_handshaking() {
+        assert!(pair.step(), "the Finished never came");
+    }
+    pair.time - lost
+}
+
+/// XRAY-PATCH 44: the Initial's timeout does not double the wait for the Handshake space: neqo,
+/// quic-go and nginx reset the PTO count when they discard a space (RFC 9002 A.11).
+#[test]
+fn an_initial_timeout_does_not_slow_the_finished() {
+    // One PTO after a sample of 310 ms (310 + 4 x 155), then a round trip
+    let most = Duration::from_millis(930 + 310 + 10);
+    for shape in [
+        ClientShape::Firefox,
+        ClientShape::QuicGo,
+        ClientShape::Quinn,
+    ] {
+        let took = lost_finished_flight(shape);
+        assert!(took <= most, "{shape:?}: {took:?}");
+    }
+}
+
+/// XRAY-PATCH 45: the server tries an address that does not answer the challenge. An ACK from
+/// there stops its loss timer: it may send no more. Back at the address before, it sends what was
+/// lost on the way there again by itself: the client has nothing to say.
+#[test]
+fn a_failed_migration_does_not_stall_what_was_lost_before() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    for part in [b"one", b"two"] {
+        pair.server_send(server_ch, s).write(part).unwrap();
+        pair.drive_server();
+    }
+    // The second is lost; the first comes after the client has moved.
+    assert_eq!(pair.client.inbound.len(), 2);
+    pair.client.inbound.pop_back();
+    let first = pair.client.inbound.pop_back().unwrap();
+
+    let home = pair.client.addr;
+    pair.client
+        .addr
+        .set_ip(Ipv4Addr::new(127, 0, 0, 2).to_ipv6_mapped().into());
+    let elsewhere = pair.client.addr;
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    pair.drive_server();
+    let remote = |pair: &mut Pair| pair.server_conn_mut(server_ch).remote_address();
+    assert_eq!(remote(&mut pair), elsewhere);
+    pair.client.inbound.clear();
+    pair.client.inbound.push_back(first);
+    pair.drive_client();
+    while pair.server.inbound.is_empty() {
+        pair.time = pair.client.next_wakeup().expect("a delayed ACK");
+        pair.drive_client();
+    }
+    while remote(&mut pair) == elsewhere {
+        pair.drive_server();
+        pair.client.inbound.clear();
+        if remote(&mut pair) == elsewhere {
+            pair.time = pair.server.next_wakeup().expect("path validation");
+        }
+    }
+    pair.client.addr = home;
+
+    // Only the server's own timers from here on.
+    let deadline = pair.time + Duration::from_secs(5);
+    while pair.client.inbound.is_empty() {
+        let wakeup = pair.server.next_wakeup().filter(|&at| at < deadline);
+        pair.time = wakeup.expect("the server fell silent");
+        pair.drive_server();
+    }
+    pair.drive();
+    let mut recv = pair.client_recv(client_ch, s);
+    let mut chunks = recv.read(true).unwrap();
+    let mut got = Vec::new();
+    while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+        got.extend_from_slice(&chunk.bytes);
+    }
+    let _ = chunks.finalize();
+    assert_eq!(got, b"onetwo");
+}
+
+/// XRAY-PATCH 46: a server shaped like nginx may send nothing to its client's new address yet
+/// (three times a short datagram is no room for a packet), and what is in flight went to the
+/// old one: the old probe timeout must not fire for it.
+#[test]
+fn a_migrated_path_has_no_probe_timeout_of_the_old_one() {
+    let _guard = subscribe();
+    let mut cfg = server_config();
+    let mut transport = TransportConfig::default();
+    transport.server_shape(ServerShape::Nginx);
+    cfg.transport = Arc::new(transport);
+    let mut pair = Pair::new(Default::default(), cfg);
+    pair.latency = Duration::from_millis(50);
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    pair.server_send(server_ch, s).write(&[7; 5000]).unwrap();
+    pair.drive_server();
+    pair.client.inbound.clear();
+
+    pair.client
+        .addr
+        .set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    pair.time += pair.latency;
+    pair.drive_server();
+    assert_eq!(
+        pair.server_conn_mut(server_ch).remote_address(),
+        pair.client.addr
+    );
+    assert!(pair.client.inbound.is_empty(), "no room for a packet yet");
+    // Past its delayed ACK the server has nothing to wake up for until the path validation gives
+    // up (three PTOs of 100 ms and more). The old path's timeout came one PTO after the data.
+    let moved = pair.time;
+    let deadline = moved + Duration::from_secs(1);
+    while let Some(at) = pair.server.next_wakeup().filter(|&at| at < deadline) {
+        let after = (at - moved).as_millis();
+        assert!(!(26..300).contains(&after), "woke up after {after} ms");
+        pair.time = at;
+        pair.drive_server();
+    }
+
+    pair.drive();
+    let mut recv = pair.client_recv(client_ch, s);
+    let mut chunks = recv.read(true).unwrap();
+    let mut got = 0;
+    while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+        got += chunk.bytes.len();
+    }
+    let _ = chunks.finalize();
+    assert_eq!(got, 5000);
+}
+
+/// XRAY-PATCH 47: a client that lost a window of data with its old address is heard from the
+/// new one at once, not when its backed-off probe timeout fires.
+#[test]
+fn a_client_speaks_from_its_new_address_at_once() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s)
+        .write(&vec![1; 500_000])
+        .unwrap();
+    let start = pair.time;
+    while pair.time < start + Duration::from_secs(3) {
+        pair.drive_client();
+        pair.server.inbound.clear();
+        pair.time = pair.client.next_wakeup().expect("a probe timeout");
+    }
+    pair.drive_client();
+    pair.server.inbound.clear();
+
+    pair.client
+        .addr
+        .set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
+    pair.client_conn_mut(client_ch).local_address_changed();
+    pair.drive_client();
+    assert!(!pair.server.inbound.is_empty(), "a packet leaves now");
+    pair.drive();
+    assert_eq!(
+        pair.server_conn_mut(server_ch).remote_address(),
+        pair.client.addr
+    );
+}
+
+/// XRAY-PATCH 48
+#[test]
+fn stats_tell_that_the_peer_disables_migration() {
+    let _guard = subscribe();
+    for migration in [true, false] {
+        let mut server = server_config();
+        server.migration(migration);
+        let mut pair = Pair::new(Default::default(), server);
+        let (client_ch, _) = pair.connect();
+        let stats = pair.client_conn_mut(client_ch).stats();
+        assert_eq!(stats.peer_disables_migration, !migration);
+    }
+}
+
+/// XRAY-PATCH 48
+#[test]
+fn acked_packets_count_what_arrived_not_what_came_back() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    let stats = |pair: &mut Pair| pair.client_conn_mut(client_ch).stats();
+    let before = stats(&mut pair);
+    assert!(before.path.acked_packets > 0);
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive();
+    let after = stats(&mut pair);
+    assert!(after.path.acked_packets > before.path.acked_packets);
+
+    // The way to the server alone is gone: its packets arrive, and none acknowledges anything new
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    pair.server.inbound.clear();
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive_server();
+    pair.drive_client();
+    pair.server.inbound.clear();
+    let deaf = stats(&mut pair);
+    assert!(deaf.udp_rx.datagrams > after.udp_rx.datagrams);
+    assert_eq!(deaf.path.acked_packets, after.path.acked_packets);
+}
+
+/// XRAY-PATCH 48: a client's Finished is never acknowledged, HANDSHAKE_DONE comes instead: what
+/// is sent much later does not count as unanswered since then.
+#[test]
+fn a_discarded_space_leaves_nothing_unanswered() {
+    let _guard = subscribe();
+    let mut endpoint = EndpointConfig::default();
+    // No NEW_CONNECTION_ID frames, whose acknowledgement hides it
+    endpoint.cid_generator(|| Box::new(RandomConnectionIdGenerator::new(0)));
+    let mut pair = Pair::new(Arc::new(endpoint), server_config());
+    let mut transport = TransportConfig::default();
+    transport.mtu_discovery_config(None);
+    let mut client = client_config();
+    client.transport_config(Arc::new(transport));
+    let (client_ch, _) = pair.connect_with(client);
+    pair.drive();
+    let since = |pair: &mut Pair| pair.client_conn_mut(client_ch).stats().unanswered_since;
+    assert_eq!(since(&mut pair), None);
+    pair.time += Duration::from_secs(8);
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    assert_eq!(since(&mut pair), Some(pair.time));
+}
+
+/// XRAY-PATCH 48
+#[test]
+fn stats_tell_when_a_packet_came_and_since_when_none_is_acknowledged() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    let stats = |pair: &mut Pair| {
+        let stats = pair.client_conn_mut(client_ch).stats();
+        (stats.last_rx.unwrap(), stats.unanswered_since)
+    };
+    // Every packet of the handshake is acknowledged
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive();
+    let (came, since) = stats(&mut pair);
+    assert_eq!(since, None);
+
+    // Sent: waits from the first of two, and nothing came
+    pair.time += Duration::from_secs(1);
+    let sent = pair.time;
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    pair.server.inbound.clear();
+    assert_eq!(stats(&mut pair), (came, Some(sent)));
+    pair.time += Duration::from_millis(1);
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    pair.server.inbound.clear();
+    assert_eq!(stats(&mut pair), (came, Some(sent)));
+
+    // A packet that acknowledges nothing new came: still unanswered
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive_server();
+    pair.drive_client();
+    pair.server.inbound.clear();
+    let (heard, since) = stats(&mut pair);
+    assert!(heard >= sent && since == Some(sent));
+
+    // The probe that follows is acknowledged
+    pair.drive();
+    let (answered, since) = stats(&mut pair);
+    assert!(answered > heard && since.is_none());
+
+    // What does not authenticate is no packet of the peer's
+    pair.time += Duration::from_secs(1);
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive_server();
+    for packet in &mut pair.client.inbound {
+        *packet.2.last_mut().unwrap() ^= 1;
+    }
+    let before = pair.client_conn_mut(client_ch).stats().udp_rx.datagrams;
+    pair.drive_client();
+    assert!(pair.client_conn_mut(client_ch).stats().udp_rx.datagrams > before);
+    assert_eq!(stats(&mut pair).0, answered);
+}
+
+/// XRAY-PATCH 49: a client that moved because its peer is silent spends its queued datagrams on
+/// one packet, not on every probe that goes unanswered, and sends the rest once it is heard.
+#[test]
+fn probes_after_a_move_in_silence_keep_the_queued_datagrams() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s)
+        .write(&vec![1; 500_000])
+        .unwrap();
+    let start = pair.time;
+    let lose_for = |pair: &mut Pair, secs| {
+        while pair.time < start + Duration::from_secs(secs) {
+            pair.drive_client();
+            pair.server.inbound.clear();
+            pair.time = pair.client.next_wakeup().expect("a probe timeout");
+        }
+    };
+    lose_for(&mut pair, 2);
+    // The timeout due now, before the move.
+    pair.drive_client();
+    pair.server.inbound.clear();
+    const QUEUED: u64 = 50;
+    for _ in 0..QUEUED {
+        let voice = Bytes::from_static(&[7; 160]);
+        pair.client_datagrams(client_ch).send(voice, false).unwrap();
+    }
+    let sent = |pair: &mut Pair| pair.client_conn_mut(client_ch).stats().frame_tx.datagram;
+    let before = sent(&mut pair);
+    let probes = pair.client_conn_mut(client_ch).stats().udp_tx.datagrams;
+    pair.client
+        .addr
+        .set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
+    pair.client_conn_mut(client_ch).local_address_changed();
+    pair.drive_client();
+    pair.server.inbound.clear();
+    let first = sent(&mut pair) - before;
+    assert!((1..10).contains(&first), "{first}");
+    lose_for(&mut pair, 6);
+    assert!(pair.client_conn_mut(client_ch).stats().udp_tx.datagrams > probes + 4);
+    assert_eq!(sent(&mut pair) - before, first);
+
+    pair.drive();
+    assert_eq!(sent(&mut pair) - before, QUEUED);
+    let mut got = 0;
+    while pair.server_datagrams(server_ch).recv().is_some() {
+        got += 1;
+    }
+    assert_eq!(got, QUEUED - first);
+}
+
+/// XRAY-PATCH 49: where nothing but datagrams waits behind a probe, no packet without a frame
+/// that asks for an acknowledgment follows it in the same batch.
+#[test]
+fn a_probe_beside_queued_datagrams_is_never_empty() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect();
+    pair.drive();
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(&[1; 10_000]).unwrap();
+    let start = pair.time;
+    while pair.time < start + Duration::from_secs(2) {
+        pair.drive_client();
+        pair.server.inbound.clear();
+        pair.time = pair.client.next_wakeup().expect("a probe timeout");
+    }
+    pair.client_conn_mut(client_ch).local_address_changed();
+    pair.drive_client();
+    // More than the congestion window, then stream data and small datagrams.
+    for _ in 0..500 {
+        let bulk = Bytes::from_static(&[7; 1000]);
+        pair.client_datagrams(client_ch).send(bulk, false).unwrap();
+        pair.drive_client();
+    }
+    pair.client_send(client_ch, s).write(&[2; 1000]).unwrap();
+    for _ in 0..5 {
+        let voice = Bytes::from_static(&[7; 60]);
+        pair.client_datagrams(client_ch).send(voice, false).unwrap();
+    }
+    for _ in 0..6 {
+        pair.server.inbound.clear();
+        pair.time = pair.client.next_wakeup().expect("a probe timeout");
+        let before = pair.client_conn_mut(client_ch).stats();
+        pair.drive_client();
+        let after = pair.client_conn_mut(client_ch).stats();
+        assert_eq!(after.frame_tx.datagram, before.frame_tx.datagram);
+        // A peer that knows it is asked for an immediate ACK by each probe.
+        assert_eq!(
+            after.frame_tx.immediate_ack - before.frame_tx.immediate_ack,
+            after.udp_tx.datagrams - before.udp_tx.datagrams
+        );
+    }
+}
+
+/// XRAY-PATCH 50: a server with a full window and a backed-off probe timeout answers the first
+/// packet it hears after an outage at once; one packet brings one probe.
+#[test]
+fn a_peer_heard_again_is_answered_at_once() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    pair.server_send(server_ch, s)
+        .write(&vec![1; 500_000])
+        .unwrap();
+    let start = pair.time;
+    while pair.time < start + Duration::from_secs(4) {
+        pair.drive_server();
+        pair.client.inbound.clear();
+        pair.time = pair.server.next_wakeup().expect("a probe timeout");
+    }
+    pair.drive_server();
+    pair.client.inbound.clear();
+    let acked = pair.server_conn_mut(server_ch).stats().path.acked_packets;
+
+    // Well before the server's next timeout.
+    pair.client_conn_mut(client_ch).ping();
+    let sent = pair.server_conn_mut(server_ch).stats().udp_tx.datagrams;
+    pair.drive_client();
+    pair.time += pair.latency;
+    pair.drive_server();
+    let answer = pair.server_conn_mut(server_ch).stats().udp_tx.datagrams - sent;
+    assert_eq!(answer, 1);
+    pair.drive();
+    assert!(pair.server_conn_mut(server_ch).stats().path.acked_packets > acked);
+}
+
+/// XRAY-PATCH 50: early data brings no 1-RTT probe from a server whose handshake is not answered
+/// (RFC 9002 6.2.1)
+#[test]
+fn early_data_brings_no_probe_before_the_handshake_is_done() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let config = client_config();
+    let client_ch = pair.begin_connect(config.clone());
+    pair.drive();
+    pair.server.assert_accept();
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(0), [][..].into());
+    pair.drive();
+
+    pair.client
+        .addr
+        .set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
+    let client_ch = pair.begin_connect(config);
+    assert!(pair.client_conn_mut(client_ch).has_0rtt());
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(b"early").unwrap();
+    pair.drive_client();
+    pair.time += pair.latency;
+    pair.drive_server();
+    let server_ch = pair.server.assert_accept();
+    // All the server sends is lost, through two of its timeouts and more.
+    let start = pair.time;
+    while pair.time < start + Duration::from_secs(2) {
+        pair.client.inbound.clear();
+        pair.time = pair.server.next_wakeup().expect("a probe timeout");
+        pair.drive_server();
+    }
+    pair.client.inbound.clear();
+
+    let asked = |pair: &mut Pair| {
+        let sent = pair.server_conn_mut(server_ch).stats().frame_tx;
+        sent.ping + sent.immediate_ack
+    };
+    let (before, heard) = (
+        asked(&mut pair),
+        pair.server_conn_mut(server_ch).stats().udp_rx.datagrams,
+    );
+    pair.client_send(client_ch, s).write(b" data").unwrap();
+    pair.drive_client();
+    pair.time += pair.latency;
+    pair.drive_server();
+    assert!(pair.server_conn_mut(server_ch).stats().udp_rx.datagrams > heard);
+    assert_eq!(asked(&mut pair), before);
+}
+
+/// XRAY-PATCH 50: the ACK that ends an outage answers by itself: no probe past the window and the
+/// pacer follows it.
+#[test]
+fn a_peer_heard_by_its_ack_gets_no_probe() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect();
+    pair.drive();
+    pair.client_conn_mut(client_ch).ping();
+    let stats = |pair: &mut Pair| pair.client_conn_mut(client_ch).stats();
+    let before = stats(&mut pair).path.sent_packets;
+    // The PING and the probes of the first timeout are lost, those of the second arrive.
+    loop {
+        pair.drive_client();
+        if stats(&mut pair).path.sent_packets - before > 3 {
+            break;
+        }
+        pair.server.inbound.clear();
+        pair.time = pair.client.next_wakeup().expect("a probe timeout");
+    }
+    let outage = stats(&mut pair);
+    pair.drive();
+    let after = stats(&mut pair);
+    assert!(after.path.acked_packets > outage.path.acked_packets);
+    assert_eq!(after.frame_tx.ping, outage.frame_tx.ping);
+    assert_eq!(after.frame_tx.immediate_ack, outage.frame_tx.immediate_ack);
+}
+
+/// XRAY-PATCH 50: a peer that is heard but does not hear gets one probe more than the backoff
+/// sends, not one for every packet of its own.
+#[test]
+fn a_peer_that_does_not_hear_is_not_flooded_with_probes() {
+    let _guard = subscribe();
+    let mut server = server_config();
+    let mut transport = TransportConfig::default();
+    let mut cubic = congestion::CubicConfig::default();
+    cubic.initial_window(100_000_000);
+    transport.congestion_controller_factory(Arc::new(cubic));
+    server.transport = Arc::new(transport);
+    let mut pair = Pair::new(Default::default(), server);
+    pair.latency = Duration::from_millis(30);
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    pair.client_conn_mut(client_ch).ping();
+    let before = pair.client_conn_mut(client_ch).stats().frame_tx;
+    let start = pair.time;
+    for i in 0..1000 {
+        pair.time = start + Duration::from_millis(20) * i;
+        let voice = Bytes::from_static(&[7; 160]);
+        pair.server_datagrams(server_ch).send(voice, true).unwrap();
+        pair.drive_server();
+        pair.drive_client();
+        pair.server.inbound.clear();
+    }
+    let after = pair.client_conn_mut(client_ch).stats().frame_tx;
+    assert!(after.datagram == before.datagram && !pair.client_conn_mut(client_ch).is_closed());
+    let probes = after.ping + after.immediate_ack - before.ping - before.immediate_ack;
+    assert!((5..=20).contains(&probes), "{probes}");
+}
+
+/// XRAY-PATCH 52: `n` client PINGs, 1 ms apart, each in its own packet
+fn pings(pair: &mut Pair, ch: ConnectionHandle, n: usize) {
+    for _ in 0..n {
+        pair.client_conn_mut(ch).ping();
+        pair.drive_client();
+        pair.time += Duration::from_millis(1);
+    }
+}
+
+/// XRAY-PATCH 52: a connection over 50 ms each way, its RTT measured, and
+/// the client's stats
+fn reordering_pair(config: TransportConfig) -> (Pair, ConnectionHandle) {
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(50);
+    let mut client = client_config();
+    client.transport_config(Arc::new(config));
+    let (ch, _) = pair.connect_with(client);
+    pair.drive();
+    pair.client_conn_mut(ch).ping();
+    pair.drive();
+    (pair, ch)
+}
+
+/// 20 client PINGs, two of them held back until after the last: 4 packets
+/// or more late, and up to 5 ms, under RTT/8. How many packets the client
+/// declared lost, and how many of them falsely.
+fn reorder(pair: &mut Pair, ch: ConnectionHandle) -> (u64, u64) {
+    let before = pair.client_conn_mut(ch).stats().path;
+    pings(pair, ch, 20);
+    let held: Vec<_> = pair.server.inbound.drain(14..16).collect();
+    let end = pair.server.inbound.back().unwrap().0;
+    let held = held.into_iter().map(|(_, ecn, packet)| (end, ecn, packet));
+    pair.server.inbound.extend(held);
+    pair.drive();
+    let after = pair.client_conn_mut(ch).stats().path;
+    (
+        after.lost_packets - before.lost_packets,
+        after.spurious_lost_packets - before.spurious_lost_packets,
+    )
+}
+
+/// XRAY-PATCH 52: the first reordering is taken for losses, which the late
+/// ACKs disprove; then it is not, until none was seen for 10 s.
+#[test]
+fn reordering_puts_the_packet_threshold_aside() {
+    let _guard = subscribe();
+    let (mut pair, ch) = reordering_pair(TransportConfig::default());
+    assert_eq!(reorder(&mut pair, ch), (2, 2));
+    assert_eq!(reorder(&mut pair, ch), (0, 0));
+    // Reordering that made no false loss keeps it aside too.
+    pair.time += Duration::from_secs(7);
+    assert_eq!(reorder(&mut pair, ch), (0, 0));
+    pair.time += Duration::from_secs(7);
+    assert_eq!(reorder(&mut pair, ch), (0, 0));
+    pair.time += Duration::from_secs(11);
+    assert_eq!(reorder(&mut pair, ch), (2, 2));
+}
+
+#[test]
+fn reordering_tolerance_can_be_off() {
+    let _guard = subscribe();
+    let mut config = TransportConfig::default();
+    config.reordering_tolerance(false);
+    let (mut pair, ch) = reordering_pair(config);
+    assert_eq!(reorder(&mut pair, ch), (2, 2));
+    assert_eq!(reorder(&mut pair, ch), (2, 2));
+}
+
+/// XRAY-PATCH 52: a real loss is declared by the packet threshold at once,
+/// and on a path that reorders 9/8 RTT after the packet was sent.
+#[test]
+fn a_real_loss_is_declared_in_time_on_a_path_that_reorders() {
+    let _guard = subscribe();
+    let (mut pair, ch) = reordering_pair(TransportConfig::default());
+    let lose_one = |pair: &mut Pair| {
+        let before = pair.client_conn_mut(ch).stats().path;
+        let sent = pair.time + Duration::from_millis(5);
+        pings(pair, ch, 20);
+        pair.server.inbound.remove(5).unwrap();
+        while pair.client_conn_mut(ch).stats().path.lost_packets == before.lost_packets {
+            assert!(pair.step(), "never declared lost");
+        }
+        let took = pair.time - sent;
+        pair.drive();
+        let after = pair.client_conn_mut(ch).stats().path;
+        assert_eq!(after.lost_packets - before.lost_packets, 1);
+        assert_eq!(after.spurious_lost_packets, before.spurious_lost_packets);
+        took
+    };
+    let took = lose_one(&mut pair);
+    assert!(took <= Duration::from_millis(105), "{took:?}");
+    reorder(&mut pair, ch);
+    let took = lose_one(&mut pair);
+    assert!(took > Duration::from_millis(105), "{took:?}");
+    assert!(took <= Duration::from_millis(116), "{took:?}");
+}
+
+/// XRAY-PATCH 48: an ACK of nothing but packets given up for lost is an answer too.
+#[test]
+fn a_late_ack_is_an_answer() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(30);
+    let (client_ch, _) = pair.connect();
+    pair.drive();
+    let stats = |pair: &mut Pair| pair.client_conn_mut(client_ch).stats();
+    let ping = |pair: &mut Pair| {
+        pair.client_conn_mut(client_ch).ping();
+        pair.drive_client();
+        pair.time += Duration::from_millis(1);
+    };
+    // The first of six takes a longer way: the ACKs of the others say it is lost.
+    let lost = stats(&mut pair).path.lost_packets;
+    ping(&mut pair);
+    let mut late = pair.server.inbound.pop_back().unwrap();
+    for _ in 0..5 {
+        ping(&mut pair);
+    }
+    while stats(&mut pair).path.lost_packets == lost {
+        assert!(pair.step());
+    }
+    pair.drive();
+    assert_eq!(stats(&mut pair).unanswered_since, None);
+
+    // The next is lost, and the late one comes: the peer answers.
+    pair.time += Duration::from_millis(1);
+    let sent = pair.time;
+    ping(&mut pair);
+    pair.server.inbound.clear();
+    assert_eq!(stats(&mut pair).unanswered_since, Some(sent));
+    late.0 = pair.time;
+    pair.server.inbound.push_back(late);
+    let spurious = stats(&mut pair).path.spurious_lost_packets;
+    while stats(&mut pair).path.spurious_lost_packets == spurious {
+        pair.drive_server();
+        pair.time += Duration::from_millis(1);
+        pair.client.drive(pair.time, pair.server.addr);
+        pair.client.outbound.clear();
+        assert!(pair.time < sent + Duration::from_millis(500), "no late ACK");
+    }
+    assert_eq!(stats(&mut pair).unanswered_since, None);
+}
+
+/// XRAY-PATCH 53: the largest datagram fills a packet of the path's size to the last three bytes,
+/// those of the longest packet number; one byte more is refused.
+#[test]
+fn the_largest_datagram_fills_its_packet() {
+    let _guard = subscribe();
+    let mut pair = firefox_pair(server_config());
+    let mut config = firefox_client_config(None);
+    let mut transport = TransportConfig::default();
+    transport
+        .client_shape(ClientShape::Firefox)
+        .initial_mtu(1252)
+        .min_mtu(1252)
+        .mtu_discovery_config(None);
+    config.transport_config(Arc::new(transport));
+    let (ch, sh) = pair.connect_with(config);
+    pair.drive();
+    let max = pair.client_datagrams(ch).max_size().unwrap();
+    // Hysteria's message of 1200 bytes with the header of its compact framing.
+    assert!(max >= 1200 + 13, "{max}");
+    let data = Bytes::from(vec![7; max]);
+    pair.client_datagrams(ch).send(data.clone(), false).unwrap();
+    pair.drive_client();
+    let sizes: Vec<_> = pair.server.inbound.iter().map(|p| p.2.len()).collect();
+    assert_eq!(sizes.len(), 1, "{sizes:?}");
+    assert!((1249..=1252).contains(&sizes[0]), "{sizes:?}");
+    pair.drive();
+    assert_eq!(pair.server_datagrams(sh).recv(), Some(data));
+    assert_matches!(
+        pair.client_datagrams(ch)
+            .send(vec![7; max + 1].into(), false),
+        Err(SendDatagramError::TooLarge)
+    );
 }

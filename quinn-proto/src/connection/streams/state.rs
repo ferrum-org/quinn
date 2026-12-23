@@ -478,6 +478,11 @@ impl StreamsState {
             .is_some_and(|s| s.can_send_flow_control())
     }
 
+    /// XRAY-PATCH 55: whether streams have data that is not acknowledged, sent or not
+    pub(crate) fn has_unacked_data(&self) -> bool {
+        self.buffered_data > 0
+    }
+
     /// Whether a `DATA_BLOCKED` frame could be sent
     pub(crate) fn can_send_data_blocked(&self) -> bool {
         self.data_blocked_limit == Some(self.max_data)
