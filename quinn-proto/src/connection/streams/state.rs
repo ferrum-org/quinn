@@ -152,6 +152,9 @@ pub struct StreamsState {
     /// (`initial_max_stream_data_bidi_remote` and `_uni`) when below
     /// `stream_receive_window`; the window applies once the stream is read.
     peer_stream_initial_max_data: Option<u64>,
+    /// XRAY-PATCH 33: once the limits are raised, a stream gets more than its
+    /// advertised credit after this much of it was read.
+    pub(super) raised_credit_after: u64,
     tuning: WindowTuning,
 
     // Pertinent state from the TransportParameters supplied by the peer
@@ -214,6 +217,7 @@ impl StreamsState {
             stream_packet_boundary: None,
             rtt: Duration::ZERO,
             peer_stream_initial_max_data: None,
+            raised_credit_after: 0,
             tuning: WindowTuning::default(),
             initial_max_stream_data_uni: 0u32.into(),
             initial_max_stream_data_bidi_local: 0u32.into(),
@@ -1065,6 +1069,7 @@ impl StreamsState {
         let advertised = self.stream_receive_window;
         self.stream_receive_window = window;
         self.limit_peer_stream_credit(advertised);
+        self.raised_credit_after = advertised / 2;
         self.max_stream_receive_window = max_stream;
         self.max_receive_window = max;
     }
