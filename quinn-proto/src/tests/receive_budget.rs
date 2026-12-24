@@ -1,0 +1,169 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering::SeqCst},
+};
+
+use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+use super::*;
+use crate::{ReceiveAccount, ReceiveBudget};
+
+#[derive(Debug, Clone)]
+struct Pool {
+    size: u64,
+    used: Arc<AtomicU64>,
+}
+
+impl Pool {
+    fn new(size: u64) -> Self {
+        Self {
+            size,
+            used: Default::default(),
+        }
+    }
+
+    fn free(&self) -> u64 {
+        self.size - self.used.load(SeqCst)
+    }
+}
+
+impl ReceiveBudget for Pool {
+    fn account(&self) -> Arc<dyn ReceiveAccount> {
+        Arc::new(self.clone())
+    }
+}
+
+impl ReceiveAccount for Pool {
+    fn growth(&self, growth: u64) -> u64 {
+        (self.free() + growth) / 2
+    }
+
+    fn take_growth(&self, most: u64) -> u64 {
+        let taken = most.min(self.free());
+        self.used.fetch_add(taken, SeqCst);
+        taken
+    }
+
+    fn take_unread(&self, most: u64) -> u64 {
+        self.take_growth(most)
+    }
+
+    fn give(&self, bytes: u64) {
+        assert!(self.used.fetch_sub(bytes, SeqCst) >= bytes);
+    }
+}
+
+fn pair_on(
+    pool: &Pool,
+    stream: u32,
+    connection: u32,
+) -> (Pair, ConnectionHandle, ConnectionHandle) {
+    let mut transport = TransportConfig::default();
+    transport
+        .stream_receive_window(stream.into())
+        .receive_window(connection.into())
+        .receive_budget(Some(Arc::new(pool.clone())));
+    let server = ServerConfig {
+        transport: Arc::new(transport),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let (client, server) = pair.connect();
+    (pair, client, server)
+}
+
+fn write(pair: &mut Pair, client: ConnectionHandle, s: StreamId, most: usize) -> usize {
+    let data = vec![7; most];
+    let mut sent = 0;
+    loop {
+        let written = pair.client_send(client, s).write(&data[sent..]);
+        pair.drive();
+        match written {
+            Ok(n) if n > 0 && sent + n < most => sent += n,
+            Ok(n) => return sent + n,
+            Err(_) => return sent,
+        }
+    }
+}
+
+fn read(pair: &mut Pair, server: ConnectionHandle, s: StreamId, most: usize) -> usize {
+    let mut left = most;
+    let mut recv = pair.server_recv(server, s);
+    if let Ok(mut chunks) = recv.read(true) {
+        while left > 0 {
+            let Ok(Some(chunk)) = chunks.next(left) else {
+                break;
+            };
+            left -= chunk.bytes.len();
+        }
+        let _ = chunks.finalize();
+    }
+    pair.drive();
+    most - left
+}
+
+#[test]
+fn streams_nobody_reads_stop_no_other_while_the_budget_lasts() {
+    let _guard = subscribe();
+    let pool = Pool::new(8 << 20);
+    let (mut pair, client, server) = pair_on(&pool, 1 << 20, 2 << 20);
+    for _ in 0..4 {
+        let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+        assert_eq!(write(&mut pair, client, s, 2 << 20), 1 << 20);
+    }
+    let live = pair.client_streams(client).open(Dir::Uni).unwrap();
+    let mut got = 0;
+    for _ in 0..16 {
+        write(&mut pair, client, live, 1 << 20);
+        got += read(&mut pair, server, live, usize::MAX);
+    }
+    assert!(got > 8 << 20, "{got}");
+    assert!(pool.free() < 5 << 20);
+}
+
+#[test]
+fn a_spent_budget_bounds_what_a_connection_holds_and_comes_back_whole() {
+    let _guard = subscribe();
+    for seed in 0..60 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let pool = Pool::new(3 << 20);
+        let (mut pair, client, server) = pair_on(&pool, 512 << 10, 1 << 20);
+        let mut open = Vec::new();
+        let mut held = 0;
+        for _ in 0..300 {
+            if open.len() < 12 {
+                let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+                let sent = write(&mut pair, client, s, 1);
+                open.push((s, sent, 0));
+            }
+            let i = rng.random_range(0..open.len());
+            let (s, sent, got) = &mut open[i];
+            match rng.random_range(0..20) {
+                0..=8 => *sent += write(&mut pair, client, *s, rng.random_range(1..700 << 10)),
+                9..=16 => *got += read(&mut pair, server, *s, rng.random_range(1..700 << 10)),
+                end => {
+                    match end {
+                        17 => pair.client_send(client, *s).finish().unwrap(),
+                        18 => pair.client_send(client, *s).reset(1u32.into()).unwrap(),
+                        _ => pair.server_recv(server, *s).stop(1u32.into()).unwrap(),
+                    }
+                    pair.drive();
+                    read(&mut pair, server, *s, usize::MAX);
+                    open.swap_remove(i);
+                }
+            }
+            held = open.iter().map(|(_, sent, got)| sent - got).sum::<usize>();
+            assert!(held <= 4 << 20, "seed {seed}: {held}");
+            assert!(!pair.client_conn_mut(client).is_closed(), "seed {seed}");
+            assert!(!pair.server_conn_mut(server).is_closed(), "seed {seed}");
+        }
+        for (s, sent, got) in open.drain(..) {
+            pair.client_send(client, s).finish().unwrap();
+            pair.drive();
+            assert_eq!(read(&mut pair, server, s, usize::MAX), sent - got);
+        }
+        assert_eq!(pool.free(), pool.size, "seed {seed}, held {held}");
+        let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+        assert_eq!(write(&mut pair, client, s, 512 << 10), 512 << 10);
+    }
+}

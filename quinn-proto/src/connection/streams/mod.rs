@@ -14,6 +14,9 @@ use crate::{
     frame,
 };
 
+mod budget;
+pub use budget::{ReceiveAccount, ReceiveBudget};
+
 mod recv;
 pub use recv::{Chunks, ReadError, ReadableError};
 use recv::{Recv, WindowTuning};

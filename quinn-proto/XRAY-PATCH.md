@@ -875,10 +875,33 @@ anti-amplification limit still holds. Tests:
 `tests::connection_close_while_congestion_blocked` (upstream's) and
 `tests::lost_close_is_sent_again_past_a_full_window`.
 
+## 45. Receive windows out of a shared budget
+
+`connection/streams/budget.rs`, `TransportConfig::receive_budget` (off by
+default; Hysteria and MASQUE leave it off). The budget itself belongs to the
+application (`ReceiveBudget`, one `ReceiveAccount` per connection), so ferrum's
+HTTP/3 connections take from the one its HTTP/2 connections do.
+
+- The transport parameters do not change, and no credit is taken back. The
+  configured and auto-tuned windows are upper bounds.
+- A stream's first 64 KiB (less if the connection's window is under 8 MiB: a
+  128th of it) are its own. Past them its window is renewed only as far as the
+  account lends; a window already promised stays until it is used.
+- Unread data past the first 64 KiB is counted in the account, and what the
+  account took gives its connection credit back on receipt. So streams nobody
+  reads leave the connection's window to the others. Once the budget has no
+  room, that credit waits for the read, as upstream.
+- A stream is charged its growth or its unread bytes, whichever is more. All of
+  it goes back when the stream is read, stopped, reset or dropped.
+- Not bounded by the budget: what the transport parameters promise. A client may
+  fill `initial_max_data` on every connection whatever is left.
+
+Tests: `tests::receive_budget`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (397 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (399 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

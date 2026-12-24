@@ -91,8 +91,8 @@ pub use streams::StreamsState;
 #[cfg(not(fuzzing))]
 use streams::StreamsState;
 pub use streams::{
-    Chunks, ClosedStream, FinishError, ReadError, ReadableError, RecvStream, SendStream,
-    ShouldTransmit, StreamEvent, Streams, WriteError, Written,
+    Chunks, ClosedStream, FinishError, ReadError, ReadableError, ReceiveAccount, ReceiveBudget,
+    RecvStream, SendStream, ShouldTransmit, StreamEvent, Streams, WriteError, Written,
 };
 
 mod timer;
@@ -428,6 +428,9 @@ impl Connection {
         this.streams.max_stream_receive_window = this.config.max_stream_receive_window.into();
         this.streams.max_receive_window = this.config.max_receive_window.into();
         this.streams.stream_packet_boundary = this.config.stream_packet_boundary;
+        if let Some(budget) = &this.config.receive_budget {
+            this.streams.lend_from(&**budget);
+        }
         // XRAY-PATCH 33: no auto-tuning until the application raises the limits.
         if this.config.raised_stream_receive_window.is_some() {
             this.streams.max_stream_receive_window = 0;

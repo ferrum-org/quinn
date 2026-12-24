@@ -8,6 +8,7 @@ use bytes::BufMut;
 use rustc_hash::FxHashMap;
 use tracing::{debug, error, trace};
 
+use super::budget::{Lender, ReceiveBudget};
 use super::{
     PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit, StreamEvent,
     StreamHalf, ThinRetransmits, WindowTuning,
@@ -156,6 +157,8 @@ pub struct StreamsState {
     /// advertised credit after this much of it was read.
     pub(super) raised_credit_after: u64,
     tuning: WindowTuning,
+    /// XRAY-PATCH 45
+    pub(super) lender: Option<Lender>,
 
     // Pertinent state from the TransportParameters supplied by the peer
     initial_max_stream_data_uni: VarInt,
@@ -219,6 +222,7 @@ impl StreamsState {
             peer_stream_initial_max_data: None,
             raised_credit_after: 0,
             tuning: WindowTuning::default(),
+            lender: None,
             initial_max_stream_data_uni: 0u32.into(),
             initial_max_stream_data_bidi_local: 0u32.into(),
             initial_max_stream_data_bidi_remote: 0u32.into(),
@@ -343,8 +347,15 @@ impl StreamsState {
         self.data_recvd = self.data_recvd.saturating_add(new_bytes);
 
         if !rs.stopped {
+            let covered = match &self.lender {
+                Some(lender) => rs.hold(lender, new_bytes),
+                None => 0,
+            };
             self.on_stream_frame(true, id);
-            return Ok(ShouldTransmit(false));
+            return Ok(match covered {
+                0 => ShouldTransmit(false),
+                covered => self.add_read_credits(covered),
+            });
         }
 
         // Stopped streams become closed instantly on FIN, so check whether we need to clean up
@@ -382,6 +393,7 @@ impl StreamsState {
                 return Ok(ShouldTransmit(false));
             }
         };
+        let covered = rs.covered();
 
         // State transition
         if !rs.reset(
@@ -397,7 +409,7 @@ impl StreamsState {
         let stopped = rs.stopped;
         let end = rs.end;
         // Stopped streams have already returned read credits up to their highest offset.
-        let credited = if stopped { end } else { bytes_read };
+        let credited = if stopped { end } else { bytes_read + covered };
         if stopped {
             // Stopped streams should be disposed immediately on reset
             let rs = self.recv.remove(&id).flatten().unwrap();
@@ -593,7 +605,7 @@ impl StreamsState {
             }
             retransmits.get_or_create().max_stream_data.insert(id);
 
-            let (max, _) = rs.max_stream_data(self.stream_receive_window);
+            let max = rs.announced_max(self.stream_receive_window);
             rs.record_sent_max_stream_data(max);
 
             trace!(stream = %id, max = max, "MAX_STREAM_DATA");
@@ -1072,6 +1084,12 @@ impl StreamsState {
         self.raised_credit_after = advertised / 2;
         self.max_stream_receive_window = max_stream;
         self.max_receive_window = max;
+    }
+
+    /// XRAY-PATCH 45: windows grow, and unread data leaves the connection's
+    /// window, on what `budget` lends.
+    pub(crate) fn lend_from(&mut self, budget: &dyn ReceiveBudget) {
+        self.lender = Some(Lender::new(budget, self.receive_window));
     }
 
     /// The `max_stream_data` a new receive half of `id` starts from: what
