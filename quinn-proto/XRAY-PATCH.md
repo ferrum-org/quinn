@@ -99,7 +99,7 @@ sent at 124 Mbit/s, upstream at 165, now at 162. `send_window` still counts
 all kept bytes. Tests: `xray-quic`
 `writes_buffer_at_most_two_congestion_windows`,
 `data_acked_past_a_hole_makes_room_under_the_congestion_limit`,
-`unacked_leaves_out_ranges_acked_past_a_hole`.
+`unacked_leaves_out_ranges_acked_past_a_hole`. §48 narrows the queued part.
 
 ## 6. Receive windows auto-tune like quic-go's
 
@@ -903,6 +903,19 @@ leaves in the datagram of that ACK. Test:
 work for a Hysteria session. A run of them is now one `Frame::Padding`.
 `connection/send_buffer.rs` (`ack`): an ACK of the oldest bytes with nothing
 acked past them releases them without going through the range set.
+
+## 48. Half a window queued, found without a walk
+
+`connection/mod.rs` (`sync_congestion_limit`), `connection/send_buffer.rs`
+(`get`), `connection/streams/state.rs` (`poll`): since §5 counts unacknowledged
+bytes only, a path with loss kept more: the data acknowledged past each hole on
+top of two windows. BBR's window is already twice the path, so the
+second window was two round trips of queue, and every packet of new data walked
+all segments before it, more and smaller ones than before. Writes now stop at
+two windows or at what is in flight plus half a window (at least 128 KiB),
+whichever is smaller. A blocked writer wakes when half of that queue is free,
+not on every ACK. `get` finds the segment by its end offset with a binary
+search.
 
 ## Running the tests
 
