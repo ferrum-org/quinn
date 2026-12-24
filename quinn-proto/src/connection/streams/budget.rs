@@ -58,6 +58,7 @@ impl Lender {
 /// 1 MiB only if its reader waited for the network a quarter of that time.
 #[derive(Debug, Default)]
 pub(super) struct Earned {
+    first: u64,
     window: u64,
     read: u64,
     since: Option<Instant>,
@@ -68,6 +69,11 @@ pub(super) struct Earned {
 impl Earned {
     pub(super) fn window(&self) -> u64 {
         self.window
+    }
+
+    /// The window the stream had before it was read: promised, so never borrowed.
+    pub(super) fn first(&self) -> u64 {
+        self.first
     }
 
     pub(super) fn inherit(&mut self, window: u64) {
@@ -92,6 +98,7 @@ impl Earned {
     pub(super) fn read(&mut self, read: u64, first: u64, window: u64) {
         let now = Instant::now();
         let took = now.saturating_duration_since(*self.since.get_or_insert(now));
+        self.first = first;
         self.window = self.window.max(first);
         self.read += read;
         if took >= READ_WITHIN {
@@ -145,6 +152,9 @@ impl Loan {
 
     /// Lends the stream up to `window`, no less than the peer was `promised`.
     pub(super) fn resize(&mut self, lender: &Lender, window: u64, promised: u64) {
+        if window == 0 && self.growth == 0 {
+            return;
+        }
         let lender = self.lender.get_or_insert_with(|| lender.clone());
         let account = &lender.account;
         let most = window.saturating_sub(lender.start);

@@ -352,8 +352,13 @@ impl StreamsState {
         }
 
         let is_next = frame.offset <= rs.assembler.bytes_read();
-        let (new_bytes, closed) =
-            rs.ingest(frame, payload_len, self.data_recvd, self.local_max_data)?;
+        let (new_bytes, closed) = rs.ingest(
+            frame,
+            payload_len,
+            self.data_recvd,
+            self.local_max_data,
+            self.lender.is_some(),
+        )?;
         self.data_recvd = self.data_recvd.saturating_add(new_bytes);
 
         if !rs.stopped {

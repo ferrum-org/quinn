@@ -67,6 +67,7 @@ impl Recv {
         payload_len: usize,
         received: u64,
         max_data: u64,
+        counted: bool,
     ) -> Result<(u64, bool), TransportError> {
         let end = frame.offset + frame.data.len() as u64;
         if end >= 2u64.pow(62) {
@@ -96,8 +97,11 @@ impl Recv {
         // Don't bother storing data or releasing stream-level flow control credit if the stream's
         // already stopped
         if !self.stopped {
-            self.assembler
-                .insert(frame.offset, frame.data, payload_len)
+            let inserted = match counted {
+                true => self.assembler.insert_copy(frame.offset, &frame.data),
+                false => (self.assembler).insert(frame.offset, frame.data, payload_len),
+            };
+            inserted
                 .map_err(|_| TransportError::INTERNAL_ERROR("too many gaps in stream buffer"))?;
         }
 
@@ -204,8 +208,9 @@ impl Recv {
     /// to announce it.
     pub(super) fn borrow_window(&mut self, lender: &Lender, most: u64) -> bool {
         let promised = self.sent_max_stream_data - self.assembler.bytes_read();
-        self.loan
-            .resize(lender, self.earned.window().min(most), promised);
+        let window = self.earned.window().min(most);
+        let borrowed = window > self.earned.first();
+        (self.loan).resize(lender, if borrowed { window } else { 0 }, promised);
         let window = self.window(most);
         window.saturating_sub(promised) >= window / 8
     }
@@ -213,9 +218,10 @@ impl Recv {
     /// The stream's window: XRAY-PATCH 47: what it earned and was lent of it,
     /// if its connection has an account.
     pub(super) fn window(&self, stream_receive_window: u64) -> u64 {
-        match self.loan.window() {
-            Some(lent) => self.earned.window().min(lent),
-            None => stream_receive_window.max(self.window),
+        match (self.loan.window(), self.earned.first()) {
+            (Some(lent), first) => self.earned.window().min(lent.max(first)),
+            (None, 0) => stream_receive_window.max(self.window),
+            (None, first) => first,
         }
     }
 
@@ -649,6 +655,7 @@ mod tests {
                 123,
                 data_recvd,
                 data_recvd + 1024,
+                false,
             )
             .unwrap();
         data_recvd += new_bytes;
@@ -682,6 +689,7 @@ mod tests {
                 123,
                 data_recvd,
                 data_recvd + 1024,
+                false,
             )
             .unwrap();
         data_recvd += new_bytes;
@@ -707,6 +715,7 @@ mod tests {
                 123,
                 data_recvd,
                 data_recvd + 1024,
+                false,
             )
             .unwrap();
         assert_eq!(
