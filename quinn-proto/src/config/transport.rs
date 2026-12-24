@@ -169,7 +169,7 @@ impl TransportConfig {
         self
     }
 
-    /// XRAY-PATCH 45: what the application has not read is counted in `budget`,
+    /// XRAY-PATCH 47: what the application has not read is counted in `budget`,
     /// shared with other connections. The configured windows are then upper
     /// bounds: past its first 64 KiB a stream's window is renewed only as far as
     /// the budget lends, and unread data the budget holds gives its connection

@@ -22,7 +22,7 @@ pub(super) struct Recv {
     /// XRAY-PATCH: the auto-tuned window, 0 until it grows past the configured one.
     window: u64,
     tuning: WindowTuning,
-    /// XRAY-PATCH 45
+    /// XRAY-PATCH 47
     loan: Loan,
 }
 
@@ -154,7 +154,7 @@ impl Recv {
         self.window
     }
 
-    /// XRAY-PATCH 45: the unread bytes the connection's window still answers for
+    /// XRAY-PATCH 47: the unread bytes the connection's window still answers for
     /// drop by the returned number once the account does.
     pub(super) fn hold(&mut self, lender: &Lender, new_bytes: u64) -> u64 {
         let held = self.held();
@@ -166,7 +166,7 @@ impl Recv {
         self.loan.covered(held) - covered
     }
 
-    /// XRAY-PATCH 45: what the account answers for of the unread bytes.
+    /// XRAY-PATCH 47: what the account answers for of the unread bytes.
     pub(super) fn covered(&self) -> u64 {
         self.loan.covered(self.held())
     }
@@ -175,7 +175,7 @@ impl Recv {
         self.loan.settle(self.held());
     }
 
-    /// XRAY-PATCH 45: borrows the window due; returns whether to announce it.
+    /// XRAY-PATCH 47: borrows the window due; returns whether to announce it.
     pub(super) fn borrow_window(&mut self, lender: &Lender, stream_receive_window: u64) -> bool {
         let window = stream_receive_window.max(self.window);
         let promised = self.sent_max_stream_data - self.assembler.bytes_read();
@@ -184,7 +184,7 @@ impl Recv {
         window.saturating_sub(promised) >= window / 8
     }
 
-    /// XRAY-PATCH 45: the limit a `MAX_STREAM_DATA` frame announces.
+    /// XRAY-PATCH 47: the limit a `MAX_STREAM_DATA` frame announces.
     pub(super) fn announced_max(&self, stream_receive_window: u64) -> u64 {
         let window = self.lent_window(stream_receive_window.max(self.window));
         (self.assembler.bytes_read() + window).max(self.sent_max_stream_data)

@@ -157,7 +157,7 @@ pub struct StreamsState {
     /// advertised credit after this much of it was read.
     pub(super) raised_credit_after: u64,
     tuning: WindowTuning,
-    /// XRAY-PATCH 45
+    /// XRAY-PATCH 47
     pub(super) lender: Option<Lender>,
 
     // Pertinent state from the TransportParameters supplied by the peer
@@ -1086,7 +1086,7 @@ impl StreamsState {
         self.max_receive_window = max;
     }
 
-    /// XRAY-PATCH 45: windows grow, and unread data leaves the connection's
+    /// XRAY-PATCH 47: windows grow, and unread data leaves the connection's
     /// window, on what `budget` lends.
     pub(crate) fn lend_from(&mut self, budget: &dyn ReceiveBudget) {
         self.lender = Some(Lender::new(budget, self.receive_window));

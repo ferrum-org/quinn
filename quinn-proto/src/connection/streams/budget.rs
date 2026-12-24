@@ -4,7 +4,7 @@ use std::sync::Arc;
 const START: u64 = 64 << 10;
 const STREAMS: u64 = 128;
 
-/// XRAY-PATCH 45: memory for what peers send and the application has not read,
+/// XRAY-PATCH 47: memory for what peers send and the application has not read,
 /// shared by the connections given it ([`TransportConfig::receive_budget`]).
 ///
 /// [`TransportConfig::receive_budget`]: crate::TransportConfig::receive_budget
@@ -13,7 +13,7 @@ pub trait ReceiveBudget: Debug + Send + Sync {
     fn account(&self) -> Arc<dyn ReceiveAccount>;
 }
 
-/// XRAY-PATCH 45: a connection's use of a [`ReceiveBudget`].
+/// XRAY-PATCH 47: a connection's use of a [`ReceiveBudget`].
 pub trait ReceiveAccount: Debug + Send + Sync {
     /// How far the window of a stream that has grown by `growth` may be grown in all.
     fn growth(&self, growth: u64) -> u64;

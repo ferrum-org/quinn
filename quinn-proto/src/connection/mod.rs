@@ -2440,7 +2440,11 @@ impl Connection {
             ));
         }
 
+        let repeated = space == SpaceId::Handshake && self.side.is_client();
         let space = &mut self.spaces[space];
+        if repeated && end <= space.crypto_stream.bytes_read() && space.has_in_flight() {
+            space.loss_probes = space.loss_probes.max(1);
+        }
         let max = end.saturating_sub(space.crypto_stream.bytes_read());
         if max > self.config.crypto_buffer_size as u64 {
             return Err(TransportError::CRYPTO_BUFFER_EXCEEDED(""));
@@ -2542,6 +2546,7 @@ impl Connection {
         for packet in sent_packets.into_values() {
             self.remove_in_flight(&packet);
         }
+        self.pto_count = 0;
         self.set_loss_detection_timer(now)
     }
 

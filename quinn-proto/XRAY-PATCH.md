@@ -875,7 +875,36 @@ anti-amplification limit still holds. Tests:
 `tests::connection_close_while_congestion_blocked` (upstream's) and
 `tests::lost_close_is_sent_again_past_a_full_window`.
 
-## 45. Receive windows out of a shared budget
+## 44. Discarded keys end the probe backoff
+
+`connection/mod.rs` (`discard_space`): RFC 9002 (6.2.2, A.11) resets
+`pto_count` with the Initial and the Handshake keys, and so does quic-go's
+`DropPackets`; quinn did not. A client's Initials back off from a 100 ms RTT
+(§16), and an ACK of an Initial does not reset the count, so on a 600 ms path
+its Finished started at the third or fourth step: once lost, it went again
+after 7 s and then 14 s instead of 1.8 s and 3.6 s. Test:
+`tests::a_lost_finished_is_sent_again_after_one_probe_timeout`.
+
+## 45. A repeated server flight brings the client's Finished again
+
+`connection/mod.rs` (`read_crypto`): a server that repeats its Handshake
+CRYPTO has not read the client's Finished. The client answered with an ACK
+alone and kept the Finished for its own probe timeout (1.8 s on a 600 ms
+path); a Go server gives the handshake up after 5 s without a packet it can
+read. The repeated flight now queues one loss probe while the client's
+Handshake packets are unacknowledged (RFC 9002, 6.2.3), and the Finished
+leaves in the datagram of that ACK. Test:
+`tests::a_repeated_server_flight_brings_the_finished_again`.
+
+## 46. Padding and in-order ACKs cost one step
+
+`frame.rs` (`Iter::try_next`): every PADDING byte was a frame of its own, about
+70 instructions each, so the padding of the Initials was a sixth of a server's
+work for a Hysteria session. A run of them is now one `Frame::Padding`.
+`connection/send_buffer.rs` (`ack`): an ACK of the oldest bytes with nothing
+acked past them releases them without going through the range set.
+
+## 47. Receive windows out of a shared budget
 
 `connection/streams/budget.rs`, `TransportConfig::receive_budget` (off by
 default; Hysteria and MASQUE leave it off). The budget itself belongs to the
@@ -901,7 +930,7 @@ Tests: `tests::receive_budget`.
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (399 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (401 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),
