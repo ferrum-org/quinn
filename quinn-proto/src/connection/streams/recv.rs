@@ -24,7 +24,7 @@ pub(super) struct Recv {
     tuning: WindowTuning,
     /// XRAY-PATCH 47
     loan: Loan,
-    earned: Earned,
+    pub(super) earned: Earned,
     pub(super) awaits_room: bool,
 }
 
@@ -187,9 +187,9 @@ impl Recv {
     }
 
     /// XRAY-PATCH 47: counts `read` bytes towards a larger window.
-    pub(super) fn earn(&mut self, read: u64, first: u64, now: Instant, rtt: Duration) {
+    pub(super) fn earn(&mut self, read: u64, first: u64) {
         let window = self.window(first).max(first);
-        self.earned.read(read, first, window, now, rtt);
+        self.earned.read(read, first, window);
     }
 
     /// XRAY-PATCH 47: a stream that had only its `first` window goes on with the
@@ -198,10 +198,6 @@ impl Recv {
         if self.sent_max_stream_data == first {
             self.earned.inherit(window);
         }
-    }
-
-    pub(super) fn earned_window(&self) -> u64 {
-        self.earned.window()
     }
 
     /// XRAY-PATCH 47: borrows the window earned, up to `most`; returns whether
@@ -443,6 +439,7 @@ impl<'a> Chunks<'a> {
                     self.streams.stream_recv_freed(self.id, recv);
                     Ok(None)
                 } else {
+                    rs.earned.ran_dry();
                     // We don't need a distinct `ChunksState` variant for a blocked stream because
                     // retrying a read harmlessly re-traces our steps back to returning
                     // `Err(Blocked)` again. The buffers can't refill and the stream's own state

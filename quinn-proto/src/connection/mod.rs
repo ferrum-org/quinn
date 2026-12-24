@@ -3124,6 +3124,7 @@ impl Connection {
         let mut close = None;
         let payload_len = payload.len();
         let mut ack_eliciting = false;
+        self.streams.received_at = Some(now); // XRAY-PATCH 47
         for result in frame::Iter::new(payload)? {
             let frame = result?;
             let span = match frame {

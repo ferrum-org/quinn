@@ -1,13 +1,13 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use crate::{Duration, Instant, TIMER_GRANULARITY};
+use crate::{Duration, Instant};
 
 const START: u64 = 64 << 10;
 const STREAMS: u64 = 128;
 const READ_WITHIN: Duration = Duration::from_secs(1);
 const FREELY: u64 = 1 << 20;
-const READ_IN_ROUND_TRIPS: u32 = 2;
+const WAITED_PART: u32 = 4;
 
 /// XRAY-PATCH 47: memory for what peers send and the application has not read,
 /// shared by the connections given it ([`TransportConfig::receive_budget`]).
@@ -55,12 +55,14 @@ impl Lender {
 }
 
 /// The window a stream has earned: one read within a second doubles, and past
-/// 1 MiB only one read within two round trips.
+/// 1 MiB only if its reader waited for the network a quarter of that time.
 #[derive(Debug, Default)]
 pub(super) struct Earned {
     window: u64,
     read: u64,
     since: Option<Instant>,
+    dry_since: Option<Instant>,
+    waited: Duration,
 }
 
 impl Earned {
@@ -72,21 +74,36 @@ impl Earned {
         self.window = self.window.max(window.min(FREELY));
     }
 
+    /// The reader has read all there was.
+    pub(super) fn ran_dry(&mut self) {
+        if self.window >= FREELY {
+            self.dry_since.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// The socket gave the stream's next data at `at`.
+    pub(super) fn arrived(&mut self, at: Instant) {
+        if let Some(dry_since) = self.dry_since.take() {
+            self.waited += at.saturating_duration_since(dry_since);
+        }
+    }
+
     /// Counts `read` bytes of a stream that had `window`, and `first` at the start.
-    pub(super) fn read(&mut self, read: u64, first: u64, window: u64, now: Instant, rtt: Duration) {
+    pub(super) fn read(&mut self, read: u64, first: u64, window: u64) {
+        let now = Instant::now();
         let took = now.saturating_duration_since(*self.since.get_or_insert(now));
         self.window = self.window.max(first);
         self.read += read;
-        let round_trips = rtt.max(TIMER_GRANULARITY) * READ_IN_ROUND_TRIPS;
-        if took >= READ_WITHIN.max(round_trips) {
+        if took >= READ_WITHIN {
             self.window = self.window.min(window / 2).max(first);
         } else if self.read < window {
             return;
-        } else if window < FREELY || took < round_trips {
+        } else if window < FREELY || self.waited * WAITED_PART >= took {
             self.window = self.window.max(window.saturating_mul(2));
         }
         self.since = Some(now);
         self.read = 0;
+        self.waited = Duration::ZERO;
     }
 }
 

@@ -169,9 +169,9 @@ fn a_spent_budget_bounds_what_a_connection_holds_and_comes_back_whole() {
 }
 
 #[test]
-fn a_window_doubles_as_it_is_read_and_past_1_mib_only_within_two_round_trips() {
+fn a_window_doubles_as_it_is_read_and_past_1_mib_only_if_the_network_is_waited_for() {
     let _guard = subscribe();
-    for (latency, pause, most) in [(200, 0, 2 << 20), (10, 100, 1 << 20)] {
+    for (waits, most) in [(true, 2 << 20), (false, 1 << 20)] {
         let pool = Pool::new(64 << 20);
         let mut transport = TransportConfig::default();
         transport
@@ -184,7 +184,6 @@ fn a_window_doubles_as_it_is_read_and_past_1_mib_only_within_two_round_trips() {
             ..server_config()
         };
         let mut pair = Pair::new(Default::default(), server);
-        pair.latency = Duration::from_millis(latency);
         let (client, server) = pair.connect();
         (pair.server_conn_mut(server)).set_receive_window((32u32 << 20).into());
         for first in [64 << 10, 1 << 20] {
@@ -195,8 +194,9 @@ fn a_window_doubles_as_it_is_read_and_past_1_mib_only_within_two_round_trips() {
             for _ in 0..12 {
                 let sent = write(&mut pair, client, s, 32 << 20);
                 windows.push(sent);
-                std::thread::sleep(Duration::from_millis(pause));
-                assert_eq!(read(&mut pair, server, s, sent), sent);
+                let most = if waits { usize::MAX } else { sent };
+                assert_eq!(read(&mut pair, server, s, most), sent);
+                pair.time += Duration::from_secs(1);
             }
             assert!(windows[0] <= first.max(128 << 10), "{windows:?}");
             assert!(windows.windows(2).all(|w| w[1] <= 2 * w[0]), "{windows:?}");

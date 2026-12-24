@@ -163,6 +163,8 @@ pub struct StreamsState {
     earned_window: u64,
     /// The streams whose unread bytes the account had no room for.
     awaiting_room: Vec<StreamId>,
+    /// When the socket gave the datagram being processed.
+    pub(crate) received_at: Option<Instant>,
 
     // Pertinent state from the TransportParameters supplied by the peer
     initial_max_stream_data_uni: VarInt,
@@ -229,6 +231,7 @@ impl StreamsState {
             lender: None,
             earned_window: 0,
             awaiting_room: Vec::new(),
+            received_at: None,
             initial_max_stream_data_uni: 0u32.into(),
             initial_max_stream_data_bidi_local: 0u32.into(),
             initial_max_stream_data_bidi_remote: 0u32.into(),
@@ -348,12 +351,16 @@ impl StreamsState {
             return Ok(ShouldTransmit(false));
         }
 
+        let is_next = frame.offset <= rs.assembler.bytes_read();
         let (new_bytes, closed) =
             rs.ingest(frame, payload_len, self.data_recvd, self.local_max_data)?;
         self.data_recvd = self.data_recvd.saturating_add(new_bytes);
 
         if !rs.stopped {
             let covered = self.lender.as_ref().map(|lender| {
+                if let Some(at) = self.received_at.filter(|_| is_next) {
+                    rs.earned.arrived(at);
+                }
                 let covered = rs.hold(lender, new_bytes);
                 if rs.is_short() && !mem::replace(&mut rs.awaits_room, true) {
                     self.awaiting_room.push(id);
@@ -1153,7 +1160,7 @@ impl StreamsState {
     /// connection's window.
     pub(super) fn lend_window(&mut self, rs: &mut Recv, id: StreamId, read: u64) -> (bool, bool) {
         let first = self.initial_recv_max_data(id);
-        rs.earn(read, first, Instant::now(), self.rtt);
+        rs.earn(read, first);
         if !rs.can_send_flow_control() || rs.assembler.bytes_read() < self.raised_credit_after {
             return (false, false);
         }
@@ -1172,7 +1179,7 @@ impl StreamsState {
     /// XRAY-PATCH 47: the next stream goes on with the window `rs` had earned.
     pub(super) fn bequeath_window(&mut self, id: StreamId, rs: &Recv) {
         if rs.end > self.initial_recv_max_data(id) {
-            self.earned_window = rs.earned_window();
+            self.earned_window = rs.earned.window();
         }
     }
 
