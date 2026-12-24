@@ -914,8 +914,8 @@ second window was two round trips of queue, and every packet of new data walked
 all segments before it, more and smaller ones than before. Writes now stop at
 two windows or at what is in flight plus half a window (at least 128 KiB),
 whichever is smaller. A blocked writer wakes when half of that queue is free,
-not on every ACK. `get` finds the segment by its end offset with a binary
-search.
+not on every ACK; the last 128 KiB never wait, so a small window on a short path
+does not run dry. `get` finds the segment by its end offset with a binary search.
 
 ## Running the tests
 

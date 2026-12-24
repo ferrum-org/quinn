@@ -1677,7 +1677,7 @@ impl Connection {
         self.streams.congestion_limit = window
             .saturating_mul(2)
             .min(self.path.in_flight.bytes.saturating_add(queue));
-        self.streams.congestion_resume = queue.min(window) / 2;
+        self.streams.congestion_resume = (queue - MIN_WRITE_QUEUE).min(queue / 2);
     }
 
     /// See [`TransportConfig::receive_window()`]
