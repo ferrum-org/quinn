@@ -885,10 +885,21 @@ its Finished started at the third or fourth step: once lost, it went again
 after 7 s and then 14 s instead of 1.8 s and 3.6 s. Test:
 `tests::a_lost_finished_is_sent_again_after_one_probe_timeout`.
 
+## 45. A repeated server flight brings the client's Finished again
+
+`connection/mod.rs` (`read_crypto`): a server that repeats its Handshake
+CRYPTO has not read the client's Finished. The client answered with an ACK
+alone and kept the Finished for its own probe timeout (1.8 s on a 600 ms
+path); a Go server gives the handshake up after 5 s without a packet it can
+read. The repeated flight now queues one loss probe while the client's
+Handshake packets are unacknowledged (RFC 9002, 6.2.3), and the Finished
+leaves in the datagram of that ACK. Test:
+`tests::a_repeated_server_flight_brings_the_finished_again`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (398 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (399 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),
