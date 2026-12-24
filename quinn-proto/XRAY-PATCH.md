@@ -912,14 +912,28 @@ application (`ReceiveBudget`, one `ReceiveAccount` per connection), so ferrum's
 HTTP/3 connections take from the one its HTTP/2 connections do.
 
 - The transport parameters do not change, and no credit is taken back. The
-  configured and auto-tuned windows are upper bounds.
+  configured windows are upper bounds.
+- A stream's window grows by the rule ferrum's HTTP/2 streams have, instead of
+  quic-go's auto-tuning: one read within a second doubles, past 1 MiB only one
+  read within two round trips. The whole configured window once half of the first
+  64 KiB was read took the budget for streams nobody went on reading, and left
+  another connection a third of its speed. A stream goes on with the window
+  the last one read to its end had earned, up to 1 MiB: the POSTs of one upload
+  do not each start over.
 - A stream's first 64 KiB (less if the connection's window is under 8 MiB: a
   128th of it) are its own. Past them its window is renewed only as far as the
   account lends; a window already promised stays until it is used.
 - Unread data past the first 64 KiB is counted in the account, and what the
   account took gives its connection credit back on receipt. So streams nobody
-  reads leave the connection's window to the others. Once the budget has no
-  room, that credit waits for the read, as upstream.
+  reads leave the connection's window to the others.
+- Once the budget has no room, that credit waits. It is asked for again
+  whenever the connection's streams are read, and by
+  `Connection::set_receive_window`, which the application calls when the budget
+  has room again: a connection out of credit receives nothing that would.
+  With an account that call only raises the window.
+- Connection credit is announced also when no less is due than the peer has
+  left, not only at an eighth of the window: streams nobody reads may leave the
+  one that is read less than that, and it would wait for ever.
 - A stream is charged its growth or its unread bytes, whichever is more. All of
   it goes back when the stream is read, stopped, reset or dropped.
 - Not bounded by the budget: what the transport parameters promise. A client may
@@ -930,7 +944,7 @@ Tests: `tests::receive_budget`.
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (401 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (402 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

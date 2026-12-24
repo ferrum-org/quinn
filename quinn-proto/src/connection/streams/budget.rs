@@ -1,8 +1,13 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
+use crate::{Duration, Instant, TIMER_GRANULARITY};
+
 const START: u64 = 64 << 10;
 const STREAMS: u64 = 128;
+const READ_WITHIN: Duration = Duration::from_secs(1);
+const FREELY: u64 = 1 << 20;
+const READ_IN_ROUND_TRIPS: u32 = 2;
 
 /// XRAY-PATCH 47: memory for what peers send and the application has not read,
 /// shared by the connections given it ([`TransportConfig::receive_budget`]).
@@ -36,8 +41,52 @@ impl Lender {
     pub(super) fn new(budget: &dyn ReceiveBudget, receive_window: u64) -> Self {
         Self {
             account: budget.account(),
-            start: START.min(receive_window / STREAMS),
+            start: Self::start(receive_window),
         }
+    }
+
+    pub(super) fn set_receive_window(&mut self, receive_window: u64) {
+        self.start = Self::start(receive_window);
+    }
+
+    fn start(receive_window: u64) -> u64 {
+        START.min(receive_window / STREAMS)
+    }
+}
+
+/// The window a stream has earned: one read within a second doubles, and past
+/// 1 MiB only one read within two round trips.
+#[derive(Debug, Default)]
+pub(super) struct Earned {
+    window: u64,
+    read: u64,
+    since: Option<Instant>,
+}
+
+impl Earned {
+    pub(super) fn window(&self) -> u64 {
+        self.window
+    }
+
+    pub(super) fn inherit(&mut self, window: u64) {
+        self.window = self.window.max(window.min(FREELY));
+    }
+
+    /// Counts `read` bytes of a stream that had `window`, and `first` at the start.
+    pub(super) fn read(&mut self, read: u64, first: u64, window: u64, now: Instant, rtt: Duration) {
+        let took = now.saturating_duration_since(*self.since.get_or_insert(now));
+        self.window = self.window.max(first);
+        self.read += read;
+        let round_trips = rtt.max(TIMER_GRANULARITY) * READ_IN_ROUND_TRIPS;
+        if took >= READ_WITHIN.max(round_trips) {
+            self.window = self.window.min(window / 2).max(first);
+        } else if self.read < window {
+            return;
+        } else if window < FREELY || took < round_trips {
+            self.window = self.window.max(window.saturating_mul(2));
+        }
+        self.since = Some(now);
+        self.read = 0;
     }
 }
 
@@ -64,15 +113,22 @@ impl Loan {
     }
 
     pub(super) fn hold(&mut self, lender: &Lender, held: u64) {
-        let need = held.saturating_sub(lender.start);
+        let start = self.lender.as_ref().unwrap_or(lender).start;
+        let need = held.saturating_sub(start);
         if need > self.counted {
             self.counted += lender.account.take_unread(need - self.counted);
             self.lender.get_or_insert_with(|| lender.clone());
         }
     }
 
+    /// Whether the account was short of room for `held` unread bytes.
+    pub(super) fn is_short(&self, held: u64) -> bool {
+        self.counted < self.past_start(held)
+    }
+
     /// Lends the stream up to `window`, no less than the peer was `promised`.
     pub(super) fn resize(&mut self, lender: &Lender, window: u64, promised: u64) {
+        let lender = self.lender.get_or_insert_with(|| lender.clone());
         let account = &lender.account;
         let most = window.saturating_sub(lender.start);
         let allowed = account.growth(self.growth).min(most);
@@ -83,7 +139,6 @@ impl Loan {
             let promised = promised.saturating_sub(lender.start);
             self.growth = self.growth.min(allowed.max(promised));
         }
-        self.lender.get_or_insert_with(|| lender.clone());
     }
 
     pub(super) fn settle(&mut self, held: u64) {

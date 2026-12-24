@@ -4,7 +4,7 @@ use std::mem;
 use thiserror::Error;
 use tracing::debug;
 
-use super::budget::{Lender, Loan};
+use super::budget::{Earned, Lender, Loan};
 use super::state::get_or_insert_recv;
 use super::{ClosedStream, Retransmits, ShouldTransmit, StreamId, StreamsState};
 use crate::connection::assembler::{Assembler, Chunk, IllegalOrderedRead};
@@ -24,6 +24,8 @@ pub(super) struct Recv {
     tuning: WindowTuning,
     /// XRAY-PATCH 47
     loan: Loan,
+    earned: Earned,
+    pub(super) awaits_room: bool,
 }
 
 impl Recv {
@@ -37,6 +39,8 @@ impl Recv {
             window: 0,
             tuning: WindowTuning::default(),
             loan: Loan::default(),
+            earned: Earned::default(),
+            awaits_room: false,
         })
     }
 
@@ -50,6 +54,8 @@ impl Recv {
         self.window = 0;
         self.tuning = WindowTuning::default();
         self.loan = Loan::default();
+        self.earned = Earned::default();
+        self.awaits_room = false;
     }
 
     /// Process a STREAM frame
@@ -175,23 +181,52 @@ impl Recv {
         self.loan.settle(self.held());
     }
 
-    /// XRAY-PATCH 47: borrows the window due; returns whether to announce it.
-    pub(super) fn borrow_window(&mut self, lender: &Lender, stream_receive_window: u64) -> bool {
-        let window = stream_receive_window.max(self.window);
+    /// XRAY-PATCH 47: whether the account was short of room for the unread bytes.
+    pub(super) fn is_short(&self) -> bool {
+        self.loan.is_short(self.held())
+    }
+
+    /// XRAY-PATCH 47: counts `read` bytes towards a larger window.
+    pub(super) fn earn(&mut self, read: u64, first: u64, now: Instant, rtt: Duration) {
+        let window = self.window(first).max(first);
+        self.earned.read(read, first, window, now, rtt);
+    }
+
+    /// XRAY-PATCH 47: a stream that had only its `first` window goes on with the
+    /// one the stream before it earned.
+    pub(super) fn inherit_window(&mut self, first: u64, window: u64) {
+        if self.sent_max_stream_data == first {
+            self.earned.inherit(window);
+        }
+    }
+
+    pub(super) fn earned_window(&self) -> u64 {
+        self.earned.window()
+    }
+
+    /// XRAY-PATCH 47: borrows the window earned, up to `most`; returns whether
+    /// to announce it.
+    pub(super) fn borrow_window(&mut self, lender: &Lender, most: u64) -> bool {
         let promised = self.sent_max_stream_data - self.assembler.bytes_read();
-        self.loan.resize(lender, window, promised);
-        let window = self.lent_window(window);
+        self.loan
+            .resize(lender, self.earned.window().min(most), promised);
+        let window = self.window(most);
         window.saturating_sub(promised) >= window / 8
     }
 
-    /// XRAY-PATCH 47: the limit a `MAX_STREAM_DATA` frame announces.
-    pub(super) fn announced_max(&self, stream_receive_window: u64) -> u64 {
-        let window = self.lent_window(stream_receive_window.max(self.window));
-        (self.assembler.bytes_read() + window).max(self.sent_max_stream_data)
+    /// The stream's window: XRAY-PATCH 47: what it earned and was lent of it,
+    /// if its connection has an account.
+    pub(super) fn window(&self, stream_receive_window: u64) -> u64 {
+        match self.loan.window() {
+            Some(lent) => self.earned.window().min(lent),
+            None => stream_receive_window.max(self.window),
+        }
     }
 
-    fn lent_window(&self, window: u64) -> u64 {
-        self.loan.window().map_or(window, |lent| lent.min(window))
+    /// The limit a `MAX_STREAM_DATA` frame announces.
+    pub(super) fn announced_max(&self, stream_receive_window: u64) -> u64 {
+        (self.assembler.bytes_read() + self.window(stream_receive_window))
+            .max(self.sent_max_stream_data)
     }
 
     fn held(&self) -> u64 {
@@ -398,6 +433,7 @@ impl<'a> Chunks<'a> {
             }
             RecvState::Recv { size } => {
                 if size == Some(rs.end) && rs.assembler.bytes_read() == rs.end {
+                    self.streams.bequeath_window(self.id, rs);
                     let state = mem::replace(&mut self.state, ChunksState::Finished);
                     // At this point if we have `rs` self.state must be `ChunksState::Readable`
                     let recv = match state {
@@ -445,23 +481,21 @@ impl<'a> Chunks<'a> {
         let mut covered = 0;
         // If the stream hasn't finished, we may need to issue stream-level flow control credit
         if let ChunksState::Readable(mut rs) = state {
-            let (_, mut max_stream_data) = rs.max_stream_data(self.streams.stream_receive_window);
-            max_stream_data.0 &= rs.assembler.bytes_read() >= self.streams.raised_credit_after;
-            if max_stream_data.0 {
-                // XRAY-PATCH: auto-tune the window the update announces.
-                if self.streams.tune_stream_window(&mut rs) {
-                    self.pending.max_data = true;
-                    should_transmit = true;
+            let (announce, raised) = match self.streams.lender.is_some() {
+                true => self.streams.lend_window(&mut rs, self.id, self.read),
+                false => {
+                    let (_, due) = rs.max_stream_data(self.streams.stream_receive_window);
+                    let due =
+                        due.0 && rs.assembler.bytes_read() >= self.streams.raised_credit_after;
+                    // XRAY-PATCH: auto-tune the window the update announces.
+                    (due, due && self.streams.tune_stream_window(&mut rs))
                 }
-                if let Some(lender) = &self.streams.lender {
-                    max_stream_data.0 =
-                        rs.borrow_window(lender, self.streams.stream_receive_window);
-                }
-            }
-            if max_stream_data.0 {
+            };
+            if announce {
                 self.pending.max_stream_data.insert(self.id);
-                should_transmit = true;
             }
+            self.pending.max_data |= raised;
+            should_transmit |= announce | raised;
             rs.settle();
             covered = rs.covered();
             // Return the stream to storage for future use
@@ -471,9 +505,8 @@ impl<'a> Chunks<'a> {
         }
 
         // Issue connection-level flow control credit for any data we read regardless of state
-        let max_data = self
-            .streams
-            .add_read_credits(self.read + covered - self.covered);
+        let credits = self.read + covered - self.covered + self.streams.cover_waiting();
+        let max_data = self.streams.add_read_credits(credits);
         if max_data.0 {
             // XRAY-PATCH: auto-tune the connection window too.
             self.streams.tune_receive_window();

@@ -1691,7 +1691,10 @@ impl Connection {
                 self.config.max_receive_window.into(),
             );
         }
-        if self.streams.set_receive_window(receive_window) {
+        let raised = self.streams.set_receive_window(receive_window);
+        // XRAY-PATCH 47: and takes what the account has by now for unread data.
+        let waiting = self.streams.cover_waiting();
+        if raised || self.streams.add_read_credits(waiting).should_transmit() {
             self.spaces[SpaceId::Data].pending.max_data = true;
         }
     }

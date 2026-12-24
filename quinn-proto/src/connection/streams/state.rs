@@ -159,6 +159,10 @@ pub struct StreamsState {
     tuning: WindowTuning,
     /// XRAY-PATCH 47
     pub(super) lender: Option<Lender>,
+    /// The window the last stream read to its end had earned.
+    earned_window: u64,
+    /// The streams whose unread bytes the account had no room for.
+    awaiting_room: Vec<StreamId>,
 
     // Pertinent state from the TransportParameters supplied by the peer
     initial_max_stream_data_uni: VarInt,
@@ -223,6 +227,8 @@ impl StreamsState {
             raised_credit_after: 0,
             tuning: WindowTuning::default(),
             lender: None,
+            earned_window: 0,
+            awaiting_room: Vec::new(),
             initial_max_stream_data_uni: 0u32.into(),
             initial_max_stream_data_bidi_local: 0u32.into(),
             initial_max_stream_data_bidi_remote: 0u32.into(),
@@ -347,14 +353,17 @@ impl StreamsState {
         self.data_recvd = self.data_recvd.saturating_add(new_bytes);
 
         if !rs.stopped {
-            let covered = match &self.lender {
-                Some(lender) => rs.hold(lender, new_bytes),
-                None => 0,
-            };
+            let covered = self.lender.as_ref().map(|lender| {
+                let covered = rs.hold(lender, new_bytes);
+                if rs.is_short() && !mem::replace(&mut rs.awaits_room, true) {
+                    self.awaiting_room.push(id);
+                }
+                covered
+            });
             self.on_stream_frame(true, id);
             return Ok(match covered {
-                0 => ShouldTransmit(false),
-                covered => self.add_read_credits(covered),
+                Some(covered) => self.add_read_credits(covered),
+                None => ShouldTransmit(false),
             });
         }
 
@@ -1027,7 +1036,12 @@ impl StreamsState {
     /// Set the receive_window and returns whether the receive_window has been
     /// expanded or shrunk: true if expanded, false if shrunk.
     pub(crate) fn set_receive_window(&mut self, receive_window: VarInt) -> bool {
-        let receive_window = receive_window.into();
+        let mut receive_window = receive_window.into();
+        // XRAY-PATCH 47: the budget bounds what is held, the window only grows.
+        if let Some(lender) = &mut self.lender {
+            receive_window = self.receive_window.max(receive_window);
+            lender.set_receive_window(receive_window);
+        }
         let mut expanded = false;
         if receive_window > self.receive_window {
             self.local_max_data = self
@@ -1109,7 +1123,7 @@ impl StreamsState {
     /// queued, the [`Recv::record_sent_max_stream_data`] function should be called to
     /// suppress sending further updates until the window increases significantly
     /// again.
-    pub(super) fn add_read_credits(&mut self, credits: u64) -> ShouldTransmit {
+    pub(crate) fn add_read_credits(&mut self, credits: u64) -> ShouldTransmit {
         if credits > self.receive_window_shrink_debt {
             let net_credits = credits - self.receive_window_shrink_debt;
             self.local_max_data = self.local_max_data.saturating_add(net_credits);
@@ -1128,7 +1142,57 @@ impl StreamsState {
         // the decision, to accommodate for connection using bigger windows requiring
         // less updates.
         let diff = self.local_max_data - self.sent_max_data.into_inner();
-        ShouldTransmit(diff >= (self.receive_window / 8))
+        // XRAY-PATCH 47: nor may what is left to the peer be less than what is due to it.
+        let left = (self.sent_max_data.into_inner()).saturating_sub(self.data_recvd);
+        let scarce = self.lender.is_some() && diff > 0 && diff >= left;
+        ShouldTransmit(scarce || diff >= (self.receive_window / 8))
+    }
+
+    /// XRAY-PATCH 47: counts `read` bytes of `rs` and lends it the window that
+    /// earns; returns whether to announce it and whether that raised the
+    /// connection's window.
+    pub(super) fn lend_window(&mut self, rs: &mut Recv, id: StreamId, read: u64) -> (bool, bool) {
+        let first = self.initial_recv_max_data(id);
+        rs.earn(read, first, Instant::now(), self.rtt);
+        if !rs.can_send_flow_control() || rs.assembler.bytes_read() < self.raised_credit_after {
+            return (false, false);
+        }
+        rs.inherit_window(first, self.earned_window);
+        let most = (self.stream_receive_window).max(self.max_stream_receive_window);
+        let Some(lender) = &self.lender else {
+            return (false, false);
+        };
+        let announce = rs.borrow_window(lender, most);
+        (
+            announce,
+            announce && self.fit_stream_window(rs.window(most)),
+        )
+    }
+
+    /// XRAY-PATCH 47: the next stream goes on with the window `rs` had earned.
+    pub(super) fn bequeath_window(&mut self, id: StreamId, rs: &Recv) {
+        if rs.end > self.initial_recv_max_data(id) {
+            self.earned_window = rs.earned_window();
+        }
+    }
+
+    /// XRAY-PATCH 47: takes the room the account has by now for unread bytes it
+    /// had none for; returns the credit due for them.
+    pub(crate) fn cover_waiting(&mut self) -> u64 {
+        let Some(lender) = &self.lender else { return 0 };
+        let mut covered = 0;
+        while let Some(id) = self.awaiting_room.last() {
+            let waiting = self.recv.get_mut(id).and_then(|rs| rs.as_mut());
+            if let Some(rs) = waiting.and_then(|rs| rs.as_open_recv_mut()) {
+                covered += rs.hold(lender, 0);
+                if rs.is_short() {
+                    break;
+                }
+                rs.awaits_room = false;
+            }
+            self.awaiting_room.pop();
+        }
+        covered
     }
 
     /// XRAY-PATCH: auto-tunes `rs`'s window. quic-go's `EnsureMinimumWindowSize`
@@ -1138,17 +1202,21 @@ impl StreamsState {
         if self.max_stream_receive_window <= self.stream_receive_window {
             return false;
         }
-        let now = Instant::now();
         let window = rs.tune_window(
             self.stream_receive_window,
             self.max_stream_receive_window,
-            now,
+            Instant::now(),
             self.rtt,
         );
+        self.fit_stream_window(window)
+    }
+
+    fn fit_stream_window(&mut self, window: u64) -> bool {
         let wanted = (window + window / 2).min(self.max_receive_window);
         if wanted <= self.receive_window {
             return false;
         }
+        let now = Instant::now();
         let read = self.local_max_data.saturating_sub(self.receive_window);
         self.tuning.restart(now, read);
         self.set_receive_window(VarInt::from_u64(wanted).unwrap_or(VarInt::MAX))
