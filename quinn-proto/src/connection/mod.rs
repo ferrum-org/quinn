@@ -2539,6 +2539,7 @@ impl Connection {
         for packet in sent_packets.into_values() {
             self.remove_in_flight(&packet);
         }
+        self.pto_count = 0;
         self.set_loss_detection_timer(now)
     }
 

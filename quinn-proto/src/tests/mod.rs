@@ -2390,6 +2390,25 @@ fn a_server_drops_a_handshake_its_client_left_like_quic_go() {
 }
 
 #[test]
+fn a_lost_finished_is_sent_again_after_one_probe_timeout() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(300);
+    let client_ch = pair.begin_connect(client_config());
+    while pair.client_conn_mut(client_ch).is_handshaking() {
+        assert!(pair.step());
+    }
+    pair.server.inbound.clear();
+    let lost = pair.time;
+    let server_ch = pair.server.assert_accept();
+    while pair.server_conn_mut(server_ch).is_handshaking() {
+        assert!(pair.step());
+    }
+    let took = pair.time - lost;
+    assert!(took < Duration::from_millis(2500), "{took:?}");
+}
+
+#[test]
 fn handshake_ends_twice_its_idle_timeout_after_the_start_like_quic_go() {
     let _guard = subscribe();
     let (cert, key) = big_cert_and_key();

@@ -875,10 +875,20 @@ anti-amplification limit still holds. Tests:
 `tests::connection_close_while_congestion_blocked` (upstream's) and
 `tests::lost_close_is_sent_again_past_a_full_window`.
 
+## 44. Discarded keys end the probe backoff
+
+`connection/mod.rs` (`discard_space`): RFC 9002 (6.2.2, A.11) resets
+`pto_count` with the Initial and the Handshake keys, and so does quic-go's
+`DropPackets`; quinn did not. A client's Initials back off from a 100 ms RTT
+(§16), and an ACK of an Initial does not reset the count, so on a 600 ms path
+its Finished started at the third or fourth step: once lost, it went again
+after 7 s and then 14 s instead of 1.8 s and 3.6 s. Test:
+`tests::a_lost_finished_is_sent_again_after_one_probe_timeout`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (397 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (398 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),
