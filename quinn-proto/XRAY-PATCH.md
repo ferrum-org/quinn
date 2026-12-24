@@ -896,6 +896,14 @@ Handshake packets are unacknowledged (RFC 9002, 6.2.3), and the Finished
 leaves in the datagram of that ACK. Test:
 `tests::a_repeated_server_flight_brings_the_finished_again`.
 
+## 46. Padding and in-order ACKs cost one step
+
+`frame.rs` (`Iter::try_next`): every PADDING byte was a frame of its own, about
+70 instructions each, so the padding of the Initials was a sixth of a server's
+work for a Hysteria session. A run of them is now one `Frame::Padding`.
+`connection/send_buffer.rs` (`ack`): an ACK of the oldest bytes with nothing
+acked past them releases them without going through the range set.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
