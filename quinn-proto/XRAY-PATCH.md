@@ -281,8 +281,8 @@ quinn-proto's own `bounded_transmit_stops_at_each_boundary`,
 ## 16. quic-go's initial RTT and probe timeout
 
 `config/transport.rs` (`initial_rtt` default), `connection/paths.rs`
-(`RttEstimator::pto_base`), `connection/mod.rs` (`pto_time_and_space`) and
-`TransportConfig::max_pto`: quinn starts from RFC 9002's 333 ms and its probe timeout before
+(`RttEstimator::pto_base`) and `connection/mod.rs` (`pto_time_and_space`,
+`MAX_PTO`): quinn starts from RFC 9002's 333 ms and its probe timeout before
 an RTT sample is three times that, so an unanswered Initial went again after
 1 s (300 ms with ferrum's 100 ms clients). quic-go (`RTTStats.PTO`) starts
 from 100 ms and probes after twice it before a sample, then doubles each
@@ -981,22 +981,28 @@ they were sent (as upstream's `detect_spurious_loss`), and an ACK of one takes
 it out of `lost_packets` and `lost_bytes`. Congestion control is as before.
 Test: `tests::a_late_packet_is_not_counted_as_lost`.
 
-## 50. The longest pause between probes is a setting
+## 50. A connection can bound the pause between probes
 
-`config/transport.rs` (`max_pto`), `connection/mod.rs` (`pto_time_and_space`):
-after an outage of 12 s a connection could stay silent for 14 s more, or until
-its peer's idle timeout ended it. The probe timeout doubles up to 60 s (§16).
-Besides, an ACK that the outage held back is a round-trip sample as long as the
-outage (RFC 9002 takes it), and four deviations of it make the next probe
-timeout longer than the outage was. `max_pto` bounds both; 60 s stays the
-default, so nothing changes where it is not set. Tests:
+`connection/mod.rs` (`set_max_pto`, `pto_time_and_space`) and quinn's
+`Connection::set_max_pto`: after an outage of 12 s a connection could stay
+silent for 14 s more, or until its peer's idle timeout ended it. The probe
+timeout doubles up to 60 s (§16). Besides, an ACK that the outage held back is a
+round-trip sample as long as the outage (RFC 9002 takes it), and four deviations
+of it make the next probe timeout longer than the outage was. `set_max_pto`
+bounds both. A connection starts with 60 s and is given less only once its peer
+has authenticated: until then the pauses show an observer who the server is.
+
+The bound is never below three times the path's least round trip. Below one
+round trip every probe is sent before the last one's ACK, for ever. The
+smoothed round trip cannot serve here, an outage inflates it. Tests:
 `tests::the_pause_between_unanswered_probes_grows_to_max_pto`,
-`tests::an_ack_held_back_by_an_outage_does_not_put_the_next_probe_off`.
+`tests::an_ack_held_back_by_an_outage_does_not_put_the_next_probe_off`,
+`tests::a_round_trip_longer_than_max_pto_is_not_probed_for_ever`.
 
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (406 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (407 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),
