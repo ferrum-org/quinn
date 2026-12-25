@@ -915,13 +915,12 @@ HTTP/3 connections take from the one its HTTP/2 connections do.
   configured windows are upper bounds.
 - A stream's window grows by the rule ferrum's HTTP/2 streams have, instead of
   quic-go's auto-tuning: one read within a second doubles, past 1 MiB only if
-  the reader waited for the network half of that time or more, from the read
-  that found nothing to the time the socket gave the packet with the next
-  byte. If it waited less than an eighth, the window halves, down to 1 MiB: a
-  reader or a CPU that is behind gains only a queue from a larger window. The
-  whole configured window, given once half of the first 64 KiB was read, took
-  the budget for streams nobody went on reading and left another connection a
-  third of its speed.
+  the reader waited for the network a quarter of that time or more, from the
+  read that found nothing to the time the socket gave the packet with the next
+  byte. A reader or a CPU that is behind gains only a queue from a larger
+  window. The whole configured window, given once half of the first 64 KiB was
+  read, took the budget for streams nobody went on reading and left another
+  connection a third of its speed.
 - A stream goes on with the window the last one read to its end had earned, up
   to 1 MiB: the POSTs of one upload do not each start over.
 - A stream's first 64 KiB (less if the connection's window is under 8 MiB: a
