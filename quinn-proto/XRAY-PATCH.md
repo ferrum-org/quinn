@@ -917,10 +917,21 @@ whichever is smaller. A blocked writer wakes when half of that queue is free,
 not on every ACK; the last 128 KiB never wait, so a small window on a short path
 does not run dry. `get` finds the segment by its end offset with a binary search.
 
+## 49. A late packet is taken back from the lost ones
+
+`connection/mod.rs` (`take_back_late`), `connection/spaces.rs`: a packet deemed
+lost was forgotten, so one that was only overtaken stayed in
+`PathStats::lost_bytes` for good, and on a path that reorders the count grew
+without a loss. MASQUE's inner TCP leaves its window as it is for that many
+bytes. Packets deemed lost are now remembered until two probe timeouts after
+they were sent (as upstream's `detect_spurious_loss`), and an ACK of one takes
+it out of `lost_packets` and `lost_bytes`. Congestion control is as before.
+Test: `tests::a_late_packet_is_not_counted_as_lost`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (399 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (400 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

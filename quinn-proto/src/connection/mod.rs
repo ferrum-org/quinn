@@ -1720,6 +1720,8 @@ impl Connection {
             }
         };
 
+        self.take_back_late(now, space, &ack);
+
         // Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
         let mut newly_acked = ArrayRangeSet::new();
         for range in ack.iter() {
@@ -1962,6 +1964,28 @@ impl Connection {
         self.set_loss_detection_timer(now);
     }
 
+    /// XRAY-PATCH 49: a packet acknowledged after it was deemed lost was only late
+    fn take_back_late(&mut self, now: Instant, space: SpaceId, ack: &frame::Ack) {
+        let two_pto = 2 * self.pto(space);
+        let lost = &mut self.spaces[space].lost_packets;
+        if lost.is_empty() {
+            return;
+        }
+        for range in ack.iter() {
+            while let Some((&packet, &(_, size))) = lost.range(range.clone()).next() {
+                lost.remove(&packet);
+                self.stats.path.lost_packets -= 1;
+                self.stats.path.lost_bytes -= u64::from(size);
+            }
+        }
+        while let Some(oldest) = lost.first_entry() {
+            if now.saturating_duration_since(oldest.get().0) <= two_pto {
+                break;
+            }
+            oldest.remove();
+        }
+    }
+
     fn detect_lost_packets(&mut self, now: Instant, pn_space: SpaceId, due_to_ack: bool) {
         let mut lost_packets = Vec::<u64>::new();
         let mut lost_mtu_probe = None;
@@ -2071,6 +2095,8 @@ impl Connection {
                 }
                 self.spaces[pn_space].pending |= info.retransmits;
                 self.path.mtud.on_non_probe_lost(packet, info.size);
+                let lost = (info.time_sent, info.size);
+                self.spaces[pn_space].lost_packets.insert(packet, lost);
             }
 
             if self.path.mtud.black_hole_detected(now) {

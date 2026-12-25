@@ -6512,3 +6512,28 @@ fn packet_ending_just_past_a_boundary_ends_the_gso_batch() {
         }
     }
 }
+
+#[test]
+fn a_late_packet_is_not_counted_as_lost() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect();
+    pair.drive();
+
+    let c = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, c).write(&[0; 1000]).unwrap();
+    pair.drive_client();
+    let held: Vec<_> = pair.server.inbound.drain(..).collect();
+    assert!(!held.is_empty());
+
+    pair.client_send(client_ch, c).write(&[0; 8000]).unwrap();
+    while pair.client_conn_mut(client_ch).stats().path.lost_bytes == 0 {
+        assert!(pair.step());
+    }
+
+    pair.server.inbound.extend(held);
+    pair.client_send(client_ch, c).write(&[0; 2000]).unwrap();
+    pair.drive();
+    let path = pair.client_conn_mut(client_ch).stats().path;
+    assert_eq!((path.lost_packets, path.lost_bytes), (0, 0));
+}
