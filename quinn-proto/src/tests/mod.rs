@@ -6314,7 +6314,7 @@ fn held_stream_window_grows_only_once_raised() {
 /// keeps its advertised credit after the raise, so many such streams leave
 /// the connection's window to the one that is read.
 #[test]
-fn raised_window_waits_for_half_the_advertised_credit() {
+fn raised_window_waits_for_more_than_a_request_head() {
     let _guard = subscribe();
     let mut transport = TransportConfig::default();
     transport
@@ -6358,7 +6358,7 @@ fn raised_window_waits_for_half_the_advertised_credit() {
     };
     assert_eq!(send(&mut pair), 65_536);
     assert_eq!(pair.server_streams(server_ch).accept(Dir::Uni), Some(s));
-    assert_eq!(read(&mut pair, 32_767), 32_767);
+    assert_eq!(read(&mut pair, 4095), 4095);
     assert_eq!(send(&mut pair), 0, "still the advertised credit");
     assert_eq!(read(&mut pair, 1), 1);
     assert!(send(&mut pair) > 1 << 20, "the raised window");

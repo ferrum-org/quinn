@@ -1111,7 +1111,7 @@ impl StreamsState {
         let advertised = self.stream_receive_window;
         self.stream_receive_window = window;
         self.limit_peer_stream_credit(advertised);
-        self.raised_credit_after = advertised / 2;
+        self.raised_credit_after = advertised / 16;
         self.max_stream_receive_window = max_stream;
         self.max_receive_window = max;
     }

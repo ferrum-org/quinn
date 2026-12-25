@@ -680,12 +680,14 @@ stream window, keeps the advertised credit for each new peer stream (patch
 22's `limit_peer_stream_credit`: the window applies once the stream is read,
 so a new stream's first round trip still carries at most 64 KiB) and turns
 auto-tuning on up to the configured ceilings. A stream gets more than its
-advertised credit once half of that was read (`raised_credit_after`), so one
-of which only a request's headers were read, its body waiting for its turn
-(XHTTP packet-up), never takes the connection's window from the one that is
-read. Tests:
+advertised credit once a sixteenth of that (4 KiB) was read
+(`raised_credit_after`), so one of which only a request's headers were read, its
+body waiting for its turn (XHTTP packet-up), never takes the connection's window
+from the one that is read. At a half, the next POST of an upload got its window
+only after 32 KiB of it came between the rest of the POST before, and a loss
+among those cost a round trip more: the sender ran dry. Tests:
 `tests::held_stream_window_grows_only_once_raised`,
-`tests::raised_window_waits_for_half_the_advertised_credit`,
+`tests::raised_window_waits_for_more_than_a_request_head`,
 `transport_parameters::test::nginx_default_limits_encode_like_the_capture`
 (byte for byte the captured parameters up to the connection IDs).
 
@@ -966,9 +968,10 @@ top of two windows. BBR's window is already twice the path, so the
 second window was two round trips of queue, and every packet of new data walked
 all segments before it, more and smaller ones than before. Writes now stop at
 two windows or at what is in flight plus half a window (at least 128 KiB),
-whichever is smaller. A blocked writer wakes when half of that queue is free,
-not on every ACK; the last 128 KiB never wait, so a small window on a short path
-does not run dry. `get` finds the segment by its end offset with a binary search.
+whichever is smaller. A blocked writer wakes when a sixteenth of that queue is
+free, not on every ACK (at a half, the last bytes of an XHTTP POST were taken too
+late for the next one to get its window before the queue was empty); the last
+128 KiB never wait, so a small window on a short path does not run dry. `get` finds the segment by its end offset with a binary search.
 
 ## 49. A late packet is taken back from the lost ones
 
