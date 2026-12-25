@@ -8,6 +8,19 @@ ferrum applies both workspace-wide through its root `[patch.crates-io]`, so ever
 (Hysteria, XHTTP/3, MASQUE, DNS over QUIC) links it. Diff against upstream:
 `git diff 8192ed3 -- quinn quinn-proto ':!quinn-proto/XRAY-PATCH.md'`.
 
+`quinn` at 8192ed3 is ahead of crates.io quinn 0.11.12 (eaec0db4), so four
+upstream fixes come with it that a build from crates.io lacks:
+
+- bcd86796: `Connecting::handshake_data` may be cancelled and called again; it
+  panicked.
+- 12d7f077: a connection whose transmit failed is closed and its state cleaned
+  before the driver returns the error.
+- 16ecc700: a receive stream read to its end or reset leaves no stale waker in
+  `blocked_readers`.
+- f97fb5aa: `Endpoint::wait_idle` wakes when the endpoint driver is dropped.
+
+`git diff eaec0db4 -- quinn` shows them together with §10.
+
 ## 1. Idle streams may write past the shared send window
 
 `connection/streams/mod.rs` (`write_source`, `IDLE_STREAM_WRITE`): quinn caps
