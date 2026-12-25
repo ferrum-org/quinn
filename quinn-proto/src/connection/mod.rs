@@ -1787,17 +1787,11 @@ impl Connection {
                     Duration::from_micros(ack.delay << self.peer_params.ack_delay_exponent.0),
                 )
             };
-            // XRAY-PATCH §10: a receive stamp older than the packet's send
-            // time is a stale batch stamp (the driver takes `now` before the
-            // receive syscall), not an RTT of 0: no sample.
-            if let Some(rtt) =
-                now.checked_duration_since(self.spaces[space].largest_acked_packet_sent)
-            {
-                self.path.rtt.update(ack_delay, rtt);
-                if self.path.first_packet_after_rtt_sample.is_none() {
-                    self.path.first_packet_after_rtt_sample =
-                        Some((space, self.spaces[space].next_packet_number));
-                }
+            let rtt = now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
+            self.path.rtt.update(ack_delay, rtt);
+            if self.path.first_packet_after_rtt_sample.is_none() {
+                self.path.first_packet_after_rtt_sample =
+                    Some((space, self.spaces[space].next_packet_number));
             }
         }
 

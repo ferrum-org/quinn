@@ -8,18 +8,20 @@ use rustls::crypto::ring::default_provider;
 use std::{
     convert::TryInto,
     future::Future,
-    io,
+    io::{self, IoSliceMut},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
-    pin::pin,
+    pin::{Pin, pin},
     str,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicUsize, Ordering},
     },
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
 
-use crate::runtime::TokioRuntime;
+use crate::runtime::{
+    AsyncTimer, AsyncUdpSocket, Runtime as QuinnRuntime, TokioRuntime, UdpPoller,
+};
 use crate::{Duration, Instant};
 use bytes::Bytes;
 use proto::{RandomConnectionIdGenerator, crypto::rustls::QuicClientConfig};
@@ -315,6 +317,94 @@ impl EndpointFactory {
 
         endpoint
     }
+}
+
+const READ_TIME: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone)]
+struct SlowReads {
+    start: Instant,
+    reads: Arc<AtomicU32>,
+}
+
+impl QuinnRuntime for SlowReads {
+    fn new_timer(&self, i: Instant) -> Pin<Box<dyn AsyncTimer>> {
+        TokioRuntime.new_timer(i)
+    }
+
+    fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
+        TokioRuntime.spawn(future)
+    }
+
+    fn wrap_udp_socket(&self, socket: UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+        Ok(Arc::new(SlowSocket {
+            socket: TokioRuntime.wrap_udp_socket(socket)?,
+            reads: self.reads.clone(),
+        }))
+    }
+
+    fn now(&self) -> Instant {
+        self.start + READ_TIME * self.reads.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Debug)]
+struct SlowSocket {
+    socket: Arc<dyn AsyncUdpSocket>,
+    reads: Arc<AtomicU32>,
+}
+
+impl AsyncUdpSocket for SlowSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        self.socket.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &udp::Transmit) -> io::Result<()> {
+        self.socket.try_send(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        let read = self.socket.poll_recv(cx, bufs, meta);
+        if read.is_ready() {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+        }
+        read
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+}
+
+#[tokio::test]
+async fn an_ack_is_stamped_after_it_is_read() {
+    let factory = EndpointFactory::new();
+    let server = factory.endpoint();
+    let mut client = Endpoint::new(
+        EndpointConfig::default(),
+        None,
+        UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap(),
+        Arc::new(SlowReads {
+            start: Instant::now(),
+            reads: Arc::default(),
+        }),
+    )
+    .unwrap();
+    client.set_default_client_config(server.default_client_config.clone().unwrap());
+
+    let connecting = client
+        .connect(server.local_addr().unwrap(), "localhost")
+        .unwrap();
+    let (connection, _accepted) = join!(connecting, async {
+        server.accept().await.unwrap().await.unwrap()
+    });
+    let rtt = connection.unwrap().rtt();
+    assert!(rtt >= READ_TIME, "{rtt:?}");
 }
 
 /// A parked `wait_idle` must not hang when the endpoint driver is dropped.
