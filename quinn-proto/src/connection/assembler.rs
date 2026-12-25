@@ -24,6 +24,33 @@ pub(super) struct Assembler {
     end: u64,
     /// XRAY-PATCH §42: chunks pushed since the last compaction
     added: usize,
+    /// XRAY-PATCH 47: the last bytes `insert_copy` took, and room for the next.
+    tail: Tail,
+}
+
+/// XRAY-PATCH 47: a buffer of the stream's own its data is copied into.
+#[derive(Debug, Default)]
+struct Tail {
+    offset: u64,
+    bytes: BytesMut,
+    size: usize,
+}
+
+impl Tail {
+    fn end(&self) -> u64 {
+        self.offset + self.bytes.len() as u64
+    }
+
+    fn room(&self) -> usize {
+        self.bytes.capacity() - self.bytes.len()
+    }
+
+    fn release(&mut self) {
+        *self = Self {
+            offset: self.end(),
+            ..Self::default()
+        };
+    }
 }
 
 impl Assembler {
@@ -44,6 +71,7 @@ impl Assembler {
             return Err(IllegalOrderedRead);
         } else if !ordered && self.state.is_ordered() {
             // Enter unordered mode
+            self.push_tail();
             if !self.data.is_empty() {
                 // Get rid of possible duplicates
                 self.defragment();
@@ -60,6 +88,10 @@ impl Assembler {
 
     /// Get the the next chunk
     pub(super) fn read(&mut self, max_length: usize, ordered: bool) -> Option<Chunk> {
+        self.push_tail();
+        if self.data.is_empty() {
+            self.tail.release();
+        }
         loop {
             let mut chunk = self.data.peek_mut()?;
 
@@ -201,6 +233,56 @@ impl Assembler {
             self.data.push(buffer);
             self.added += 1;
         }
+        self.compact(3, 2)
+    }
+
+    /// XRAY-PATCH 47: `insert` of a copy, into the stream's own buffers.
+    pub(super) fn insert_copy(&mut self, offset: u64, bytes: &[u8]) -> Result<(), TooManyChunks> {
+        if let State::Unordered { .. } = self.state {
+            return self.insert(offset, Bytes::copy_from_slice(bytes), bytes.len());
+        }
+        self.end = self.end.max(offset + bytes.len() as u64);
+        let read = self.bytes_read.saturating_sub(offset) as usize;
+        let bytes = bytes.get(read..).unwrap_or_default();
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let offset = offset + read as u64;
+        let follows = offset == self.tail.end();
+        if !follows || self.tail.room() < bytes.len() {
+            let size = match follows {
+                true => (2 * self.tail.size).clamp(bytes.len(), MAX_TAIL.max(bytes.len())),
+                false => bytes.len(),
+            };
+            self.push_tail();
+            self.tail = Tail {
+                offset,
+                bytes: BytesMut::with_capacity(size),
+                size,
+            };
+        }
+        self.tail.bytes.extend_from_slice(bytes);
+        self.compact(1, 5)
+    }
+
+    fn push_tail(&mut self) {
+        let bytes = self.tail.bytes.split().freeze();
+        if bytes.is_empty() {
+            return;
+        }
+        let offset = self.tail.offset;
+        self.tail.offset += bytes.len() as u64;
+        self.buffered += bytes.len();
+        let allocated = bytes.len() + mem::size_of::<Buffer>();
+        self.allocated += allocated;
+        let buffer = Buffer::new(offset, bytes, allocated);
+        self.data.push(buffer);
+        self.added += 1;
+    }
+
+    /// Defragments once more than `most / of` of the buffered bytes is allocated
+    /// beside them.
+    fn compact(&mut self, most: usize, of: usize) -> Result<(), TooManyChunks> {
         // `self.buffered` also counts duplicate bytes, therefore we use
         // `self.end - self.bytes_read` as an upper bound of buffered unique
         // bytes. This will cause a defragmentation if the amount of duplicate
@@ -214,7 +296,7 @@ impl Assembler {
         // of memory allocated. This limits over-allocation in proportion to the
         // buffered data. The constants are chosen somewhat arbitrarily and try to
         // balance between defragmentation overhead and over-allocation.
-        let threshold = 32768.max(buffered * 3 / 2);
+        let threshold = 32768.max(buffered / of * most);
         // Small gapped frames hold over-allocation below the threshold, so bound the count too.
         // XRAY-PATCH §42: a compaction costs as much as there are chunks, so it waits for a
         // share of them to be new.
@@ -238,6 +320,7 @@ impl Assembler {
     /// Discard all buffered data
     pub(super) fn clear(&mut self) {
         self.data.clear();
+        self.tail.release();
         self.buffered = 0;
         self.allocated = 0;
     }
@@ -366,6 +449,9 @@ pub(crate) struct TooManyChunks;
 /// Independent of how much memory those spans over-allocate. A frame is rejected only
 /// if compaction cannot get the count back down to this.
 const MAX_CHUNKS: usize = 16 * 1024;
+
+/// XRAY-PATCH 47: the most a buffer of a stream's own holds.
+const MAX_TAIL: usize = 32 * 1024;
 
 /// Minimum size of a defragmented chunk that is retained without coalescing.
 ///
@@ -833,5 +919,39 @@ mod test {
 
     fn next(x: &mut Assembler, size: usize) -> Option<Bytes> {
         x.read(size, true).map(|chunk| chunk.bytes)
+    }
+
+    #[test]
+    fn copied_data_is_read_in_order_and_holds_little_more_than_its_size() {
+        let source: Vec<u8> = (0..400_000u32).map(|i| (i % 251) as u8).collect();
+        for (most, order) in [(1200, 1), (1200, 7), (3, 1), (3, 64)] {
+            let mut x = Assembler::new();
+            let batches: Vec<_> = (0..source.len()).step_by(most).collect();
+            let mut read = Vec::new();
+            for group in batches.chunks(order) {
+                for &at in group.iter().rev() {
+                    let end = source.len().min(at + most);
+                    x.insert_copy(at as u64, &source[at..end]).unwrap();
+                }
+                let held: usize = x.data.iter().map(|b| b.allocation_size).sum();
+                let held = held + x.tail.bytes.capacity();
+                let unread = x.end - x.bytes_read;
+                assert!(
+                    held <= unread as usize * 6 / 5 + 64 * 1024,
+                    "{held} {unread}"
+                );
+                while x.end > 200_000 {
+                    let Some(chunk) = x.read(50_000, true) else {
+                        break;
+                    };
+                    read.extend_from_slice(&chunk.bytes);
+                }
+            }
+            assert!(read == source, "{most} {order}");
+            assert_eq!(
+                (x.buffered, x.allocated, x.tail.bytes.capacity()),
+                (0, 0, 0)
+            );
+        }
     }
 }

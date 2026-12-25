@@ -91,8 +91,8 @@ pub use streams::StreamsState;
 #[cfg(not(fuzzing))]
 use streams::StreamsState;
 pub use streams::{
-    Chunks, ClosedStream, FinishError, ReadError, ReadableError, RecvStream, SendStream,
-    ShouldTransmit, StreamEvent, Streams, WriteError, Written,
+    Chunks, ClosedStream, FinishError, ReadError, ReadableError, ReceiveAccount, ReceiveBudget,
+    RecvStream, SendStream, ShouldTransmit, StreamEvent, Streams, WriteError, Written,
 };
 
 mod timer;
@@ -428,6 +428,9 @@ impl Connection {
         this.streams.max_stream_receive_window = this.config.max_stream_receive_window.into();
         this.streams.max_receive_window = this.config.max_receive_window.into();
         this.streams.stream_packet_boundary = this.config.stream_packet_boundary;
+        if let Some(budget) = &this.config.receive_budget {
+            this.streams.lend_from(&**budget);
+        }
         // XRAY-PATCH 33: no auto-tuning until the application raises the limits.
         if this.config.raised_stream_receive_window.is_some() {
             this.streams.max_stream_receive_window = 0;
@@ -1690,7 +1693,10 @@ impl Connection {
                 self.config.max_receive_window.into(),
             );
         }
-        if self.streams.set_receive_window(receive_window) {
+        let raised = self.streams.set_receive_window(receive_window);
+        // XRAY-PATCH 47: and takes what the account has by now for unread data.
+        let waiting = self.streams.cover_waiting();
+        if raised || self.streams.add_read_credits(waiting).should_transmit() {
             self.spaces[SpaceId::Data].pending.max_data = true;
         }
     }
@@ -3140,6 +3146,7 @@ impl Connection {
         let mut close = None;
         let payload_len = payload.len();
         let mut ack_eliciting = false;
+        self.streams.received_at = Some(now); // XRAY-PATCH 47
         for result in frame::Iter::new(payload)? {
             let frame = result?;
             let span = match frame {
