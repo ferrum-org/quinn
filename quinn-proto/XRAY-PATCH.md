@@ -3,10 +3,10 @@
 Upstream: https://github.com/quinn-rs/quinn, crates.io quinn-proto 0.11.19,
 MIT/Apache-2.0 licenses retained. Branch `ferrum/quinn-proto-0.11.19` starts
 at upstream commit 8192ed3, the one crates.io quinn-proto 0.11.19 was
-published from; only `quinn-proto` is patched. ferrum applies it
-workspace-wide through its root `[patch.crates-io]`, so every quinn user
+published from; `quinn-proto` is patched, and `quinn` in one place (§10).
+ferrum applies both workspace-wide through its root `[patch.crates-io]`, so every quinn user
 (Hysteria, XHTTP/3, MASQUE, DNS over QUIC) links it. Diff against upstream:
-`git diff 8192ed3 -- quinn-proto ':!quinn-proto/XRAY-PATCH.md'`.
+`git diff 8192ed3 -- quinn quinn-proto ':!quinn-proto/XRAY-PATCH.md'`.
 
 ## 1. Idle streams may write past the shared send window
 
@@ -96,10 +96,9 @@ past a lost packet, and counting that too stopped the writer until the
 retransmission was acknowledged; the connection then was application-limited
 and its congestion window did not grow. NewReno on a 0.2 ms path with 3% loss
 sent at 124 Mbit/s, upstream at 165, now at 162. `send_window` still counts
-all kept bytes. Tests: `xray-quic`
-`writes_buffer_at_most_two_congestion_windows`,
+all kept bytes. Tests: `connection::streams::state::tests`
 `data_acked_past_a_hole_makes_room_under_the_congestion_limit`,
-`unacked_leaves_out_ranges_acked_past_a_hole`. §48 narrows the queued part.
+`connection::send_buffer::tests` `unacked_leaves_out_ranges_acked_past_a_hole`. §48 narrows the queued part.
 
 ## 6. Receive windows auto-tune like quic-go's
 
@@ -162,20 +161,20 @@ patch 7's `omit_max_datagram_frame_size`) omit the parameter. Test:
 quinn's own BBR is upstream's again: Hysteria runs `xray-quic`'s port of the
 original Hysteria BBR (§14), and nothing else selects quinn's BBR.
 
-## 10. No RTT sample from a receive stamp older than the send time
+## 10. A received batch is stamped after it is read
 
-`connection/mod.rs` (`on_ack_received`): quinn's endpoint driver stamps every
-datagram of one poll with the `now` it took before its first receive syscall,
-and the connection task stamps sends with its own later `now`. An ACK read
-late in a busy poll, or after the thread was descheduled between the stamp
-and the syscall, then carried an RTT of `now - sent < 0`, saturated to 0, and
-`min_rtt` (a lifetime minimum) stayed 0 on loopback: BBR's bandwidth-delay
-term vanished and the window floated on the ack-aggregation estimate alone
-(a Hysteria 2 download kept up to 2.7 MB in flight and lost 8 % of its
-packets at the Go client). Such a sample is now discarded instead of taken as
-0; `xray-quic`'s `SendTask::poll_recv` hands the driver one receive batch per
-poll, so the stamps stay close to the arrivals (quic-go reads the kernel's
-`SO_TIMESTAMP` per packet, which quinn-udp does not expose).
+`quinn/src/endpoint.rs` (`drive_recv`, `poll_socket`): upstream's 40aeb834
+(#3096, 0.11.x), not in quinn 0.11.12. The endpoint driver took one `now` per
+poll before its first receive syscall. When the thread lost the CPU between the
+two, the ACKs that arrived meanwhile were read with the old stamp, and the
+packets they acknowledge had been sent by connection tasks after it or just
+before it: RTT samples of 0 or a few microseconds on a 200 us path. BBR's
+`min_rtt` keeps the smallest sample for 10 s, so its bandwidth-delay product
+vanished, the window floated on the ack-aggregation estimate alone, and a
+Hysteria 2 download on a path without a rate limit fell from gigabits to
+30-100 Mbit/s for the rest of a 10 s window. ferrum patches `quinn` as well as
+`quinn-proto` for this; an older patch here only dropped samples below 0.
+Test: `quinn` `tests::an_ack_is_stamped_after_it_is_read`.
 
 ## 11. The advertised datagram frame size may differ from the receive buffer
 
