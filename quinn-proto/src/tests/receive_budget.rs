@@ -202,10 +202,7 @@ fn a_window_doubles_as_it_is_read_and_past_1_mib_only_if_the_network_is_waited_f
     }
 }
 
-#[test]
-fn a_request_after_a_read_one_gets_its_window_with_its_headers() {
-    let _guard = subscribe();
-    let pool = Pool::new(64 << 20);
+fn held_as_nginx(pool: &Pool) -> (Pair, ConnectionHandle, ConnectionHandle) {
     let mut transport = TransportConfig::default();
     transport
         .stream_receive_window((64u32 << 10).into())
@@ -219,13 +216,27 @@ fn a_request_after_a_read_one_gets_its_window_with_its_headers() {
     let mut pair = Pair::new(Default::default(), server);
     let (client, server) = pair.connect();
     (pair.server_conn_mut(server)).set_receive_window((8u32 << 20).into());
-    let first = pair.client_streams(client).open(Dir::Bi).unwrap();
-    while read(&mut pair, server, first, usize::MAX) < 1 << 20 {
-        write(&mut pair, client, first, 1 << 20);
+    (pair, client, server)
+}
+
+fn read_whole(pair: &mut Pair, client: ConnectionHandle, server: ConnectionHandle, s: StreamId) {
+    let mut got = 0;
+    while got < 1 << 20 {
+        write(pair, client, s, 1 << 20);
+        got += read(pair, server, s, usize::MAX);
     }
-    pair.client_send(client, first).finish().unwrap();
+    pair.client_send(client, s).finish().unwrap();
     pair.drive();
-    read(&mut pair, server, first, usize::MAX);
+    read(pair, server, s, usize::MAX);
+}
+
+#[test]
+fn a_request_after_a_read_one_gets_its_window_with_its_headers() {
+    let _guard = subscribe();
+    let pool = Pool::new(64 << 20);
+    let (mut pair, client, server) = held_as_nginx(&pool);
+    let first = pair.client_streams(client).open(Dir::Bi).unwrap();
+    read_whole(&mut pair, client, server, first);
     for _ in 0..4 {
         let next = pair.client_streams(client).open(Dir::Bi).unwrap();
         assert_eq!(write(&mut pair, client, next, 4 << 20), 64 << 10);
@@ -236,4 +247,37 @@ fn a_request_after_a_read_one_gets_its_window_with_its_headers() {
     assert_eq!(write(&mut pair, client, unlike, 4 << 20), 64 << 10);
     assert_eq!(read(&mut pair, server, unlike, 200), 200);
     assert_eq!(write(&mut pair, client, unlike, 4 << 20), 0);
+}
+
+#[test]
+fn requests_that_wait_get_the_window_the_one_before_them_earned_and_keep_it() {
+    let _guard = subscribe();
+    let pool = Pool::new(64 << 20);
+    let (mut pair, client, server) = held_as_nginx(&pool);
+    let posts: Vec<_> = (0..4)
+        .map(|_| {
+            let post = pair.client_streams(client).open(Dir::Bi).unwrap();
+            assert_eq!(write(&mut pair, client, post, 4 << 20), 64 << 10);
+            assert_eq!(read(&mut pair, server, post, 200), 200);
+            post
+        })
+        .collect();
+    let idle = pair.client_streams(client).open(Dir::Bi).unwrap();
+    assert_eq!(write(&mut pair, client, idle, 300), 300);
+    assert_eq!(read(&mut pair, server, idle, 200), 200);
+    read_whole(&mut pair, client, server, posts[0]);
+    for &post in &posts[1..] {
+        assert!(write(&mut pair, client, post, 4 << 20) >= 960 << 10);
+        read_whole(&mut pair, client, server, post);
+    }
+    let late = pair.client_streams(client).open(Dir::Bi).unwrap();
+    assert_eq!(write(&mut pair, client, late, 1 << 20), 64 << 10);
+    assert_eq!(read(&mut pair, server, late, 200), 200);
+    std::thread::sleep(Duration::from_millis(1100));
+    read_whole(&mut pair, client, server, late);
+    let next = pair.client_streams(client).open(Dir::Bi).unwrap();
+    assert_eq!(write(&mut pair, client, next, 4 << 20), 64 << 10);
+    assert_eq!(read(&mut pair, server, next, 200), 200);
+    assert!(write(&mut pair, client, next, 4 << 20) >= 960 << 10);
+    assert_eq!(write(&mut pair, client, idle, 4 << 20), (64 << 10) - 300);
 }

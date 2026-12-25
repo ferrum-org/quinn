@@ -936,7 +936,10 @@ HTTP/3 connections take from the one its HTTP/2 connections do.
 - A stream goes on with the window the last one read to its end had earned, up
   to 1 MiB: the POSTs of one upload do not each start over. A request has it as
   soon as its headers are read, not once half of its first credit is (patch 33),
-  so POSTs that wait for the one before them are received meanwhile.
+  and one that waits with half of that credit sent has it once an earlier one
+  ends: the POSTs behind the one being read are received meanwhile, not each a
+  round trip after it. The second a window is to be read within starts with the
+  body, not with the headers of a request that has yet to wait its turn.
 - A stream's first 64 KiB (less if the connection's window is under 8 MiB: a
   128th of it) are its own. Past them its window is renewed only as far as the
   account lends; a window already promised stays until it is used.

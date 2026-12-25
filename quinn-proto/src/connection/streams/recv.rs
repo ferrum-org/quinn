@@ -435,7 +435,7 @@ impl<'a> Chunks<'a> {
             }
             RecvState::Recv { size } => {
                 if size == Some(rs.end) && rs.assembler.bytes_read() == rs.end {
-                    self.streams.bequeath_window(self.id, rs);
+                    self.streams.bequeath_window(self.id, rs, self.pending);
                     let state = mem::replace(&mut self.state, ChunksState::Finished);
                     // At this point if we have `rs` self.state must be `ChunksState::Readable`
                     let recv = match state {
@@ -481,6 +481,7 @@ impl<'a> Chunks<'a> {
         // recorded by `stream_freed` calls in `next`.
         let mut should_transmit = self.streams.queue_max_stream_id(self.pending);
 
+        should_transmit |= !self.pending.max_stream_data.is_empty();
         let mut covered = 0;
         // If the stream hasn't finished, we may need to issue stream-level flow control credit
         if let ChunksState::Readable(mut rs) = state {

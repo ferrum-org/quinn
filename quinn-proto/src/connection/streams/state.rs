@@ -1169,7 +1169,10 @@ impl StreamsState {
     /// connection's window.
     pub(super) fn lend_window(&mut self, rs: &mut Recv, id: StreamId, read: u64) -> (bool, bool) {
         let first = self.initial_recv_max_data(id);
-        rs.earn(read, first);
+        match rs.assembler.bytes_read() < self.raised_credit_after {
+            true => rs.earned.read_head(read, first),
+            false => rs.earn(read, first),
+        }
         let inherits = id.dir() == Dir::Bi && self.earned_window > first;
         let read_enough = inherits || rs.assembler.bytes_read() >= self.raised_credit_after;
         if !rs.can_send_flow_control() || !read_enough {
@@ -1187,10 +1190,30 @@ impl StreamsState {
         )
     }
 
-    /// XRAY-PATCH 47: the next stream goes on with the window `rs` had earned.
-    pub(super) fn bequeath_window(&mut self, id: StreamId, rs: &Recv) {
-        if rs.end > self.initial_recv_max_data(id) {
-            self.earned_window = rs.earned.window();
+    /// XRAY-PATCH 47: the next stream goes on with the window `rs` had earned, and
+    /// so do the requests that have sent most of their first credit and wait.
+    pub(super) fn bequeath_window(&mut self, id: StreamId, rs: &Recv, pending: &mut Retransmits) {
+        let first = self.initial_recv_max_data(id);
+        if rs.end <= first {
+            return;
+        }
+        let before = mem::replace(&mut self.earned_window, rs.earned.window());
+        let Some(lender) = &self.lender else { return };
+        if id.dir() != Dir::Bi || self.earned_window <= before {
+            return;
+        }
+        let most = (self.stream_receive_window).max(self.max_stream_receive_window);
+        for (&waiting, rs) in &mut self.recv {
+            let Some(rs) = rs.as_mut().and_then(|rs| rs.as_open_recv_mut()) else {
+                continue;
+            };
+            let waits = rs.earned.first() > 0 && rs.end >= self.raised_credit_after;
+            if waiting.dir() == Dir::Bi && waits && rs.can_send_flow_control() {
+                rs.inherit_window(first, self.earned_window);
+                if rs.borrow_window(lender, most) {
+                    pending.max_stream_data.insert(waiting);
+                }
+            }
         }
     }
 

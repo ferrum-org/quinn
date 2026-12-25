@@ -88,6 +88,13 @@ impl Earned {
         }
     }
 
+    /// Counts `read` bytes of what comes before a body that may yet wait its turn.
+    pub(super) fn read_head(&mut self, read: u64, first: u64) {
+        self.first = first;
+        self.window = self.window.max(first);
+        self.read += read;
+    }
+
     /// Counts `read` bytes of a stream that had `window`, and `first` at the start.
     pub(super) fn read(&mut self, read: u64, first: u64, window: u64) {
         let now = Instant::now();
