@@ -201,6 +201,12 @@ fn a_window_doubles_as_it_is_read_and_past_1_mib_only_if_the_network_is_waited_f
             assert!(windows[0] <= first.max(128 << 10), "{windows:?}");
             assert!(windows.windows(2).all(|w| w[1] <= 2 * w[0]), "{windows:?}");
             assert_eq!(windows.iter().max(), Some(&most), "{windows:?}");
+            let mut sent = 0;
+            for _ in 0..4 {
+                sent = write(&mut pair, client, s, 32 << 20);
+                assert_eq!(read(&mut pair, server, s, sent), sent);
+            }
+            assert_eq!(sent, 1 << 20);
             pair.client_send(client, s).finish().unwrap();
             pair.drive();
             read(&mut pair, server, s, usize::MAX);

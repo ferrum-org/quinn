@@ -7,7 +7,8 @@ const START: u64 = 64 << 10;
 const STREAMS: u64 = 128;
 const READ_WITHIN: Duration = Duration::from_secs(1);
 const FREELY: u64 = 1 << 20;
-const WAITED_PART: u32 = 4;
+const WAITED_PART: u32 = 2;
+const BEHIND_PART: u32 = 8;
 
 /// XRAY-PATCH 47: memory for what peers send and the application has not read,
 /// shared by the connections given it ([`TransportConfig::receive_budget`]).
@@ -55,7 +56,8 @@ impl Lender {
 }
 
 /// The window a stream has earned: one read within a second doubles, and past
-/// 1 MiB only if its reader waited for the network a quarter of that time.
+/// 1 MiB only if its reader waited for the network half of that time or more;
+/// if it waited less than an eighth, the window halves, down to 1 MiB.
 #[derive(Debug, Default)]
 pub(super) struct Earned {
     first: u64,
@@ -105,6 +107,8 @@ impl Earned {
             self.window = self.window.min(window / 2).max(first);
         } else if self.read < window {
             return;
+        } else if window > FREELY && self.waited * BEHIND_PART < took {
+            self.window = self.window.min((window / 2).max(FREELY)).max(first);
         } else if window < FREELY || self.waited * WAITED_PART >= took {
             self.window = self.window.max(window.saturating_mul(2));
         }
