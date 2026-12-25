@@ -918,9 +918,9 @@ acked past them releases them without going through the range set.
 
 ## 47. Receive windows out of a shared budget
 
-`connection/streams/budget.rs`, `TransportConfig::receive_budget` (off by
+`connection/streams/budget.rs`, `TransportConfig::receive_account` (off by
 default; Hysteria and MASQUE leave it off). The budget itself belongs to the
-application (`ReceiveBudget`, one `ReceiveAccount` per connection), so ferrum's
+application, which gives each connection's config its own `ReceiveAccount`, so ferrum's
 HTTP/3 connections take from the one its HTTP/2 connections do.
 
 - The transport parameters do not change, and no credit is taken back. The
@@ -934,7 +934,9 @@ HTTP/3 connections take from the one its HTTP/2 connections do.
   read, took the budget for streams nobody went on reading and left another
   connection a third of its speed.
 - A stream goes on with the window the last one read to its end had earned, up
-  to 1 MiB: the POSTs of one upload do not each start over.
+  to 1 MiB: the POSTs of one upload do not each start over. A request has it as
+  soon as its headers are read, not once half of its first credit is (patch 33),
+  so POSTs that wait for the one before them are received meanwhile.
 - A stream's first 64 KiB (less if the connection's window is under 8 MiB: a
   128th of it) are its own. Past them its window is renewed only as far as the
   account lends; a window already promised stays until it is used.

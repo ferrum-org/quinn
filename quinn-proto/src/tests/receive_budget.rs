@@ -6,7 +6,7 @@ use std::sync::{
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 use super::*;
-use crate::{ReceiveAccount, ReceiveBudget};
+use crate::ReceiveAccount;
 
 #[derive(Debug, Clone)]
 struct Pool {
@@ -24,12 +24,6 @@ impl Pool {
 
     fn free(&self) -> u64 {
         self.size - self.used.load(SeqCst)
-    }
-}
-
-impl ReceiveBudget for Pool {
-    fn account(&self) -> Arc<dyn ReceiveAccount> {
-        Arc::new(self.clone())
     }
 }
 
@@ -62,7 +56,7 @@ fn pair_on(
     transport
         .stream_receive_window(stream.into())
         .receive_window(connection.into())
-        .receive_budget(Some(Arc::new(pool.clone())));
+        .receive_account(Some(Arc::new(pool.clone())));
     let server = ServerConfig {
         transport: Arc::new(transport),
         ..server_config()
@@ -178,7 +172,7 @@ fn a_window_doubles_as_it_is_read_and_past_1_mib_only_if_the_network_is_waited_f
             .stream_receive_window((64u32 << 10).into())
             .raised_stream_receive_window(Some((2u32 << 20).into()))
             .receive_window((32u32 << 20).into())
-            .receive_budget(Some(Arc::new(pool.clone())));
+            .receive_account(Some(Arc::new(pool.clone())));
         let server = ServerConfig {
             transport: Arc::new(transport),
             ..server_config()
@@ -206,4 +200,40 @@ fn a_window_doubles_as_it_is_read_and_past_1_mib_only_if_the_network_is_waited_f
             read(&mut pair, server, s, usize::MAX);
         }
     }
+}
+
+#[test]
+fn a_request_after_a_read_one_gets_its_window_with_its_headers() {
+    let _guard = subscribe();
+    let pool = Pool::new(64 << 20);
+    let mut transport = TransportConfig::default();
+    transport
+        .stream_receive_window((64u32 << 10).into())
+        .raised_stream_receive_window(Some((2u32 << 20).into()))
+        .receive_window((8u32 << 20).into())
+        .receive_account(Some(Arc::new(pool.clone())));
+    let server = ServerConfig {
+        transport: Arc::new(transport),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let (client, server) = pair.connect();
+    (pair.server_conn_mut(server)).set_receive_window((8u32 << 20).into());
+    let first = pair.client_streams(client).open(Dir::Bi).unwrap();
+    while read(&mut pair, server, first, usize::MAX) < 1 << 20 {
+        write(&mut pair, client, first, 1 << 20);
+    }
+    pair.client_send(client, first).finish().unwrap();
+    pair.drive();
+    read(&mut pair, server, first, usize::MAX);
+    for _ in 0..4 {
+        let next = pair.client_streams(client).open(Dir::Bi).unwrap();
+        assert_eq!(write(&mut pair, client, next, 4 << 20), 64 << 10);
+        assert_eq!(read(&mut pair, server, next, 200), 200);
+        assert!(write(&mut pair, client, next, 4 << 20) >= 960 << 10);
+    }
+    let unlike = pair.client_streams(client).open(Dir::Uni).unwrap();
+    assert_eq!(write(&mut pair, client, unlike, 4 << 20), 64 << 10);
+    assert_eq!(read(&mut pair, server, unlike, 200), 200);
+    assert_eq!(write(&mut pair, client, unlike, 4 << 20), 0);
 }

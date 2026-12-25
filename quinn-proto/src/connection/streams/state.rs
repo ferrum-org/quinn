@@ -2,13 +2,14 @@ use std::{
     collections::{VecDeque, hash_map},
     convert::TryFrom,
     mem,
+    sync::Arc,
 };
 
 use bytes::BufMut;
 use rustc_hash::FxHashMap;
 use tracing::{debug, error, trace};
 
-use super::budget::{Lender, ReceiveBudget};
+use super::budget::{Lender, ReceiveAccount};
 use super::{
     PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit, StreamEvent,
     StreamHalf, ThinRetransmits, WindowTuning,
@@ -1116,9 +1117,9 @@ impl StreamsState {
     }
 
     /// XRAY-PATCH 47: windows grow, and unread data leaves the connection's
-    /// window, on what `budget` lends.
-    pub(crate) fn lend_from(&mut self, budget: &dyn ReceiveBudget) {
-        self.lender = Some(Lender::new(budget, self.receive_window));
+    /// window, on what `account` lends.
+    pub(crate) fn lend_from(&mut self, account: Arc<dyn ReceiveAccount>) {
+        self.lender = Some(Lender::new(account, self.receive_window));
     }
 
     /// The `max_stream_data` a new receive half of `id` starts from: what
@@ -1169,7 +1170,9 @@ impl StreamsState {
     pub(super) fn lend_window(&mut self, rs: &mut Recv, id: StreamId, read: u64) -> (bool, bool) {
         let first = self.initial_recv_max_data(id);
         rs.earn(read, first);
-        if !rs.can_send_flow_control() || rs.assembler.bytes_read() < self.raised_credit_after {
+        let inherits = id.dir() == Dir::Bi && self.earned_window > first;
+        let read_enough = inherits || rs.assembler.bytes_read() >= self.raised_credit_after;
+        if !rs.can_send_flow_control() || !read_enough {
             return (false, false);
         }
         rs.inherit_window(first, self.earned_window);

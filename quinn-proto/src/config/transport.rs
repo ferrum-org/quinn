@@ -8,7 +8,7 @@ use qlog::streamer::QlogStreamer;
 #[cfg(feature = "qlog")]
 use crate::QlogStream;
 use crate::{
-    Duration, INITIAL_MTU, MAX_UDP_PAYLOAD, ReceiveBudget, VarInt, VarIntBoundsExceeded,
+    Duration, INITIAL_MTU, MAX_UDP_PAYLOAD, ReceiveAccount, VarInt, VarIntBoundsExceeded,
     congestion, connection::qlog::QlogSink,
 };
 
@@ -34,7 +34,7 @@ pub struct TransportConfig {
     pub(crate) max_stream_receive_window: VarInt,
     pub(crate) max_receive_window: VarInt,
     pub(crate) raised_stream_receive_window: Option<VarInt>,
-    pub(crate) receive_budget: Option<Arc<dyn ReceiveBudget>>,
+    pub(crate) receive_account: Option<Arc<dyn ReceiveAccount>>,
     pub(crate) send_window: u64,
     pub(crate) send_fairness: bool,
     pub(crate) stream_packet_boundary: Option<u64>,
@@ -169,13 +169,13 @@ impl TransportConfig {
         self
     }
 
-    /// XRAY-PATCH 47: what the application has not read is counted in `budget`,
-    /// shared with other connections. The configured windows are then upper
+    /// XRAY-PATCH 47: what the application has not read is counted in `account`,
+    /// that of the one connection given this config, in a budget shared with others. The configured windows are then upper
     /// bounds: past its first 64 KiB a stream's window is renewed only as far as
     /// the budget lends, and unread data the budget holds gives its connection
     /// credit back at once, so streams nobody reads stop no others.
-    pub fn receive_budget(&mut self, budget: Option<Arc<dyn ReceiveBudget>>) -> &mut Self {
-        self.receive_budget = budget;
+    pub fn receive_account(&mut self, account: Option<Arc<dyn ReceiveAccount>>) -> &mut Self {
+        self.receive_account = account;
         self
     }
 
@@ -505,7 +505,7 @@ impl Default for TransportConfig {
             max_stream_receive_window: VarInt(0),
             max_receive_window: VarInt(0),
             raised_stream_receive_window: None,
-            receive_budget: None,
+            receive_account: None,
             send_window: (8 * STREAM_RWND).into(),
             send_fairness: true,
             stream_packet_boundary: None,
@@ -556,7 +556,7 @@ impl fmt::Debug for TransportConfig {
             max_stream_receive_window,
             max_receive_window,
             raised_stream_receive_window,
-            receive_budget,
+            receive_account,
             send_window,
             send_fairness,
             stream_packet_boundary,
@@ -597,7 +597,7 @@ impl fmt::Debug for TransportConfig {
             .field("max_stream_receive_window", max_stream_receive_window)
             .field("max_receive_window", max_receive_window)
             .field("raised_stream_receive_window", raised_stream_receive_window)
-            .field("receive_budget", receive_budget)
+            .field("receive_account", receive_account)
             .field("send_window", send_window)
             .field("send_fairness", send_fairness)
             .field("stream_packet_boundary", stream_packet_boundary)
