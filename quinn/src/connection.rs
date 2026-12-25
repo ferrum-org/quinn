@@ -656,6 +656,11 @@ impl Connection {
         conn.wake();
     }
 
+    /// See [`proto::Connection::set_max_pto()`]
+    pub fn set_max_pto(&self, max_pto: Duration) {
+        self.0.state.lock("set_max_pto").inner.set_max_pto(max_pto);
+    }
+
     /// See [`proto::TransportConfig::send_window()`]
     pub fn set_send_window(&self, send_window: u64) {
         let mut conn = self.0.state.lock("set_send_window");

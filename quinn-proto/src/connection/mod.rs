@@ -237,6 +237,8 @@ pub struct Connection {
     //
     /// The number of times a PTO has been sent without receiving an ack.
     pto_count: u32,
+    /// XRAY-PATCH §50: see [`Connection::set_max_pto`]
+    max_pto: Duration,
 
     //
     // Congestion Control
@@ -396,6 +398,7 @@ impl Connection {
             next_bundled_ack_time: None,
 
             pto_count: 0,
+            max_pto: MAX_PTO,
 
             app_limited: false,
             congestion_acked: Vec::new(),
@@ -1669,6 +1672,13 @@ impl Connection {
         self.streams.max_concurrent(dir)
     }
 
+    /// XRAY-PATCH §50: the longest pause between probes nobody answers, 60 s
+    /// unless set, and never below three times the path's least round trip.
+    /// It counts from the next packet sent on.
+    pub fn set_max_pto(&mut self, max_pto: Duration) {
+        self.max_pto = max_pto;
+    }
+
     /// See [`TransportConfig::send_window()`]
     pub fn set_send_window(&mut self, send_window: u64) {
         self.streams.set_send_window(send_window);
@@ -2155,6 +2165,7 @@ impl Connection {
     fn pto_time_and_space(&self, now: Instant) -> Option<(Instant, SpaceId)> {
         let backoff = 2u32.pow(self.pto_count.min(MAX_BACKOFF_EXPONENT));
         let mut duration = self.path.rtt.pto_base() * backoff;
+        let max_pto = self.max_pto.max(3 * self.path.rtt.min());
 
         if self.path.in_flight.ack_eliciting == 0 {
             debug_assert!(!self.peer_completed_address_validation());
@@ -2162,7 +2173,7 @@ impl Connection {
                 SpaceId::Handshake => SpaceId::Handshake,
                 _ => SpaceId::Initial,
             };
-            return Some((now + duration.min(self.config.max_pto), space));
+            return Some((now + duration.min(max_pto), space));
         }
 
         let mut result = None;
@@ -2182,7 +2193,7 @@ impl Connection {
                 Some(time) => time,
                 None => continue,
             };
-            let pto = last_ack_eliciting + duration.min(self.config.max_pto);
+            let pto = last_ack_eliciting + duration.min(max_pto);
             if result.is_none_or(|(earliest_pto, _)| pto < earliest_pto) {
                 result = Some((pto, space));
             }
@@ -4589,6 +4600,9 @@ fn release_idle_congestion_list(
         list.shrink_to(CONGESTION_LIST_RETAINED);
     }
 }
+
+/// XRAY-PATCH §16: quic-go's `maxPTODuration`, the longest backed-off PTO
+const MAX_PTO: Duration = Duration::from_secs(60);
 
 /// XRAY-PATCH §20: quic-go's `MaxUndecryptablePackets`
 const MAX_UNDECRYPTABLE_PACKETS: usize = 32;

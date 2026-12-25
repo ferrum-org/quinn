@@ -6539,27 +6539,27 @@ fn a_late_packet_is_not_counted_as_lost() {
     assert_eq!((path.lost_packets, path.lost_bytes), (0, 0));
 }
 
-fn connect_with_max_pto(max_pto: Option<Duration>) -> (Pair, ConnectionHandle) {
+fn connect_with_max_pto(max_pto: Option<Duration>, latency: Duration) -> (Pair, ConnectionHandle) {
     let mut transport = TransportConfig::default();
-    transport.max_idle_timeout(None);
-    if let Some(max_pto) = max_pto {
-        transport.max_pto(max_pto);
-    }
+    transport
+        .max_idle_timeout(None)
+        .handshake_idle_timeout(None);
+    let transport = Arc::new(transport);
     let mut client = client_config();
-    client.transport_config(Arc::new(transport));
+    client.transport_config(transport.clone());
     let mut pair = Pair::new(
         Default::default(),
         ServerConfig {
-            transport: Arc::new({
-                let mut transport = TransportConfig::default();
-                transport.max_idle_timeout(None);
-                transport
-            }),
+            transport,
             ..server_config()
         },
     );
+    pair.latency = latency;
     let (client_ch, _) = pair.connect_with(client);
     pair.drive();
+    if let Some(max_pto) = max_pto {
+        pair.client_conn_mut(client_ch).set_max_pto(max_pto);
+    }
     (pair, client_ch)
 }
 
@@ -6579,7 +6579,8 @@ fn next_client_packet(pair: &mut Pair) -> Instant {
 fn the_pause_between_unanswered_probes_grows_to_max_pto() {
     let _guard = subscribe();
     for (max_pto, longest) in [(Some(4), 4), (None, 60)] {
-        let (mut pair, client_ch) = connect_with_max_pto(max_pto.map(Duration::from_secs));
+        let (mut pair, client_ch) =
+            connect_with_max_pto(max_pto.map(Duration::from_secs), Duration::ZERO);
         pair.client_conn_mut(client_ch).ping();
         pair.drive_client();
         pair.server.inbound.clear();
@@ -6599,7 +6600,7 @@ fn an_ack_held_back_by_an_outage_does_not_put_the_next_probe_off() {
     const OUTAGE: Duration = Duration::from_secs(12);
     const MAX_PTO: Duration = Duration::from_secs(4);
     for (max_pto, is_soon) in [(Some(MAX_PTO), true), (None, false)] {
-        let (mut pair, client_ch) = connect_with_max_pto(max_pto);
+        let (mut pair, client_ch) = connect_with_max_pto(max_pto, Duration::ZERO);
         pair.client_conn_mut(client_ch).ping();
         pair.drive_client();
         pair.drive_server();
@@ -6627,4 +6628,22 @@ fn an_ack_held_back_by_an_outage_does_not_put_the_next_probe_off() {
         };
         assert_eq!(silent <= MAX_PTO, is_soon, "{silent:?}");
     }
+}
+
+#[test]
+fn a_round_trip_longer_than_max_pto_is_not_probed_for_ever() {
+    let _guard = subscribe();
+    let max_pto = Duration::from_secs(4);
+    let (mut pair, client_ch) = connect_with_max_pto(Some(max_pto), Duration::from_millis(2500));
+    let rtt = pair.client_conn_mut(client_ch).rtt();
+    assert!(rtt >= Duration::from_secs(5), "{rtt:?}");
+    let sent = |pair: &mut Pair| pair.client_conn_mut(client_ch).stats().udp_tx.datagrams;
+    let before = sent(&mut pair);
+    pair.client_conn_mut(client_ch).ping();
+    for _ in 0..100 {
+        if !pair.step() {
+            break;
+        }
+    }
+    assert_eq!(sent(&mut pair) - before, 1);
 }
