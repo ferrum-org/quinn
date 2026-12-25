@@ -999,6 +999,36 @@ smoothed round trip cannot serve here, an outage inflates it. Tests:
 `tests::an_ack_held_back_by_an_outage_does_not_put_the_next_probe_off`,
 `tests::a_round_trip_longer_than_max_pto_is_not_probed_for_ever`.
 
+## 51. An abandoned handshake ends like nginx's
+
+`connection/mod.rs` (`handle_timeout`, `reset_idle_timeout`,
+`on_loss_detection_timeout`, `repeat_handshake_flight`, `poll_transmit`) and
+`connection/spaces.rs` (`maybe_queue_probe`), for a server with
+`ServerShape::Nginx` and only until the handshake completes. A client that left
+could tell such a server from nginx 1.30:
+
+- it kept the handshake for 60 s whatever idle timeout the client advertised;
+  nginx forgets it silently after the shorter of the two idle timeouts, and
+  after 60 s (`client_header_timeout`) sends CONNECTION_CLOSE with code 0, one
+  datagram per encryption level. So does the server now, without an ACK in it;
+- it answered silence with its flight again, datagrams of 960-1200 bytes that
+  used up what an unvalidated address may be sent, and then said nothing. nginx
+  sends two PINGs per level (`ngx_quic_pto_handler`), 57 bytes each, and so does
+  the server now. The first come after 1 s with an `initial_rtt` of 500 ms.
+
+PINGs alone would cost a client whose flight was lost a round trip. nginx makes
+up for it by sending the flight again once the client repeats its ClientHello
+(`ngx_quic_handle_crypto_frame`, "speeding up handshake completion"), what was
+sent before leaving the congestion window. The server does the same, and, unlike
+nginx, also when the client's probe is a PING: a client whose ClientHello was
+acknowledged has nothing else to send.
+
+Handshakes of 1500 connections, 50 ms round trip, both ways losing, before and
+after: 5% p95 381 and 300 ms; 15% p95 700 and 668 ms, none failed; 30% mean 661
+and 640 ms, p95 1975 and 1756 ms, 0 and 7 failed (250 ms round trip: 28 and 17).
+Tests: `tests::an_abandoned_handshake_ends_like_nginx_s`,
+`tests::a_client_that_misses_the_server_flight_gets_it_again_on_its_first_probe`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:

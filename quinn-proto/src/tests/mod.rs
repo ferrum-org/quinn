@@ -2520,6 +2520,93 @@ fn server_handshake_deadline_follows_the_shape() {
     }
 }
 
+fn nginx_server_config() -> ServerConfig {
+    let mut transport = TransportConfig::default();
+    transport
+        .server_shape(ServerShape::Nginx)
+        .handshake_idle_timeout(Some(Duration::from_secs(60)))
+        .max_idle_timeout(Some(Duration::from_secs(75).try_into().unwrap()))
+        .initial_rtt(Duration::from_millis(500));
+    let mut config = server_config();
+    config.transport = Arc::new(transport);
+    config
+}
+
+fn sent_to_an_abandoned_handshake(client_idle: Duration) -> (Vec<(u64, usize)>, Duration, Pair) {
+    let mut pair = Pair::new(Default::default(), nginx_server_config());
+    let mut transport = TransportConfig::default();
+    transport
+        .max_idle_timeout(Some(client_idle.try_into().unwrap()))
+        .handshake_idle_timeout(None);
+    let mut client = client_config();
+    client.transport_config(Arc::new(transport));
+    let start = pair.time;
+    pair.begin_connect(client);
+    pair.drive_client();
+    let mut sent = Vec::new();
+    loop {
+        pair.client.inbound.clear();
+        pair.drive_server();
+        let at = (pair.time - start).as_secs();
+        sent.extend(
+            pair.client
+                .inbound
+                .iter()
+                .map(|(.., sent)| (at, sent.len())),
+        );
+        let server = pair.server.connections.values().next();
+        if server.is_none_or(|server| server.is_closed()) {
+            return (sent, pair.time - start, pair);
+        }
+        pair.time = pair.server.next_wakeup().unwrap().max(pair.time);
+    }
+}
+
+#[test]
+fn an_abandoned_handshake_ends_like_nginx_s() {
+    let _guard = subscribe();
+    let (sent, _, mut pair) = sent_to_an_abandoned_handshake(Duration::from_secs(600));
+    let late: Vec<_> = sent.iter().filter(|(at, _)| *at > 0).collect();
+    let times: Vec<_> = late.iter().map(|(at, _)| *at).collect();
+    let probes = [1, 3, 7, 15, 31].map(|at| [at; 4]).concat();
+    assert_eq!(times, [probes, vec![60; 3]].concat());
+    assert!(late.iter().all(|(_, size)| *size < 60), "{late:?}");
+    let client_ch = *pair.client.connections.keys().next().unwrap();
+    pair.drive_client();
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::ConnectionLost {
+            reason: ConnectionError::ConnectionClosed(frame::ConnectionClose {
+                error_code: TransportErrorCode::NO_ERROR,
+                ..
+            }),
+        })
+    );
+
+    let (sent, took, _) = sent_to_an_abandoned_handshake(Duration::from_secs(30));
+    assert_eq!(sent.last().unwrap().0, 15);
+    assert_eq!(took, Duration::from_secs(30));
+}
+
+#[test]
+fn a_client_that_misses_the_server_flight_gets_it_again_on_its_first_probe() {
+    let _guard = subscribe();
+    let mut pair = Pair::new(Default::default(), nginx_server_config());
+    pair.latency = Duration::from_millis(25);
+    let start = pair.time;
+    let client_ch = pair.begin_connect(client_config());
+    pair.drive_client();
+    pair.time += pair.latency;
+    pair.drive_server();
+    assert!(!pair.client.inbound.is_empty());
+    pair.client.inbound.clear();
+    while pair.client_conn_mut(client_ch).is_handshaking() {
+        assert!(pair.step());
+    }
+    let took = pair.time - start;
+    assert!(took < Duration::from_millis(300), "{took:?}");
+}
+
 #[test]
 fn handshake_idle_timeout_gives_way_to_the_idle_timeout_once_connected() {
     let _guard = subscribe();

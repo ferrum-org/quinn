@@ -226,6 +226,7 @@ pub struct Connection {
     /// Responses to PATH_CHALLENGE frames
     path_responses: PathResponses,
     close: bool,
+    close_sent_in: Option<SpaceId>,
 
     //
     // ACK frequency
@@ -388,6 +389,7 @@ impl Connection {
 
             path_responses: PathResponses::default(),
             close: false,
+            close_sent_in: None,
 
             ack_frequency: AckFrequencyState::new(match (config.local_ack_delay, firefox) {
                 // The `max_ack_delay` it advertises (patches 40, 22).
@@ -572,10 +574,11 @@ impl Connection {
         }
 
         // If we need to send a probe, make sure we have something to send.
+        let bare_probes = self.shakes_hands_as_nginx();
         for space in SpaceId::iter() {
             let request_immediate_ack =
                 space == SpaceId::Data && self.peer_supports_ack_frequency();
-            self.spaces[space].maybe_queue_probe(request_immediate_ack, &self.streams);
+            self.spaces[space].maybe_queue_probe(request_immediate_ack, bare_probes, &self.streams);
         }
 
         // Check whether we need to send a close message
@@ -629,6 +632,10 @@ impl Connection {
         // so we cannot trivially rewrite it to take advantage of `SpaceId::iter()`.
         while space_idx < spaces.len() {
             let space_id = spaces[space_idx];
+            if close && self.close_sent_in >= Some(space_id) {
+                space_idx += 1;
+                continue;
+            }
             // Number of bytes available for frames if this is a 1-RTT packet. We're guaranteed to
             // be able to send an individual frame at least this large in the next 1-RTT
             // packet. This could be generalized to support every space, but it's only needed to
@@ -944,8 +951,13 @@ impl Connection {
             coalesce = coalesce && !builder.short_header;
 
             // https://tools.ietf.org/html/draft-ietf-quic-transport-34#section-14.1
-            pad_datagram |=
-                space_id == SpaceId::Initial && (self.side.is_client() || ack_eliciting);
+            let bare_probe = bare_probes
+                && self.spaces[space_id].ping_pending
+                && self.spaces[space_id].pending.is_empty(&self.streams);
+            coalesce = coalesce && !bare_probe;
+            pad_datagram |= space_id == SpaceId::Initial
+                && (self.side.is_client() || ack_eliciting)
+                && !bare_probe;
             zero_pad_datagram |= firefox && space_id == SpaceId::Initial;
 
             if close {
@@ -954,7 +966,7 @@ impl Connection {
                 // a better approximate on what data has been processed. This is
                 // especially important with ack delay, since the peer might not
                 // have gotten any other ACK for the data earlier on.
-                if !self.spaces[space_id].pending_acks.ranges().is_empty() {
+                if !self.spaces[space_id].pending_acks.ranges().is_empty() && !self.nginx_server() {
                     // Reserve room for CONNECTION_CLOSE even when an Initial token leaves
                     // little space after the header.
                     Self::try_populate_acks(
@@ -998,12 +1010,17 @@ impl Connection {
                 if space_id == self.highest_space {
                     // Don't send another close packet
                     self.close = false;
+                    self.close_sent_in = None;
                     // `CONNECTION_CLOSE` is the final packet
                     break;
                 } else {
                     // Send a close frame in every possible space for robustness, per RFC9000
                     // "Immediate Close during the Handshake". Don't bother trying to send anything
                     // else.
+                    if self.nginx_server() {
+                        self.close_sent_in = Some(space_id);
+                        coalesce = false;
+                    }
                     space_idx += 1;
                     continue;
                 }
@@ -1275,6 +1292,10 @@ impl Connection {
         self.side.is_server() && self.config.server_shape == crate::ServerShape::Nginx
     }
 
+    fn shakes_hands_as_nginx(&self) -> bool {
+        self.nginx_server() && self.state.is_handshake()
+    }
+
     /// Whether the datagram starting with `first_byte` is marked ECT(0)
     fn marks_ect0(&self, first_byte: u8) -> bool {
         // XRAY-PATCH 31: quic-go marks no datagram with a long-header packet;
@@ -1420,9 +1441,16 @@ impl Connection {
                     self.state = State::Drained;
                     self.endpoint_events.push_back(EndpointEventInner::Drained);
                 }
-                Timer::Idle => {
-                    self.kill(ConnectionError::TimedOut);
-                }
+                Timer::Idle => match self.handshake_deadline {
+                    Some(deadline) if self.shakes_hands_as_nginx() && now >= deadline => {
+                        self.close_inner(
+                            now,
+                            Close::Connection(TransportError::NO_ERROR("").into()),
+                        );
+                        self.error = Some(ConnectionError::TimedOut);
+                    }
+                    _ => self.kill(ConnectionError::TimedOut),
+                },
                 Timer::KeepAlive => {
                     trace!("sending keep-alive");
                     self.ping();
@@ -1969,7 +1997,12 @@ impl Connection {
             // Conventional loss probe
             _ => 2,
         };
-        self.spaces[space].loss_probes = self.spaces[space].loss_probes.saturating_add(count);
+        let nginx = self.shakes_hands_as_nginx();
+        for id in SpaceId::iter() {
+            if id == space || (nginx && self.spaces[id].has_in_flight()) {
+                self.spaces[id].loss_probes = self.spaces[id].loss_probes.saturating_add(count);
+            }
+        }
         self.pto_count = self.pto_count.saturating_add(1);
         self.set_loss_detection_timer(now);
     }
@@ -2327,6 +2360,10 @@ impl Connection {
             self.config.handshake_idle_timeout,
             self.handshake_deadline,
         ) {
+            let idle = match self.idle_timeout {
+                Some(negotiated) if self.nginx_server() => cmp::min(idle, negotiated),
+                _ => idle,
+            };
             self.timers.set(Timer::Idle, cmp::min(now + idle, deadline));
             return;
         }
@@ -2476,6 +2513,12 @@ impl Connection {
             ));
         }
 
+        if space == SpaceId::Initial
+            && self.nginx_server()
+            && end <= self.spaces[space].crypto_stream.bytes_read()
+        {
+            self.repeat_handshake_flight();
+        }
         let repeated = space == SpaceId::Handshake && self.side.is_client();
         let space = &mut self.spaces[space];
         if repeated && end <= space.crypto_stream.bytes_read() && space.has_in_flight() {
@@ -2499,6 +2542,15 @@ impl Connection {
         }
 
         Ok(())
+    }
+
+    fn repeat_handshake_flight(&mut self) {
+        for id in [SpaceId::Initial, SpaceId::Handshake] {
+            for info in mem::take(&mut self.spaces[id].sent_packets).into_values() {
+                self.remove_in_flight(&info);
+                self.spaces[id].pending |= info.retransmits;
+            }
+        }
     }
 
     fn write_crypto(&mut self) {
@@ -3113,6 +3165,7 @@ impl Connection {
 
             // Process frames
             match frame {
+                Frame::Ping if self.shakes_hands_as_nginx() => self.repeat_handshake_flight(),
                 Frame::Padding | Frame::Ping => {}
                 Frame::Crypto(frame) => {
                     self.read_crypto(packet.header.space(), &frame, payload_len)?;
@@ -3581,6 +3634,7 @@ impl Connection {
         pn: u64,
     ) -> SentFrames {
         let mut sent = SentFrames::default();
+        let bare_probes = self.shakes_hands_as_nginx();
         let space = &mut self.spaces[space_id];
         let is_0rtt = space_id == SpaceId::Data && space.crypto.is_none();
         space.pending_acks.maybe_ack_non_eliciting();
@@ -3922,7 +3976,9 @@ impl Connection {
         // but sending multiple ACKs for a single incoming packet is a waste of peer's resources,
         // so we have next_bundled_ack_time to control when to send ACKs.
         let any_frames_sent = buf.len() > pre_payload_len;
+        let bare_probe = bare_probes && buf.len() == pre_payload_len + 1;
         if any_frames_sent
+            && !bare_probe
             && sent.largest_acked.is_none()
             && self.next_bundled_ack_time.is_some_and(|time| time <= now)
             && space.pending_acks.can_send_with_other_frames()
