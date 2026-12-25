@@ -1674,11 +1674,13 @@ impl Connection {
         self.streams.set_send_window(send_window);
     }
 
-    /// XRAY-PATCH: writes may buffer up to two congestion windows: one in
-    /// flight, one queued behind it. The window only changes on ACKs, losses
-    /// and timers, after which the application polls (and writes) again.
     fn sync_congestion_limit(&mut self) {
-        self.streams.congestion_limit = self.path.congestion.window().saturating_mul(2);
+        let window = self.path.congestion.window();
+        let queue = (window / 2).max(MIN_WRITE_QUEUE);
+        self.streams.congestion_limit = window
+            .saturating_mul(2)
+            .min(self.path.in_flight.bytes.saturating_add(queue));
+        self.streams.congestion_resume = (queue - MIN_WRITE_QUEUE).min(queue / 2);
     }
 
     /// See [`TransportConfig::receive_window()`]
@@ -4542,6 +4544,8 @@ fn get_max_ack_delay(params: &TransportParameters) -> Duration {
 
 // Prevents overflow and improves behavior in extreme circumstances
 const MAX_BACKOFF_EXPONENT: u32 = 16;
+
+const MIN_WRITE_QUEUE: u64 = 128 * 1024;
 
 /// XRAY-PATCH §36: the entries (16 bytes each) an idle connection's §14 list keeps.
 const CONGESTION_LIST_RETAINED: usize = 64;

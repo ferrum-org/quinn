@@ -135,9 +135,10 @@ pub struct StreamsState {
     ///
     /// Note this may be less than `buffered_data` if the user has set a new value.
     pub(super) send_window: u64,
-    /// XRAY-PATCH: the connection keeps this at twice its congestion window, a
-    /// bound for `unacked_data` (quic-go buffers about one window).
+    /// XRAY-PATCH: a bound for `unacked_data` that the connection derives from its congestion
+    /// window (quic-go buffers about one window).
     pub(crate) congestion_limit: u64,
+    pub(crate) congestion_resume: u64,
     /// Configured upper bound for how much unacked data the peer can send us per stream
     pub(super) stream_receive_window: u64,
     /// XRAY-PATCH: auto-tuning ceilings for the stream and connection receive
@@ -220,6 +221,7 @@ impl StreamsState {
             unacked_data: 0,
             send_window,
             congestion_limit: u64::MAX,
+            congestion_resume: 0,
             stream_receive_window: stream_receive_window.into(),
             max_stream_receive_window: 0,
             max_receive_window: 0,
@@ -962,7 +964,8 @@ impl StreamsState {
             return Some(StreamEvent::Opened { dir });
         }
 
-        if self.write_limit() > 0 {
+        let congestion_room = self.congestion_limit.saturating_sub(self.unacked_data);
+        if self.write_limit() > 0 && congestion_room >= self.congestion_resume {
             while let Some(id) = self.connection_blocked.pop() {
                 let stream = match self.send.get_mut(&id).and_then(|s| s.as_mut()) {
                     None => continue,
