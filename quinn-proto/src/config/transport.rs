@@ -29,6 +29,7 @@ pub struct TransportConfig {
     pub(crate) max_concurrent_uni_streams: VarInt,
     pub(crate) max_idle_timeout: Option<VarInt>,
     pub(crate) handshake_idle_timeout: Option<Duration>,
+    pub(crate) max_pto: Duration,
     pub(crate) stream_receive_window: VarInt,
     pub(crate) receive_window: VarInt,
     pub(crate) max_stream_receive_window: VarInt,
@@ -121,6 +122,15 @@ impl TransportConfig {
     /// §19). `None`: quinn's `max_idle_timeout` throughout.
     pub fn handshake_idle_timeout(&mut self, value: Option<Duration>) -> &mut Self {
         self.handshake_idle_timeout = value;
+        self
+    }
+
+    /// The longest pause between probes nobody answers, 60 s by default
+    /// (quic-go's `maxPTODuration`, XRAY-PATCH §16). A connection that a
+    /// network outage silenced is back this long after the outage at the
+    /// latest (XRAY-PATCH §50).
+    pub fn max_pto(&mut self, value: Duration) -> &mut Self {
+        self.max_pto = value;
         self
     }
 
@@ -500,6 +510,8 @@ impl Default for TransportConfig {
             max_idle_timeout: Some(VarInt(30_000)),
             // XRAY-PATCH §19: quic-go's DefaultHandshakeIdleTimeout
             handshake_idle_timeout: Some(Duration::from_secs(5)),
+            // XRAY-PATCH §16: quic-go's `maxPTODuration`
+            max_pto: Duration::from_secs(60),
             stream_receive_window: STREAM_RWND.into(),
             receive_window: VarInt::MAX,
             max_stream_receive_window: VarInt(0),
@@ -551,6 +563,7 @@ impl fmt::Debug for TransportConfig {
             max_concurrent_uni_streams,
             max_idle_timeout,
             handshake_idle_timeout,
+            max_pto,
             stream_receive_window,
             receive_window,
             max_stream_receive_window,
@@ -592,6 +605,7 @@ impl fmt::Debug for TransportConfig {
             .field("max_concurrent_uni_streams", max_concurrent_uni_streams)
             .field("max_idle_timeout", max_idle_timeout)
             .field("handshake_idle_timeout", handshake_idle_timeout)
+            .field("max_pto", max_pto)
             .field("stream_receive_window", stream_receive_window)
             .field("receive_window", receive_window)
             .field("max_stream_receive_window", max_stream_receive_window)

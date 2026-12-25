@@ -6538,3 +6538,93 @@ fn a_late_packet_is_not_counted_as_lost() {
     let path = pair.client_conn_mut(client_ch).stats().path;
     assert_eq!((path.lost_packets, path.lost_bytes), (0, 0));
 }
+
+fn connect_with_max_pto(max_pto: Option<Duration>) -> (Pair, ConnectionHandle) {
+    let mut transport = TransportConfig::default();
+    transport.max_idle_timeout(None);
+    if let Some(max_pto) = max_pto {
+        transport.max_pto(max_pto);
+    }
+    let mut client = client_config();
+    client.transport_config(Arc::new(transport));
+    let mut pair = Pair::new(
+        Default::default(),
+        ServerConfig {
+            transport: Arc::new({
+                let mut transport = TransportConfig::default();
+                transport.max_idle_timeout(None);
+                transport
+            }),
+            ..server_config()
+        },
+    );
+    let (client_ch, _) = pair.connect_with(client);
+    pair.drive();
+    (pair, client_ch)
+}
+
+/// Lets the client alone run until it sends, and loses what it sent
+fn next_client_packet(pair: &mut Pair) -> Instant {
+    loop {
+        pair.time = pair.time.max(pair.client.next_wakeup().unwrap());
+        pair.drive_client();
+        if !pair.server.inbound.is_empty() {
+            pair.server.inbound.clear();
+            return pair.time;
+        }
+    }
+}
+
+#[test]
+fn the_pause_between_unanswered_probes_grows_to_max_pto() {
+    let _guard = subscribe();
+    for (max_pto, longest) in [(Some(4), 4), (None, 60)] {
+        let (mut pair, client_ch) = connect_with_max_pto(max_pto.map(Duration::from_secs));
+        pair.client_conn_mut(client_ch).ping();
+        pair.drive_client();
+        pair.server.inbound.clear();
+        let sent: Vec<_> = (0..16).map(|_| next_client_packet(&mut pair)).collect();
+        let pauses: Vec<_> = sent.windows(2).map(|two| two[1] - two[0]).collect();
+        let longest = Duration::from_secs(longest);
+        for two in pauses[1..].windows(2) {
+            assert_eq!(two[1], (2 * two[0]).min(longest), "{pauses:?}");
+        }
+        assert_eq!(pauses.last(), Some(&longest));
+    }
+}
+
+#[test]
+fn an_ack_held_back_by_an_outage_does_not_put_the_next_probe_off() {
+    let _guard = subscribe();
+    const OUTAGE: Duration = Duration::from_secs(12);
+    const MAX_PTO: Duration = Duration::from_secs(4);
+    for (max_pto, is_soon) in [(Some(MAX_PTO), true), (None, false)] {
+        let (mut pair, client_ch) = connect_with_max_pto(max_pto);
+        pair.client_conn_mut(client_ch).ping();
+        pair.drive_client();
+        pair.drive_server();
+        pair.time = pair.time.max(pair.server.next_wakeup().unwrap());
+        pair.drive_server();
+        let held: Vec<_> = pair.client.inbound.drain(..).collect();
+        assert!(!held.is_empty());
+        let cut = pair.time;
+        pair.client_conn_mut(client_ch).ping();
+        pair.drive_client();
+        pair.server.inbound.clear();
+        while pair.client.next_wakeup().unwrap() < cut + OUTAGE {
+            next_client_packet(&mut pair);
+        }
+
+        pair.time = cut + OUTAGE;
+        for (_, ecn, packet) in held {
+            pair.client.inbound.push_back((pair.time, ecn, packet));
+        }
+        pair.drive_client();
+        assert!(pair.client_conn_mut(client_ch).rtt() > Duration::from_secs(1));
+        let silent = match pair.server.inbound.is_empty() {
+            true => next_client_packet(&mut pair) - (cut + OUTAGE),
+            false => Duration::ZERO,
+        };
+        assert_eq!(silent <= MAX_PTO, is_soon, "{silent:?}");
+    }
+}

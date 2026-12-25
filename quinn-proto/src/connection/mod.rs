@@ -2162,7 +2162,7 @@ impl Connection {
                 SpaceId::Handshake => SpaceId::Handshake,
                 _ => SpaceId::Initial,
             };
-            return Some((now + duration.min(MAX_PTO), space));
+            return Some((now + duration.min(self.config.max_pto), space));
         }
 
         let mut result = None;
@@ -2182,7 +2182,7 @@ impl Connection {
                 Some(time) => time,
                 None => continue,
             };
-            let pto = last_ack_eliciting + duration.min(MAX_PTO);
+            let pto = last_ack_eliciting + duration.min(self.config.max_pto);
             if result.is_none_or(|(earliest_pto, _)| pto < earliest_pto) {
                 result = Some((pto, space));
             }
@@ -4590,8 +4590,6 @@ fn release_idle_congestion_list(
     }
 }
 
-/// XRAY-PATCH §16: quic-go's `maxPTODuration`, the longest backed-off PTO
-const MAX_PTO: Duration = Duration::from_secs(60);
 /// XRAY-PATCH §20: quic-go's `MaxUndecryptablePackets`
 const MAX_UNDECRYPTABLE_PACKETS: usize = 32;
 
