@@ -6358,7 +6358,7 @@ fn raised_window_waits_for_more_than_a_request_head() {
     };
     assert_eq!(send(&mut pair), 65_536);
     assert_eq!(pair.server_streams(server_ch).accept(Dir::Uni), Some(s));
-    assert_eq!(read(&mut pair, 4095), 4095);
+    assert_eq!(read(&mut pair, 1279), 1279);
     assert_eq!(send(&mut pair), 0, "still the advertised credit");
     assert_eq!(read(&mut pair, 1), 1);
     assert!(send(&mut pair) > 1 << 20, "the raised window");

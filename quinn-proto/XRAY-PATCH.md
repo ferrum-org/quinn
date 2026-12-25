@@ -680,12 +680,13 @@ stream window, keeps the advertised credit for each new peer stream (patch
 22's `limit_peer_stream_credit`: the window applies once the stream is read,
 so a new stream's first round trip still carries at most 64 KiB) and turns
 auto-tuning on up to the configured ceilings. A stream gets more than its
-advertised credit once a sixteenth of that (4 KiB) was read
-(`raised_credit_after`), so one of which only a request's headers were read, its
-body waiting for its turn (XHTTP packet-up), never takes the connection's window
-from the one that is read. At a half, the next POST of an upload got its window
-only after 32 KiB of it came between the rest of the POST before, and a loss
-among those cost a round trip more: the sender ran dry. Tests:
+advertised credit once 1280 bytes were read (`RAISED_CREDIT_AFTER`, or half the
+credit if that is less), so one of which only a request's headers were read, its
+body waiting for its turn (XHTTP packet-up), takes no more of the connection's
+window than it was promised, unless its headers are longer than that. The first
+packet of a POST carries as much. At a half of the credit the next POST of an
+upload got its window only after 32 KiB of it came, and a loss among those cost
+a round trip more: the sender ran dry. Tests:
 `tests::held_stream_window_grows_only_once_raised`,
 `tests::raised_window_waits_for_more_than_a_request_head`,
 `transport_parameters::test::nginx_default_limits_encode_like_the_capture`

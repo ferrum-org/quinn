@@ -1111,7 +1111,7 @@ impl StreamsState {
         let advertised = self.stream_receive_window;
         self.stream_receive_window = window;
         self.limit_peer_stream_credit(advertised);
-        self.raised_credit_after = advertised / 16;
+        self.raised_credit_after = RAISED_CREDIT_AFTER.min(advertised / 2);
         self.max_stream_receive_window = max_stream;
         self.max_receive_window = max;
     }
@@ -1305,6 +1305,8 @@ impl StreamsState {
 
 /// XRAY-PATCH §36: the entries a stream map keeps once its streams are gone.
 const STREAM_MAP_RETAINED: usize = 32;
+
+const RAISED_CREDIT_AFTER: u64 = 1280;
 
 /// XRAY-PATCH §36: a stream map at most a quarter full shrinks to twice its
 /// entries. A connection keeps the maps for its life (hours for a
