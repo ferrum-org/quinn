@@ -4,21 +4,15 @@ use std::sync::Arc;
 use crate::{Duration, Instant};
 
 const START: u64 = 64 << 10;
-const STREAMS: u64 = 128;
+const WINDOW_PART: u64 = 512;
 const READ_WITHIN: Duration = Duration::from_secs(1);
 const FREELY: u64 = 1 << 20;
 const WAITED_PART: u32 = 4;
 
-/// XRAY-PATCH 47: memory for what peers send and the application has not read,
-/// shared by the connections given it ([`TransportConfig::receive_budget`]).
+/// XRAY-PATCH 47: a connection's use of the application's memory for what peers
+/// send and it has not read ([`TransportConfig::receive_account`]).
 ///
-/// [`TransportConfig::receive_budget`]: crate::TransportConfig::receive_budget
-pub trait ReceiveBudget: Debug + Send + Sync {
-    /// The account of a new connection.
-    fn account(&self) -> Arc<dyn ReceiveAccount>;
-}
-
-/// XRAY-PATCH 47: a connection's use of a [`ReceiveBudget`].
+/// [`TransportConfig::receive_account`]: crate::TransportConfig::receive_account
 pub trait ReceiveAccount: Debug + Send + Sync {
     /// How far the window of a stream that has grown by `growth` may be grown in all.
     fn growth(&self, growth: u64) -> u64;
@@ -38,9 +32,9 @@ pub(super) struct Lender {
 }
 
 impl Lender {
-    pub(super) fn new(budget: &dyn ReceiveBudget, receive_window: u64) -> Self {
+    pub(super) fn new(account: Arc<dyn ReceiveAccount>, receive_window: u64) -> Self {
         Self {
-            account: budget.account(),
+            account,
             start: Self::start(receive_window),
         }
     }
@@ -50,7 +44,7 @@ impl Lender {
     }
 
     fn start(receive_window: u64) -> u64 {
-        START.min(receive_window / STREAMS)
+        START.min(receive_window / WINDOW_PART)
     }
 }
 

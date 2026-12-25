@@ -2,13 +2,14 @@ use std::{
     collections::{VecDeque, hash_map},
     convert::TryFrom,
     mem,
+    sync::Arc,
 };
 
 use bytes::BufMut;
 use rustc_hash::FxHashMap;
 use tracing::{debug, error, trace};
 
-use super::budget::{Lender, ReceiveBudget};
+use super::budget::{Lender, ReceiveAccount};
 use super::{
     PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit, StreamEvent,
     StreamHalf, ThinRetransmits, WindowTuning,
@@ -1116,9 +1117,9 @@ impl StreamsState {
     }
 
     /// XRAY-PATCH 47: windows grow, and unread data leaves the connection's
-    /// window, on what `budget` lends.
-    pub(crate) fn lend_from(&mut self, budget: &dyn ReceiveBudget) {
-        self.lender = Some(Lender::new(budget, self.receive_window));
+    /// window, on what `account` lends.
+    pub(crate) fn lend_from(&mut self, account: Arc<dyn ReceiveAccount>) {
+        self.lender = Some(Lender::new(account, self.receive_window));
     }
 
     /// The `max_stream_data` a new receive half of `id` starts from: what

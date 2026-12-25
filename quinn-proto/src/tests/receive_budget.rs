@@ -6,7 +6,7 @@ use std::sync::{
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 use super::*;
-use crate::{ReceiveAccount, ReceiveBudget};
+use crate::ReceiveAccount;
 
 #[derive(Debug, Clone)]
 struct Pool {
@@ -24,12 +24,6 @@ impl Pool {
 
     fn free(&self) -> u64 {
         self.size - self.used.load(SeqCst)
-    }
-}
-
-impl ReceiveBudget for Pool {
-    fn account(&self) -> Arc<dyn ReceiveAccount> {
-        Arc::new(self.clone())
     }
 }
 
@@ -62,7 +56,8 @@ fn pair_on(
     transport
         .stream_receive_window(stream.into())
         .receive_window(connection.into())
-        .receive_budget(Some(Arc::new(pool.clone())));
+        .max_concurrent_uni_streams(200u32.into())
+        .receive_account(Some(Arc::new(pool.clone())));
     let server = ServerConfig {
         transport: Arc::new(transport),
         ..server_config()
@@ -178,7 +173,7 @@ fn a_window_doubles_as_it_is_read_and_past_1_mib_only_if_the_network_is_waited_f
             .stream_receive_window((64u32 << 10).into())
             .raised_stream_receive_window(Some((2u32 << 20).into()))
             .receive_window((32u32 << 20).into())
-            .receive_budget(Some(Arc::new(pool.clone())));
+            .receive_account(Some(Arc::new(pool.clone())));
         let server = ServerConfig {
             transport: Arc::new(transport),
             ..server_config()
@@ -206,4 +201,18 @@ fn a_window_doubles_as_it_is_read_and_past_1_mib_only_if_the_network_is_waited_f
             read(&mut pair, server, s, usize::MAX);
         }
     }
+}
+
+#[test]
+fn many_streams_nobody_reads_leave_most_of_the_connections_window() {
+    let _guard = subscribe();
+    let pool = Pool::new(256 << 20);
+    let (mut pair, client, server) = pair_on(&pool, 1 << 20, 3 << 20);
+    for _ in 0..190 {
+        let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+        assert_eq!(write(&mut pair, client, s, 64 << 10), 64 << 10);
+    }
+    let live = pair.client_streams(client).open(Dir::Uni).unwrap();
+    assert_eq!(write(&mut pair, client, live, 2 << 20), 1 << 20);
+    assert_eq!(read(&mut pair, server, live, usize::MAX), 1 << 20);
 }
