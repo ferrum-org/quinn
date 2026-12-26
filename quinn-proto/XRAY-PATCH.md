@@ -1149,6 +1149,16 @@ STREAM frame whose last byte is 0: the server sends its data again. That is at
 most what the server may send before the new path is validated. Test:
 `tests::a_download_of_zeros_goes_on_after_a_move`.
 
+## 63. A stream without a buffer of its own does not split one
+
+`connection/assembler.rs`. Every read first moves what `insert_copy` gathered
+(patch 47) into the queue. With nothing gathered, `BytesMut::split` still
+allocated a reference count for the empty buffer and freed it again. Streams of
+a connection without a `receive_account` (Hysteria) never gather anything and
+paid one allocation for every read of data and the empty read after it. Now none.
+
+Test: `connection::assembler::test::a_read_without_a_tail_allocates_nothing`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
