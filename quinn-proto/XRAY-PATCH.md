@@ -1059,20 +1059,29 @@ lengthen the wait (-15% at 1% loss and 100 ms). Tests:
 ## 53. A packet that overtook others measures no round trip
 
 `connection/mod.rs` (`on_ack_received`), `connection/spaces.rs`
-(`PacketSpace::overtook`), `connection/paths.rs` (`Reordering::confirmed`,
-`PathData::rtt_sample`), `congestion.rs` (`RttSample::measured`, `reorders`): the
-round trip is measured on the largest packet of an ACK, and where packets
-overtake each other that is the one that did. The smoothed round trip fell by up
-to half, late packets passed for lost ones, and the least one was as short as
-0.1 ms.
+(`PacketSpace::overtook`), `connection/paths.rs` (`Late::early`,
+`PathData::came_late`, `Reordering::confirmed`, `PathData::rtt_sample`),
+`congestion.rs` (`RttSample::measured`, `early`): the round trip is measured on
+the largest packet of an ACK, and where packets overtake each other that is the
+one that did. The smoothed round trip fell by up to half, late packets passed
+for lost ones, and the least one was as short as 0.1 ms.
 
-While §52 has proof of reordering the oldest packet that an ACK newly acknowledges is measured,
-and only if most of the packets sent just before it have been answered. The
-order decides, not how short the round trip is, so a path that has become
-shorter is followed at once. A packet with none before it on their way shows no
-order: the longer one of two measurements in a row is taken. A controller gets
-that measurement and is told that no other packet of the ACK is one. Test:
-`tests::a_packet_that_overtakes_others_measures_no_round_trip`.
+While §52 has proof of reordering the oldest packet that an ACK newly
+acknowledges is measured, and only if most of the packets sent just before it
+have been answered. The order decides, not how short the round trip is, so a
+path that has become shorter is followed at once. A packet with none before it
+on their way shows no order: the longer one of two measurements in a row is
+taken.
+
+What overtook others may have set the least round trip before the proof came.
+It is then made longer by as much as such an answer came early (`Late::early`),
+and once more when an earlier one is seen. It is not measured anew: any path has
+a few packets that change places with their neighbours, and behind a full queue
+a new least round trip took that queue for the path. BBR's window grew with it,
+and a TCP beside it on the line had 95 Mbit/s instead of 105. A controller gets
+`measured` and `early`. Tests:
+`tests::a_packet_that_overtakes_others_measures_no_round_trip`,
+`tests::packets_that_change_places_leave_the_least_round_trip`.
 
 ## 54. A packet is taken however many overtook it
 

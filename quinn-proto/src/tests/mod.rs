@@ -6812,6 +6812,19 @@ fn a_controller_hears_which_packet_is_the_oldest_unanswered() {
 }
 
 #[test]
+fn packets_that_change_places_leave_the_least_round_trip() {
+    let _guard = subscribe();
+    let (mut pair, client) = connect_over_50_ms();
+    send_unevenly(&mut pair, client, 40, |_| 0);
+    pair.latency = Duration::from_millis(100);
+    send_unevenly(&mut pair, client, 400, |n| if n % 40 == 20 { 5 } else { 0 });
+    let min_rtt = pair.client_conn_mut(client.0).stats().path.min_rtt;
+    let least = Duration::from_millis(100);
+    let range = least..=least + Duration::from_millis(5);
+    assert!(range.contains(&min_rtt), "{min_rtt:?}");
+}
+
+#[test]
 fn a_packet_that_140_overtook_is_read() {
     let _guard = subscribe();
     let (mut pair, client) = connect_over_50_ms();

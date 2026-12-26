@@ -179,11 +179,11 @@ impl PathData {
 
     /// XRAY-PATCH 52: what is answered now was overtaken
     pub(super) fn came_late(&mut self, now: Instant, late: Late) {
-        if !self.reordering.is_seen() {
-            // XRAY-PATCH 53: what overtook others may have set it
-            self.rtt.min = self.rtt.get();
-        }
+        let before = self.reordering.most().early;
         self.reordering.see(now, late);
+        // XRAY-PATCH 53: what overtook others may have set it
+        let longer = self.rtt.min + self.reordering.most().early.saturating_sub(before);
+        self.rtt.min = longer.min(self.rtt.get()).max(self.rtt.min);
     }
 
     /// XRAY-PATCH 55: at least two bytes where a packet may come after more than 128 later ones
@@ -200,7 +200,7 @@ impl PathData {
             smoothed: self.rtt.smoothed?,
             min: self.rtt.min,
             measured,
-            reorders: self.reordering.is_seen(),
+            early: self.reordering.most().early,
         })
     }
 
@@ -334,6 +334,8 @@ pub(super) struct Reordering {
     since: Option<Instant>,
     /// XRAY-PATCH 53: the last round trip measured
     last: Duration,
+    /// XRAY-PATCH 53: when the newest ACK came
+    pub(super) newest_ack: Option<Instant>,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -342,6 +344,8 @@ pub(super) struct Late {
     pub(super) took: Duration,
     /// How much later the packet was sent that overtook it
     pub(super) overtaken_by: Duration,
+    /// XRAY-PATCH 53: how much sooner than in order the answer that overtook it came
+    pub(super) early: Duration,
 }
 
 impl Late {
@@ -349,6 +353,7 @@ impl Late {
         Self {
             took: self.took.max(other.took),
             overtaken_by: self.overtaken_by.max(other.overtaken_by),
+            early: self.early.max(other.early),
         }
     }
 }
