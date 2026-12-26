@@ -1176,7 +1176,9 @@ and a packet that came late counted for nothing in the bandwidth. Test:
 (patch 47) into the queue. With nothing gathered, `BytesMut::split` still
 allocated a reference count for the empty buffer and freed it again. Streams of
 a connection without a `receive_account` (Hysteria) never gather anything and
-paid for it twice per read: once for the data, once to find there is no more.
+paid one allocation for every read of data and the empty read after it. Now none.
+
+Test: `connection::assembler::test::a_read_without_a_tail_allocates_nothing`.
 
 ## Running the tests
 
