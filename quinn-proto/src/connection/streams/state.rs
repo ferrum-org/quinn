@@ -170,6 +170,7 @@ pub struct StreamsState {
     awaiting_room: Vec<StreamId>,
     /// When the socket gave the datagram being processed.
     pub(crate) received_at: Option<Instant>,
+    pub(crate) widened: Option<StreamId>,
 
     // Pertinent state from the TransportParameters supplied by the peer
     initial_max_stream_data_uni: VarInt,
@@ -239,6 +240,7 @@ impl StreamsState {
             legacy: 0,
             awaiting_room: Vec::new(),
             received_at: None,
+            widened: None,
             initial_max_stream_data_uni: 0u32.into(),
             initial_max_stream_data_bidi_local: 0u32.into(),
             initial_max_stream_data_bidi_remote: 0u32.into(),
@@ -370,18 +372,29 @@ impl StreamsState {
 
         if !rs.stopped {
             let covered = self.lender.as_ref().map(|lender| {
-                if let Some(at) = self.received_at.filter(|_| is_next) {
-                    rs.earned.arrived(at);
+                if is_next {
+                    rs.earned.arrived(self.received_at);
                 }
                 let covered = rs.hold(lender, new_bytes);
                 if rs.is_short() && !mem::replace(&mut rs.awaits_room, true) {
                     self.awaiting_room.push(id);
                 }
-                covered
+                let may_widen = !is_next
+                    && rs.can_send_flow_control()
+                    && rs.assembler.bytes_read() >= self.raised_credit_after;
+                let most = (self.stream_receive_window).max(self.max_stream_receive_window);
+                let widened = may_widen.then(|| rs.widen_past_gap(lender, initial, most));
+                (covered, widened.flatten())
             });
             self.on_stream_frame(true, id);
             return Ok(match covered {
-                Some(covered) => self.add_read_credits(covered),
+                Some((covered, widened)) => {
+                    let is_raised = widened.is_some_and(|window| {
+                        self.widened = Some(id);
+                        self.fit_stream_window(window)
+                    });
+                    ShouldTransmit(self.add_read_credits(covered).0 | is_raised)
+                }
                 None => ShouldTransmit(false),
             });
         }
@@ -1173,7 +1186,7 @@ impl StreamsState {
     /// connection's window.
     pub(super) fn lend_window(&mut self, rs: &mut Recv, id: StreamId, read: u64) -> (bool, bool) {
         let first = self.initial_recv_max_data(id);
-        rs.earn(read, first);
+        rs.earn(read, first, self.rtt);
         if !rs.can_send_flow_control() || rs.assembler.bytes_read() < self.raised_credit_after {
             return (false, false);
         }
