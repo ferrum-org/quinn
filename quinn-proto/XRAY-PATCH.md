@@ -1074,6 +1074,18 @@ order: the longer one of two measurements in a row is taken. A controller gets
 that measurement and is told that no other packet of the ACK is one. Test:
 `tests::a_packet_that_overtakes_others_measures_no_round_trip`.
 
+## 54. A packet is taken however many overtook it
+
+`connection/spaces.rs` (`Dedup`): the receiver kept the last 129 packet numbers
+and dropped what was older as a possible repeat. At 200 Mbit/s that is 8 ms, and
+a packet overtaken by more was lost for good. `Dedup` now keeps the ranges of
+numbers that have not come: nothing beside the largest number while packets
+come in order, one range for any number of packets overtaken at once. At most
+64 are kept (1 KiB), the latest ones; the numbers of a forgotten range count as
+received, so no packet is ever taken twice. Tests:
+`connection::spaces::test::a_packet_is_taken_once_however_many_overtook_it`,
+`connection::spaces::test::what_is_forgotten_of_many_losses_is_not_taken`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
