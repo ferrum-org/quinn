@@ -102,12 +102,10 @@ impl PacketSpace {
         }
     }
 
-    /// XRAY-PATCH 53: whether `packet` came before most of those sent just before it
+    /// XRAY-PATCH 53: whether `packet` overtook others
     pub(super) fn overtook(&self, packet: u64) -> bool {
-        let before = self.sent_packets.range(packet.saturating_sub(32)..packet);
-        let mut on_their_way = before.map(|(&pn, _)| pn).peekable();
-        let oldest = on_their_way.peek().copied().unwrap_or(packet);
-        on_their_way.count() as u64 > (packet - oldest) / 2
+        let unanswered = self.sent_packets.range(..packet).rev();
+        came_before_most(packet, unanswered.map(|(&pn, _)| pn))
     }
 
     /// The first packet neither acknowledged nor lost
@@ -479,6 +477,15 @@ impl ThinRetransmits {
     }
 }
 
+/// XRAY-PATCH 53: whether most of the packets sent just before `packet`, of the last 32 at most, are
+/// among those still `on_their_way`, the latest first
+fn came_before_most(packet: u64, on_their_way: impl Iterator<Item = u64>) -> bool {
+    on_their_way
+        .take_while(|&pn| packet - pn <= 32)
+        .zip(1..)
+        .any(|(pn, count)| 2 * count > packet - pn)
+}
+
 /// Which packets have come, so that none is taken twice.
 ///
 /// XRAY-PATCH 54: it keeps the numbers that have not come instead of a window of those that have,
@@ -522,6 +529,13 @@ impl Dedup {
             self.missing.pop_min();
         }
         duplicate
+    }
+
+    /// XRAY-PATCH 53: whether `packet` overtook others
+    pub(super) fn overtook(&self, packet: u64) -> bool {
+        let missing = self.missing.iter().rev();
+        let before = missing.flat_map(|range| (range.start..range.end.min(packet)).rev());
+        came_before_most(packet, before)
     }
 
     /// Returns the packet number of the smallest packet missing between the provided interval

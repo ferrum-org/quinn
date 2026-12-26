@@ -1080,32 +1080,47 @@ lengthen the wait (-15% at 1% loss and 100 ms). Tests:
 `tests::a_loss_is_declared_early_on_a_path_that_reorders_a_little`,
 `tests::losses_do_not_pass_for_reordering`.
 
-## 53. A packet that overtook others measures no round trip
+## 53. Packets and ACKs that overtook others measure nothing
 
 `connection/mod.rs` (`on_ack_received`), `connection/spaces.rs`
-(`PacketSpace::overtook`), `connection/paths.rs` (`Late::early`,
-`PathData::came_late`, `Reordering::confirmed`, `PathData::rtt_sample`),
-`congestion.rs` (`RttSample::measured`, `early`): the round trip is measured on
-the largest packet of an ACK, and where packets overtake each other that is the
-one that did. The smoothed round trip fell by up to half, late packets passed
-for lost ones, and the least one was as short as 0.1 ms.
+(`came_before_most`, `Dedup::overtook`, `PacketSpace::overtook`),
+`connection/paths.rs` (`PathData::told_early`, `tell_in_order`, `came_late`,
+`rtt_sample`, `Reordering::confirmed`), `congestion.rs` (`RttSample::in_order`, `reorders`):
+the round trip is measured on the largest packet of an ACK, and where packets
+overtake each other that is the one that did. The smoothed round trip fell by up
+to half, late packets passed for lost ones, and the least one was as short as
+0.1 ms.
 
-While §52 has proof of reordering the oldest packet that an ACK newly
-acknowledges is measured, and only if most of the packets sent just before it
-have been answered. The order decides, not how short the round trip is, so a
-path that has become shorter is followed at once. A packet with none before it
-on their way shows no order: the longer one of two measurements in a row is
-taken.
+A packet overtook others if of those sent just before it, of the last 32 at
+most, most are still on their way. For our packets these are the unanswered
+ones, for an ACK the packet numbers of the peer that have not come. The order
+decides, not how short the round trip is, so a path that has become shorter is
+followed at once. A packet with none before it on their way shows no order: the
+longer one of two measurements in a row is taken.
 
-What overtook others may have set the least round trip before the proof came.
-It is then made longer by as much as such an answer came early (`Late::early`),
-and once more when an earlier one is seen. It is not measured anew: any path has
-a few packets that change places with their neighbours, and behind a full queue
-a new least round trip took that queue for the path. BBR's window grew with it,
-and a TCP beside it on the line had 95 Mbit/s instead of 105. A controller gets
-`measured` and `early`. Tests:
-`tests::a_packet_that_overtakes_others_measures_no_round_trip`,
-`tests::packets_that_change_places_leave_the_least_round_trip`.
+While §52 has proof of reordering only the oldest packet that an ACK newly
+acknowledges is measured, if neither it nor the ACK overtook others. Without
+proof the largest one is, as before, but the least round trip in order is kept
+beside it (`Reordering::least_in_order`, `RttSample::in_order` for a controller)
+and takes its place when the proof comes. Nothing is added to a round trip and
+none is measured anew: behind a full queue a new least one took that queue for
+the path.
+
+An ACK that overtook others tells of packets sooner than they came in order. A
+controller that measures the rate took 20 ms of packets acknowledged at once for
+a faster line and for ACKs that come in bunches: BBR believed in 255 Mbit/s on a
+line of 200, its window grew by 0.5 MB, and the line lost 8.7% where 1% is lost
+without reordering. Such packets leave the bytes in flight at once, but the
+controller hears of them when the ACKs in order tell of them too (`told_early`),
+at the latest with the first ACK in order sent after the early one. Whether such
+a packet overtook others itself is judged when its ACK comes: later those before
+it may have been deemed lost. Leaving them
+out instead starved it: at 5% and 100 ms nearly all news comes early, and
+Hysteria had 41 Mbit/s instead of 155.
+
+Tests: `tests::a_packet_that_overtakes_others_measures_no_round_trip`,
+`tests::packets_that_change_places_leave_the_least_round_trip`,
+`tests::a_controller_hears_of_packets_as_the_acks_in_order_tell_of_them`.
 
 ## 54. A packet is taken however many overtook it
 
@@ -1119,23 +1134,37 @@ received, so no packet is ever taken twice. Tests:
 `connection::spaces::test::a_packet_is_taken_once_however_many_overtook_it`,
 `connection::spaces::test::what_is_forgotten_of_many_losses_is_not_taken`.
 
-## 55. Packet numbers take two bytes where packets overtake each other
+## 55. A packet number is long enough for a packet that comes late
 
-`connection/paths.rs` (`PathData::packet_number`), `connection/packet_builder.rs`,
+`connection/paths.rs` (`PathData::packet_number`), `packet.rs`
+(`PacketNumber::like_chrome`), `connection/packet_builder.rs`,
 `connection/mod.rs` (`predict_1rtt_overhead`): the length of a packet number
 follows from the largest one acknowledged. After an ACK of a packet that
 overtook others that is one byte, and a packet that more than 128 overtake is
-then taken for another number and cannot be decrypted. While §52 has proof of
-reordering a 1-RTT packet number has at least two bytes, as quic-go's always
-have. Initial and Handshake packets, and any path without that proof, are as
-before. Header protection hides the length; a packet of the same content is a
-byte longer.
-Test: `tests::a_packet_that_140_overtook_is_read`.
+then taken for another number and cannot be decrypted.
+
+The bytes that 0-RTT and 1-RTT packet numbers take:
+
+| | by |
+|---|---|
+| nginx | sent since the largest one acknowledged: 1 up to 127, 2 up to 32767, 3, 4 |
+| a server here, and a client that is not Chrome | the same, plus how many packets overtook the latest one that §52 remembers |
+| Chrome (QUICHE `UpdatePacketNumberLength`) | four times the packets unanswered or the window in packets, whichever is more: 1 below 256, 2 below 65536, then 4 |
+| a client here in Chrome's shape | the same |
+
+So a client in Chrome's shape does not depend on reordering at all. A server
+differs from nginx only where the sum passes a length: a late packet or two on a
+slow path change nothing, at 200 Mbit/s nginx itself takes two bytes nearly
+always. Header protection hides the length; it shows only as a byte more in a
+packet that is not full. Of a sudden deeper reordering a packet may still be
+lost, as nginx's is, and is sent again. Initial and Handshake packets are as
+before.
+Test: `tests::a_packet_number_is_as_long_as_what_overtakes_the_packet_asks_for`.
 
 ## 56. A controller hears which packet is the oldest unanswered
 
 `congestion.rs` (`Controller::on_packets_acked_and_lost`), `connection/mod.rs`,
-`connection/spaces.rs` (`PacketSpace::oldest_unanswered`): a controller that
+`connection/paths.rs` (`PathData::oldest_untold`): a controller that
 keeps a record per packet (§14) had to guess when to drop it. ferrum's BBR took
 all but two packets below the largest acknowledged one for done, as Go's does,
 and a packet that came late counted for nothing in the bandwidth. Test:

@@ -67,7 +67,7 @@ use packet_crypto::{PrevCrypto, ZeroRttCrypto};
 
 mod paths;
 pub use paths::RttEstimator;
-use paths::{Late, PathData, PathResponses};
+use paths::{Late, PathData, PathResponses, ToldEarly};
 
 pub(crate) mod qlog;
 
@@ -1743,6 +1743,7 @@ impl Connection {
         &mut self,
         now: Instant,
         space: SpaceId,
+        number: u64,
         ack: frame::Ack,
     ) -> Result<(), TransportError> {
         if ack.largest >= self.spaces[space].next_packet_number {
@@ -1769,26 +1770,18 @@ impl Connection {
         // XRAY-PATCH 52: an ACK older than one already here
         if space == SpaceId::Data {
             self.path.reordering.forget(now);
-            if new_largest {
-                self.path.reordering.newest_ack = Some(now);
-            } else if prior_largest >= Some(ack.largest + packet_threshold) {
-                let newest_ack = self.path.reordering.newest_ack.unwrap_or(now);
-                let late = Late {
-                    early: now.saturating_duration_since(newest_ack),
-                    ..Late::default()
-                };
-                self.path.came_late(now, late);
+            if prior_largest >= Some(ack.largest + packet_threshold) {
+                self.path.came_late(now, Late::default());
             }
         }
         let largest_sent = self.spaces[space].largest_acked_packet_sent;
         let late = |packet, sent| {
             let is_late =
                 space == SpaceId::Data && prior_largest >= Some(packet + packet_threshold);
-            let overtaken_by = largest_sent.saturating_duration_since(sent);
             is_late.then(|| Late {
                 took: now.saturating_duration_since(sent),
-                overtaken_by,
-                early: overtaken_by,
+                overtaken_by: largest_sent.saturating_duration_since(sent),
+                packets: prior_largest.map_or(0, |largest| largest - packet),
             })
         };
         self.take_back_late(now, space, &ack, late);
@@ -1802,14 +1795,24 @@ impl Connection {
             }
         }
 
-        if newly_acked.is_empty() {
+        // XRAY-PATCH 53: what an ACK tells ahead of others waits for them
+        let ack_overtook = space == SpaceId::Data && self.spaces[space].dedup.overtook(number);
+        let is_early = ack_overtook && self.path.reordering.is_seen();
+        self.congestion_acked.clear();
+        let mut oldest_told = None;
+        if space == SpaceId::Data && !is_early && !self.path.told_early.is_empty() {
+            let told = &mut self.congestion_acked;
+            oldest_told = self.path.tell_in_order(number, &ack, told);
+        }
+
+        if newly_acked.is_empty() && self.congestion_acked.is_empty() {
             return Ok(());
         }
 
         let mut ack_eliciting_acked = false;
         let mut ect0_acked = 0;
+        let told_later: u64 = self.congestion_acked.iter().map(|(_, size)| size).sum();
         let prior_in_flight = self.path.in_flight.bytes;
-        self.congestion_acked.clear();
         let mut oldest_acked = None;
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
@@ -1821,7 +1824,19 @@ impl Connection {
                     && info.ack_eliciting
                     && info.path_generation == self.path.generation()
                 {
-                    self.congestion_acked.push((packet, info.size.into()));
+                    let size = u64::from(info.size);
+                    match is_early {
+                        true => {
+                            let overtook = self.spaces[space].overtook(packet);
+                            let told = ToldEarly {
+                                sent_in_order: (!overtook).then_some(info.time_sent),
+                                size,
+                            };
+                            self.path.last_early_ack = number;
+                            self.path.told_early.insert(packet, told);
+                        }
+                        false => self.congestion_acked.push((packet, size)),
+                    }
                 }
                 if let Some(acked) = info.largest_acked {
                     // Assume ACKs for all packets below the largest acknowledged in `packet` have
@@ -1848,6 +1863,10 @@ impl Connection {
             }
         }
 
+        if told_later > 0 {
+            self.congestion_acked.sort_unstable();
+        }
+
         self.path.congestion.on_end_acks(
             now,
             self.path.in_flight.bytes,
@@ -1861,11 +1880,18 @@ impl Connection {
         }
 
         // XRAY-PATCH 53: where packets overtake each other the largest one is the one that did
+        let oldest_acked = oldest_acked.map(|(packet, sent)| {
+            let overtook = self.spaces[space].overtook(packet);
+            (packet, (!overtook).then_some(sent))
+        });
+        let in_order = (oldest_told.into_iter().chain(oldest_acked))
+            .min()
+            .filter(|_| space == SpaceId::Data && !ack_overtook)
+            .and_then(|(_, sent)| sent)
+            .map(|sent| now.saturating_duration_since(sent))
+            .map(|rtt| self.path.reordering.confirmed(rtt));
         let measured = match self.path.reordering.is_seen() && space == SpaceId::Data {
-            true => oldest_acked
-                .filter(|&(packet, _)| !self.spaces[space].overtook(packet))
-                .map(|(_, sent)| now.saturating_duration_since(sent))
-                .map(|rtt| self.path.reordering.confirmed(rtt)),
+            true => in_order,
             false => (new_largest && ack_eliciting_acked).then(|| {
                 now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent)
             }),
@@ -1894,11 +1920,11 @@ impl Connection {
             // XRAY-PATCH §14
             self.path.congestion.on_packets_acked_and_lost(
                 now,
-                prior_in_flight,
+                prior_in_flight + told_later,
                 &self.congestion_acked,
                 &self.congestion_lost,
-                self.path.rtt_sample(measured),
-                self.spaces[space].oldest_unanswered(),
+                self.path.rtt_sample(in_order),
+                self.path.oldest_untold(&self.spaces[space]),
             );
         }
 
@@ -1907,9 +1933,8 @@ impl Connection {
         }
 
         // Explicit congestion notification
-        if let Some(neqo) = &mut self.path.neqo_ecn {
+        if let (Some(neqo), Some(largest)) = (&mut self.path.neqo_ecn, newly_acked.max()) {
             // XRAY-PATCH 27: neqo's validation instead of quinn's
-            let largest = newly_acked.max().expect("newly_acked is not empty");
             if neqo.on_ack(largest, ect0_acked, ack.ecn) {
                 let sent = self.spaces[space].largest_acked_packet_sent;
                 self.stats.path.congestion_events += 1;
@@ -2232,7 +2257,7 @@ impl Connection {
                     &[],
                     &self.congestion_lost,
                     self.path.rtt_sample(None),
-                    self.spaces[pn_space].oldest_unanswered(),
+                    self.path.oldest_untold(&self.spaces[pn_space]),
                 );
             }
         }
@@ -3234,7 +3259,7 @@ impl Connection {
                     self.read_crypto(packet.header.space(), &frame, payload_len)?;
                 }
                 Frame::Ack(ack) => {
-                    self.on_ack_received(now, packet.header.space(), ack)?;
+                    self.on_ack_received(now, packet.header.space(), 0, ack)?;
                 }
                 Frame::Close(reason) => {
                     self.error = Some(reason.into());
@@ -3332,7 +3357,7 @@ impl Connection {
                     }
                 }
                 Frame::Ack(ack) => {
-                    self.on_ack_received(now, SpaceId::Data, ack)?;
+                    self.on_ack_received(now, SpaceId::Data, number, ack)?;
                 }
                 Frame::Padding | Frame::Ping => {}
                 Frame::Close(reason) => {
@@ -4401,7 +4426,7 @@ impl Connection {
         let pn_len = match pn {
             Some(pn) => self
                 .path
-                .packet_number(pn, self.spaces[SpaceId::Data].largest_acked_packet)
+                .packet_number(pn, &self.spaces[SpaceId::Data], self.is_like_chrome())
                 .len(),
             // Upper bound
             None => 4,
@@ -4409,6 +4434,10 @@ impl Connection {
 
         // 1 byte for flags
         1 + self.rem_cids.active().len() + pn_len + self.tag_len_1rtt()
+    }
+
+    fn is_like_chrome(&self) -> bool {
+        self.side.is_client() && self.config.client_shape.is_chrome()
     }
 
     fn tag_len_1rtt(&self) -> usize {

@@ -78,6 +78,7 @@ impl PacketBuilder {
             }
         }
 
+        let is_like_chrome = conn.is_like_chrome();
         let space = &mut conn.spaces[space_id];
         let exact_number = match space_id {
             SpaceId::Data => conn.packet_number_filter.allocate(&mut conn.rng, space),
@@ -91,7 +92,10 @@ impl PacketBuilder {
             None if conn.side.is_client() && conn.config.client_shape.is_firefox() => {
                 PacketNumber::unacknowledged_like_neqo(exact_number)
             }
-            largest => conn.path.packet_number(exact_number, largest),
+            _ if space_id == SpaceId::Data => {
+                conn.path.packet_number(exact_number, space, is_like_chrome)
+            }
+            largest => PacketNumber::new(exact_number, largest.unwrap_or(0)),
         };
         let header = match space_id {
             SpaceId::Data if space.crypto.is_some() => Header::Short {

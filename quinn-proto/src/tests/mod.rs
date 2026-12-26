@@ -6679,9 +6679,19 @@ fn a_late_packet_is_not_counted_as_lost() {
 /// earlier the n-th of them arrives. Returns how often the client believed that some were lost.
 fn send_unevenly(
     pair: &mut Pair,
+    client: (ConnectionHandle, StreamId),
+    packets: u64,
+    shift: impl Fn(u64) -> i64,
+) -> u64 {
+    send_and_answer_unevenly(pair, client, packets, shift, |_| 0)
+}
+
+fn send_and_answer_unevenly(
+    pair: &mut Pair,
     (client_ch, c): (ConnectionHandle, StreamId),
     packets: u64,
     shift: impl Fn(u64) -> i64,
+    shift_answers: impl Fn(u64) -> i64,
 ) -> u64 {
     let before = pair.client_conn_mut(client_ch).stats().path;
     let start = pair.time;
@@ -6690,17 +6700,10 @@ fn send_unevenly(
         if ms < packets {
             pair.client_send(client_ch, c).write(&[0; 100]).unwrap();
         }
-        for (at, ecn, packet) in pair.hold() {
-            let at = match ms < packets {
-                true if shift(ms) < 0 => at - Duration::from_millis(shift(ms).unsigned_abs()),
-                true => at + Duration::from_millis(shift(ms).unsigned_abs()),
-                false => at,
-            };
-            let inbound = &mut pair.server.inbound;
-            let place = inbound.partition_point(|x| x.0 <= at);
-            inbound.insert(place, (at, ecn, packet));
-        }
-        pair.drive_server();
+        let shift = |ms| if ms < packets { shift(ms) } else { 0 };
+        put_shifted(pair.hold(), &mut pair.server.inbound, shift(ms));
+        let answers = pair.hold_answers();
+        put_shifted(answers, &mut pair.client.inbound, shift_answers(ms));
     }
     pair.client_conn_mut(client_ch)
         .stats()
@@ -6709,10 +6712,27 @@ fn send_unevenly(
         - before.congestion_events
 }
 
+fn put_shifted(
+    datagrams: Vec<util::OnItsWay>,
+    inbound: &mut std::collections::VecDeque<util::OnItsWay>,
+    shift: i64,
+) {
+    let by = Duration::from_millis(shift.unsigned_abs());
+    for (at, ecn, datagram) in datagrams {
+        let at = if shift < 0 { at - by } else { at + by };
+        let place = inbound.partition_point(|x| x.0 <= at);
+        inbound.insert(place, (at, ecn, datagram));
+    }
+}
+
+type Heard = (usize, Option<Duration>);
+
 /// Never holds a packet back
 #[derive(Clone, Default)]
 struct WideOpen {
     most_after_the_oldest: Arc<AtomicU64>,
+    /// How many packets each ACK told of, and the round trip it measured in order
+    heard: Arc<Mutex<Vec<Heard>>>,
 }
 
 impl congestion::Controller for WideOpen {
@@ -6723,9 +6743,11 @@ impl congestion::Controller for WideOpen {
         _: u64,
         acked: &[(u64, u64)],
         _: &[(u64, u64)],
-        _: Option<congestion::RttSample>,
+        rtt: Option<congestion::RttSample>,
         oldest: Option<u64>,
     ) {
+        let heard = rtt.map(|rtt| (acked.len(), rtt.in_order));
+        self.heard.lock().unwrap().extend(heard);
         if let (Some(&(last, _)), Some(oldest)) = (acked.last(), oldest) {
             let after = last.saturating_sub(oldest);
             self.most_after_the_oldest.fetch_max(after, Relaxed);
@@ -6757,8 +6779,16 @@ fn connect_over_50_ms() -> (Pair, (ConnectionHandle, StreamId)) {
 }
 
 fn connect_over_50_ms_with(congestion: WideOpen) -> (Pair, (ConnectionHandle, StreamId)) {
+    connect_over_50_ms_as(ClientShape::Quinn, congestion)
+}
+
+fn connect_over_50_ms_as(
+    shape: ClientShape,
+    congestion: WideOpen,
+) -> (Pair, (ConnectionHandle, StreamId)) {
     let mut transport = TransportConfig::default();
     transport
+        .client_shape(shape)
         .congestion_controller_factory(Arc::new(congestion))
         .mtu_discovery_config(None);
     let mut client = client_config();
@@ -6831,7 +6861,7 @@ fn a_packet_that_overtakes_others_measures_no_round_trip() {
     send_unevenly(&mut pair, client, 1, |_| -50);
     let path = pair.client_conn_mut(client.0).stats().path;
     assert!(
-        path.min_rtt > Duration::from_millis(80),
+        path.min_rtt > Duration::from_millis(99),
         "{:?}",
         path.min_rtt
     );
@@ -6871,11 +6901,59 @@ fn packets_that_change_places_leave_the_least_round_trip() {
 }
 
 #[test]
-fn a_packet_that_140_overtook_is_read() {
+fn a_controller_hears_of_packets_as_the_acks_in_order_tell_of_them() {
     let _guard = subscribe();
+    let congestion = WideOpen::default();
+    let (mut pair, client) = connect_over_50_ms_with(congestion.clone());
+    let early = |n| if n % 20 < 4 { -50 } else { 0 };
+    send_and_answer_unevenly(&mut pair, client, 100, |_| 0, early);
+    congestion.heard.lock().unwrap().clear();
+    send_and_answer_unevenly(&mut pair, client, 400, |_| 0, early);
+    let heard = congestion.heard.lock().unwrap();
+    assert!((400..=410).contains(&heard.iter().map(|(acked, _)| acked).sum::<usize>()));
+    let most_at_once = heard.iter().map(|(acked, _)| acked).max().unwrap();
+    assert!(*most_at_once <= 10, "{most_at_once}");
+    drop(heard);
+
+    let overtaking = |n| if n % 5 == 3 { -50 } else { 0 };
+    send_and_answer_unevenly(&mut pair, client, 400, overtaking, early);
+    let heard = congestion.heard.lock().unwrap();
+    let least = heard.iter().filter_map(|(_, in_order)| *in_order).min();
+    assert!(least >= Some(Duration::from_millis(100)), "{least:?}");
+}
+
+#[test]
+fn a_packet_number_is_as_long_as_what_overtakes_the_packet_asks_for() {
+    let _guard = subscribe();
+    let late = |by| move |n| if n == 150 { by } else { 0 };
+    let size_without_an_ack = |pair: &mut Pair, (client_ch, c): (ConnectionHandle, StreamId)| {
+        let mut least = usize::MAX;
+        for _ in 0..40 {
+            pair.time += Duration::from_millis(1);
+            pair.client_send(client_ch, c).write(&[0; 100]).unwrap();
+            let sent = pair.hold();
+            least = sent
+                .iter()
+                .map(|(_, _, data)| data.len())
+                .fold(least, usize::min);
+            put_shifted(sent, &mut pair.server.inbound, 0);
+            pair.drive_server();
+        }
+        least
+    };
+
     let (mut pair, client) = connect_over_50_ms();
-    let late = |by| move |n| if n == 20 { by } else { 0 };
-    send_unevenly(&mut pair, client, 60, late(8));
+    send_unevenly(&mut pair, client, 200, |_| 0);
+    let before = size_without_an_ack(&mut pair, client);
+    send_unevenly(&mut pair, client, 200, late(8));
+    assert_eq!(size_without_an_ack(&mut pair, client), before);
+    send_unevenly(&mut pair, client, 200, late(100));
+    let lost = |pair: &mut Pair| pair.client_conn_mut(client.0).stats().path.lost_packets;
+    let lost_before = lost(&mut pair);
+    send_unevenly(&mut pair, client, 400, late(140));
+    assert_eq!(lost(&mut pair), lost_before);
+
+    let (mut pair, client) = connect_over_50_ms_as(ClientShape::Chrome, WideOpen::default());
     send_unevenly(&mut pair, client, 400, late(140));
     let path = pair.client_conn_mut(client.0).stats().path;
     assert_eq!(path.lost_packets, 0);
