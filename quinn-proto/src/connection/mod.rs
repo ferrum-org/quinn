@@ -1898,7 +1898,7 @@ impl Connection {
             }),
         };
         if let Some(rtt) = measured {
-            let ack_delay = if space != SpaceId::Data {
+            let ack_delay = if space != SpaceId::Data || !new_largest {
                 Duration::from_micros(0)
             } else {
                 cmp::min(
@@ -2120,7 +2120,7 @@ impl Connection {
         let mut overtaken_by = Duration::ZERO;
         if pn_space == SpaceId::Data {
             let late = self.path.reordering.most();
-            rtt = rtt.max(late.took);
+            rtt = rtt.max(late.took.min(3 * rtt));
             overtaken_by = late.overtaken_by.mul_f32(self.config.time_threshold);
         }
         let loss_delay = cmp::max(rtt.mul_f32(self.config.time_threshold), TIMER_GRANULARITY);

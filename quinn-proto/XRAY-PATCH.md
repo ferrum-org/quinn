@@ -1067,9 +1067,9 @@ reorders, whether it was deemed lost before (§49) or not, and so is an ACK that
 comes after a newer one. A loss proves nothing. What such a packet shows is
 remembered: how much later the packet was sent that overtook it, and how long
 its answer took. A packet is then lost once three later ones are acknowledged
-of which the last was sent 9/8 of that later, or after 9/8 of that round trip.
-An answer that comes two probe timeouts after its packet teaches nothing: by then
-§49 has forgotten the packet. 10 to 20 s without proof and all is as before; a path
+of which the last was sent 9/8 of that later, or after 9/8 of that round trip,
+at most three round trips: at 10 ms, after packets 60 ms late, a loss is repaired
+in 38 ms and not in 79. 10 to 20 s without proof and all is as before; a path
 to another host starts anew. Until the first proof nothing differs from RFC 9002.
 
 The wait grows with what was seen and is not switched on as a whole: a few
@@ -1079,6 +1079,7 @@ at 0.5-2% loss. Answers that came in order do not count either: under loss they
 lengthen the wait (-15% at 1% loss and 100 ms). Tests:
 `tests::a_path_that_reorders_has_only_late_packets_declared_lost`,
 `tests::a_loss_is_declared_early_on_a_path_that_reorders_a_little`,
+`tests::a_loss_waits_three_round_trips_at_most_after_a_very_late_packet`,
 `tests::losses_do_not_pass_for_reordering`.
 
 ## 53. Packets and ACKs that overtook others measure nothing
@@ -1103,8 +1104,9 @@ While §52 has proof of reordering only the oldest packet that an ACK newly
 acknowledges is measured, if neither it nor the ACK overtook others. Without
 proof the largest one is, as before, but the least round trip in order is kept
 beside it (`Reordering::least_in_order`, `RttSample::in_order` for a controller)
-and takes its place when the proof comes. Nothing is added to a round trip and
-none is measured anew: behind a full queue a new least one took that queue for
+and takes its place when the proof comes. The delay
+an ACK reports is the largest packet's and is taken off no other. Nothing is added
+to a round trip and none is measured anew: behind a full queue a new least one took that queue for
 the path.
 
 An ACK that overtook others tells of packets sooner than they came in order. A
@@ -1128,6 +1130,7 @@ controller: at 5% and 100 ms nearly all news comes early, and Hysteria had
 Tests: `tests::a_packet_that_overtakes_others_measures_no_round_trip`,
 `tests::packets_that_change_places_leave_the_least_round_trip`,
 `tests::acks_that_overtook_others_measure_no_round_trip`,
+`tests::an_ack_delay_is_not_taken_off_a_packet_older_than_the_largest`,
 `tests::a_controller_hears_of_packets_whatever_numbers_the_peer_skips`,
 `tests::a_controller_hears_of_packets_as_the_acks_in_order_tell_of_them`.
 
@@ -1184,7 +1187,7 @@ Test: `connection::assembler::test::a_read_without_a_tail_allocates_nothing`.
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (424 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (426 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

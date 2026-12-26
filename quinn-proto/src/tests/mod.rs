@@ -6826,23 +6826,38 @@ fn a_loss_is_declared_early_on_a_path_that_reorders_a_little() {
     let (mut pair, client) = connect_over_50_ms();
     let late = |n| if n == 20 { 8 } else { 0 };
     send_unevenly(&mut pair, client, 60, late);
-    let start = pair.time;
-    pair.client_send(client.0, client.1)
-        .write(&[0; 100])
-        .unwrap();
-    assert!(!pair.hold().is_empty());
-    for ms in 1.. {
-        pair.time = start + Duration::from_millis(ms);
-        pair.client_send(client.0, client.1)
-            .write(&[0; 100])
-            .unwrap();
-        pair.drive_client();
-        pair.drive_server();
-        if pair.client_conn_mut(client.0).stats().path.lost_packets > 0 {
-            assert!((108..=112).contains(&ms), "{ms}");
-            break;
-        }
+    let ms = declares_a_loss_after_ms(&mut pair, client);
+    assert!((108..=112).contains(&ms), "{ms}");
+}
+
+#[test]
+fn a_loss_waits_three_round_trips_at_most_after_a_very_late_packet() {
+    let _guard = subscribe();
+    let (mut pair, client) = connect_over_50_ms();
+    pair.latency = Duration::from_millis(5);
+    for _ in 0..5 {
+        send_unevenly(&mut pair, client, 400, |_| 0);
     }
+    send_unevenly(&mut pair, client, 400, |n| if n == 20 { 60 } else { 0 });
+    let ms = declares_a_loss_after_ms(&mut pair, client);
+    assert!((30..=45).contains(&ms), "{ms}");
+}
+
+fn declares_a_loss_after_ms(pair: &mut Pair, (client_ch, c): (ConnectionHandle, StreamId)) -> u64 {
+    let lost = |pair: &mut Pair| pair.client_conn_mut(client_ch).stats().path.lost_packets;
+    let before = lost(pair);
+    let start = pair.time;
+    pair.client_send(client_ch, c).write(&[0; 100]).unwrap();
+    assert!(!pair.hold().is_empty());
+    (1..1000)
+        .find(|&ms| {
+            pair.time = start + Duration::from_millis(ms);
+            pair.client_send(client_ch, c).write(&[0; 100]).unwrap();
+            pair.drive_client();
+            pair.drive_server();
+            lost(pair) > before
+        })
+        .unwrap()
 }
 
 #[test]
@@ -6936,6 +6951,20 @@ fn acks_that_overtook_others_measure_no_round_trip() {
     let path = pair.client_conn_mut(client.0).stats().path;
     let least = Duration::from_millis(100);
     assert!(path.min_rtt >= least, "{:?}", path.min_rtt);
+}
+
+#[test]
+fn an_ack_delay_is_not_taken_off_a_packet_older_than_the_largest() {
+    let _guard = subscribe();
+    let (mut pair, client) = connect_over_50_ms();
+    pair.latency = Duration::from_millis(5);
+    let early = |n| if n % 5 == 3 { -4 } else { 0 };
+    let early_answers = |n| if n % 5 < 2 { -4 } else { 0 };
+    for _ in 0..5 {
+        send_and_answer_unevenly(&mut pair, client, 401, early, early_answers);
+    }
+    let rtt = pair.client_conn_mut(client.0).stats().path.rtt;
+    assert!(rtt > Duration::from_millis(9), "{rtt:?}");
 }
 
 #[test]
