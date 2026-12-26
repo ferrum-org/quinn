@@ -266,10 +266,10 @@ impl Assembler {
     }
 
     fn push_tail(&mut self) {
-        let bytes = self.tail.bytes.split().freeze();
-        if bytes.is_empty() {
+        if self.tail.bytes.is_empty() {
             return;
         }
+        let bytes = self.tail.bytes.split().freeze();
         let offset = self.tail.offset;
         self.tail.offset += bytes.len() as u64;
         self.buffered += bytes.len();

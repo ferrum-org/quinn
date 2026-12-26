@@ -1053,6 +1053,14 @@ and 640 ms, p95 1975 and 1756 ms, 0 and 7 failed (250 ms round trip: 28 and 17).
 Tests: `tests::an_abandoned_handshake_ends_like_nginx_s`,
 `tests::a_client_that_misses_the_server_flight_gets_it_again_on_its_first_probe`.
 
+## 63. A stream without a buffer of its own does not split one
+
+`connection/assembler.rs`. Every read first moves what `insert_copy` gathered
+(patch 47) into the queue. With nothing gathered, `BytesMut::split` still
+allocated a reference count for the empty buffer and freed it again. Streams of
+a connection without a `receive_account` (Hysteria) never gather anything and
+paid for it twice per read: once for the data, once to find there is no more.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
