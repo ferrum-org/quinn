@@ -276,3 +276,35 @@ fn a_window_is_inherited_from_streams_read_to_their_end_and_streams_nobody_reads
     let (_, largest) = upload(&mut pair, 1 << 20);
     assert!(largest > 900 << 10, "{largest}");
 }
+
+#[test]
+fn an_ordered_read_after_an_unordered_one_fails_and_keeps_the_stream() {
+    let _guard = subscribe();
+    let pool = Pool::new(64 << 20);
+    let (mut pair, client, server) = pair_on(&pool, 1 << 20, 8 << 20);
+    let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+    assert_eq!(write(&mut pair, client, s, 512 << 10), 512 << 10);
+    let unordered = |pair: &mut Pair, most| {
+        let mut recv = pair.server_recv(server, s);
+        let mut chunks = recv.read(false).unwrap();
+        let mut got = 0;
+        while got < most {
+            let Ok(Some(chunk)) = chunks.next(most - got) else {
+                break;
+            };
+            got += chunk.bytes.len();
+        }
+        let _ = chunks.finalize();
+        got
+    };
+    let first = unordered(&mut pair, 1000);
+
+    assert_matches!(
+        pair.server_recv(server, s).read(true).err(),
+        Some(ReadableError::IllegalOrderedRead)
+    );
+    pair.client_send(client, s).finish().unwrap();
+    pair.drive();
+    assert_eq!(first + unordered(&mut pair, usize::MAX), 512 << 10);
+    assert_eq!(pool.free(), pool.size);
+}

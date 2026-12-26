@@ -948,7 +948,7 @@ HTTP/3 connections take from the one its HTTP/2 connections do.
   each), and what a stream inherits is taken from that. Streams nobody reads take
   it once and leave nothing, so beside them an upload that is read gets its
   windows back after a POST or two. While their part stayed taken until they were
-  closed, 8 of them left it 47 Mbit/s of 200 at 40 ms, not 143. Left for one
+  closed, 8 of them left it 47 Mbit/s of 200 at 40 ms, not 146. Left for one
   stream only, it runs short under loss: 166 instead of 171 at 40 ms and 3%.
   Without any bound 1000 uploads whose target reads nothing, after fast ones on
   the same 7 connections, held 720 MiB at 20 ms instead of 190. At three eighths
@@ -971,6 +971,8 @@ HTTP/3 connections take from the one its HTTP/2 connections do.
   one that is read less than that, and it would wait for ever.
 - A stream is charged its growth or its unread bytes, whichever is more. All of
   it goes back when the stream is read, stopped, reset or dropped.
+- An ordered read after an unordered one fails and leaves the stream. It took the
+  stream away before, and what it held was never given back.
 - Not bounded by the budget: what the transport parameters promise. A client may
   fill `initial_max_data` on every connection whatever is left.
 
