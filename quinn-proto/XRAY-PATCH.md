@@ -1134,7 +1134,9 @@ called.
   unanswered when the path dies, and then waits for its keep-alive, or for the
   idle timeout if it has none.
 - A server answers a PATH_CHALLENGE from another address past a full congestion
-  window.
+  window. The answer is expanded to 1200 bytes only if the challenge came in at
+  least a third of that (RFC 9000 section 8.2.2), as nginx does: 35 bytes from a
+  forged address took 1200 to it.
 
 Tests: `tests::a_dead_path_is_left_for_one_that_answers`,
 `tests::a_server_that_moves_at_once_is_heard_and_answered_over_the_new_path`,
@@ -1145,7 +1147,8 @@ Tests: `tests::a_dead_path_is_left_for_one_that_answers`,
 `tests::an_idle_connection_does_not_watch_its_path`,
 `tests::a_client_that_only_downloads_notices_a_dead_path`,
 `tests::who_kills_every_path_gets_no_more_than_four_moves_a_minute`,
-`tests::a_full_window_holds_no_answer_to_a_challenge_back`.
+`tests::a_full_window_holds_no_answer_to_a_challenge_back`,
+`tests::an_answer_to_a_challenge_is_no_amplification`.
 
 ## 62. A client that moved takes no padding for stream data
 

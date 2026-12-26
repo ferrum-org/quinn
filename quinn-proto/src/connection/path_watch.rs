@@ -255,4 +255,17 @@ impl Connection {
             src_ip: None,
         })
     }
+
+    #[cfg(test)]
+    pub(crate) fn bare_path_challenge(&mut self, now: Instant) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(MIN_INITIAL_SIZE.into());
+        let (cid, capacity) = (self.rem_cids.active(), buf.capacity());
+        let builder =
+            PacketBuilder::new(now, SpaceId::Data, cid, &mut buf, capacity, 0, false, self)
+                .unwrap();
+        buf.write(frame::FrameType::PATH_CHALLENGE);
+        buf.write(self.rng.random::<u64>());
+        builder.finish(self, now, &mut buf);
+        buf
+    }
 }

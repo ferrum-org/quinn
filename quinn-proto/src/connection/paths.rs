@@ -377,13 +377,14 @@ pub(crate) struct PathResponses {
 }
 
 impl PathResponses {
-    pub(crate) fn push(&mut self, packet: u64, token: u64, remote: SocketAddr) {
+    pub(crate) fn push(&mut self, packet: u64, token: u64, remote: SocketAddr, received: usize) {
         /// Arbitrary permissive limit to prevent abuse
         const MAX_PATH_RESPONSES: usize = 16;
         let response = PathResponse {
             packet,
             token,
             remote,
+            received,
         };
         let existing = self.pending.iter_mut().find(|x| x.remote == remote);
         if let Some(existing) = existing {
@@ -402,7 +403,7 @@ impl PathResponses {
         }
     }
 
-    pub(crate) fn pop_off_path(&mut self, remote: SocketAddr) -> Option<(u64, SocketAddr)> {
+    pub(crate) fn pop_off_path(&mut self, remote: SocketAddr) -> Option<PathResponse> {
         let response = *self.pending.last()?;
         if response.remote == remote {
             // We don't bother searching further because we expect that the on-path response will
@@ -410,7 +411,7 @@ impl PathResponses {
             return None;
         }
         self.pending.pop();
-        Some((response.token, response.remote))
+        Some(response)
     }
 
     pub(crate) fn pop_on_path(&mut self, remote: SocketAddr) -> Option<u64> {
@@ -430,12 +431,19 @@ impl PathResponses {
 }
 
 #[derive(Copy, Clone)]
-struct PathResponse {
+pub(crate) struct PathResponse {
     /// The packet number the corresponding PATH_CHALLENGE was received in
     packet: u64,
-    token: u64,
+    pub(super) token: u64,
     /// The address the corresponding PATH_CHALLENGE was received from
-    remote: SocketAddr,
+    pub(super) remote: SocketAddr,
+    received: usize,
+}
+
+impl PathResponse {
+    pub(super) fn may_be_expanded_to(&self, size: u16) -> bool {
+        usize::from(size) <= 3 * self.received
+    }
 }
 
 /// Summary statistics of packets that have been sent on a particular path, but which have not yet

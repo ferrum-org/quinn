@@ -1044,15 +1044,17 @@ impl Connection {
             // Send an off-path PATH_RESPONSE. Prioritized over on-path data to ensure that path
             // validation can occur while the link is saturated.
             if space_id == SpaceId::Data && num_datagrams == 1 {
-                if let Some((token, remote)) = self.path_responses.pop_off_path(self.path.remote) {
+                if let Some(response) = self.path_responses.pop_off_path(self.path.remote) {
                     // `unwrap` guaranteed to succeed because `builder_storage` was populated just
                     // above.
                     let mut builder = builder_storage.take().unwrap();
-                    trace!("PATH_RESPONSE {:08x} (off-path)", token);
+                    trace!("PATH_RESPONSE {:08x} (off-path)", response.token);
                     buf.write(frame::FrameType::PATH_RESPONSE);
-                    buf.write(token);
+                    buf.write(response.token);
                     self.stats.frame_tx.path_response += 1;
-                    builder.pad_to(MIN_INITIAL_SIZE);
+                    if response.may_be_expanded_to(MIN_INITIAL_SIZE) {
+                        builder.pad_to(MIN_INITIAL_SIZE);
+                    }
                     builder.finish_and_track(
                         now,
                         self,
@@ -1064,7 +1066,7 @@ impl Connection {
                     );
                     self.stats.udp_tx.on_sent(1, buf.len());
                     return Some(Transmit {
-                        destination: remote,
+                        destination: response.remote,
                         size: buf.len(),
                         ecn: None,
                         segment_size: None,
@@ -3314,7 +3316,7 @@ impl Connection {
                 }
                 Frame::PathChallenge(token) => {
                     challenged = self.side.is_client();
-                    self.path_responses.push(number, token, remote);
+                    self.path_responses.push(number, token, remote, payload_len);
                     if remote == self.path.remote {
                         // PATH_CHALLENGE on active path, possible off-path packet forwarding
                         // attack. Send a non-probing packet to recover the active path.

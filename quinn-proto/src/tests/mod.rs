@@ -7390,6 +7390,28 @@ fn a_full_window_holds_no_answer_to_a_challenge_back() {
 }
 
 #[test]
+fn an_answer_to_a_challenge_is_no_amplification() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, _) = watched_pair(server_config());
+    let port = CLIENT_PORTS.lock().unwrap().next().unwrap();
+    pair.client.addr.set_port(port);
+    let now = pair.time;
+    let conn = pair.client_conn_mut(client_ch);
+    let bare = conn.bare_path_challenge(now);
+    conn.probe_new_path(now);
+    let mut whole = Vec::new();
+    assert!(conn.poll_new_path_transmit(now, &mut whole).is_some());
+    for (challenge, limit) in [(&bare, 3 * bare.len()), (&whole, 1200)] {
+        let challenge = (now, None, challenge.as_slice().into());
+        pair.server.inbound.push_back(challenge);
+        pair.drive_server();
+        let answer: usize = pair.client.inbound.drain(..).map(|(.., p)| p.len()).sum();
+        assert!(answer > 0 && answer <= limit, "{answer} bytes for {limit}");
+        assert!(limit != 1200 || answer == 1200);
+    }
+}
+
+#[test]
 fn a_server_that_did_not_authenticate_is_not_asked_elsewhere() {
     let _guard = subscribe();
     let (mut pair, client_ch, _) = watched_pair(server_config());
