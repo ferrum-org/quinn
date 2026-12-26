@@ -1070,6 +1070,15 @@ has no room for a packet to the new address gets there every time. The timer is
 set again for the new path. Test:
 `tests::a_migrated_path_has_no_probe_timeout_of_the_old_one`.
 
+## 59. A client is heard from its new address at once
+
+`connection/mod.rs` (`local_address_changed`): the PING of an address change
+waited for the congestion window, still full of what the old address lost, so
+for a backed-off probe timeout. It goes as a probe, and the back-off starts
+over: one probe however often it is called before the next packet. The probe
+goes past the window, as every probe may (RFC 9002 section 7.5). Test:
+`tests::a_client_speaks_from_its_new_address_at_once`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:

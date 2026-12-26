@@ -3582,6 +3582,11 @@ impl Connection {
     pub fn local_address_changed(&mut self) {
         self.update_rem_cid();
         self.ping();
+        if self.highest_space == SpaceId::Data {
+            self.pto_count = 0;
+            let probes = &mut self.spaces[SpaceId::Data].loss_probes;
+            *probes = (*probes).max(1);
+        }
     }
 
     /// Switch to a previously unused remote connection ID, if possible

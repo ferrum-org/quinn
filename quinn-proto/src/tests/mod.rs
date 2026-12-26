@@ -6887,3 +6887,35 @@ fn a_migrated_path_has_no_probe_timeout_of_the_old_one() {
     let _ = chunks.finalize();
     assert_eq!(got, 5000);
 }
+
+#[test]
+fn a_client_speaks_from_its_new_address_at_once() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s)
+        .write(&vec![1; 500_000])
+        .unwrap();
+    let start = pair.time;
+    while pair.time < start + Duration::from_secs(3) {
+        pair.drive_client();
+        pair.server.inbound.clear();
+        pair.time = pair.client.next_wakeup().expect("a probe timeout");
+    }
+    pair.drive_client();
+    pair.server.inbound.clear();
+
+    pair.client
+        .addr
+        .set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
+    pair.client_conn_mut(client_ch).local_address_changed();
+    pair.drive_client();
+    assert!(!pair.server.inbound.is_empty(), "a packet leaves now");
+    pair.drive();
+    assert_eq!(
+        pair.server_conn_mut(server_ch).remote_address(),
+        pair.client.addr
+    );
+}
