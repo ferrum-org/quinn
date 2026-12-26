@@ -26,7 +26,7 @@ use crate::{
     frame::{self, Close, Datagram, FrameStruct, NewConnectionId, NewToken},
     packet::{
         FixedLengthConnectionIdParser, Header, InitialHeader, InitialPacket, LONG_HEADER_FORM,
-        LongType, Packet, PacketNumber, PartialDecode, SpaceId,
+        LongType, Packet, PartialDecode, SpaceId,
     },
     range_set::ArrayRangeSet,
     shared::{
@@ -4388,11 +4388,10 @@ impl Connection {
     /// latency and packet loss.
     fn predict_1rtt_overhead(&self, pn: Option<u64>) -> usize {
         let pn_len = match pn {
-            Some(pn) => PacketNumber::new(
-                pn,
-                self.spaces[SpaceId::Data].largest_acked_packet.unwrap_or(0),
-            )
-            .len(),
+            Some(pn) => self
+                .path
+                .packet_number(pn, self.spaces[SpaceId::Data].largest_acked_packet)
+                .len(),
             // Upper bound
             None => 4,
         };

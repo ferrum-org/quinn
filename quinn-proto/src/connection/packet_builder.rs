@@ -91,7 +91,7 @@ impl PacketBuilder {
             None if conn.side.is_client() && conn.config.client_shape.is_firefox() => {
                 PacketNumber::unacknowledged_like_neqo(exact_number)
             }
-            largest => PacketNumber::new(exact_number, largest.unwrap_or(0)),
+            largest => conn.path.packet_number(exact_number, largest),
         };
         let header = match space_id {
             SpaceId::Data if space.crypto.is_some() => Header::Short {
