@@ -941,14 +941,19 @@ HTTP/3 connections take from the one its HTTP/2 connections do.
   connection a third of its speed.
 - A stream goes on with the window the last one read to its end had earned, up
   to 1 MiB: the POSTs of one upload do not each start over.
-- Windows inherited so are credit nobody has earned yet: past the streams' own
-  they are together no larger than half the connection's window (6 to 8 streams
-  of an XHTTP server with 1 MiB each), and further streams start from their own.
-  A stream leaves its part to others once it is closed or has read as much as it
-  inherited. Without that bound 1000 uploads whose target reads nothing, after
-  fast ones on the same 7 connections, held 720 MiB at 20 ms instead of 190. At
-  three eighths of the window an upload at 200 Mbit/s, 40 ms and 3% loss is 7%
-  slower, at a quarter 43%.
+- Windows inherited so are credit nobody has earned yet, so how far past their
+  own the next streams' may be is counted (`legacy`): a stream read to its end
+  leaves what its window had grown by for two streams, all together no more than
+  half the connection's window (6 to 8 streams of an XHTTP server with 1 MiB
+  each), and what a stream inherits is taken from that. Streams nobody reads take
+  it once and leave nothing, so beside them an upload that is read gets its
+  windows back after a POST or two. While their part stayed taken until they were
+  closed, 8 of them left it 47 Mbit/s of 200 at 40 ms, not 143. Left for one
+  stream only, it runs short under loss: 166 instead of 171 at 40 ms and 3%.
+  Without any bound 1000 uploads whose target reads nothing, after fast ones on
+  the same 7 connections, held 720 MiB at 20 ms instead of 190. At three eighths
+  of the window an upload at 200 Mbit/s, 40 ms and 3% loss is 7% slower, at a
+  quarter 43%.
 - A stream's first 64 KiB (less if the connection's window is under 32 MiB: a
   512th of it) are its own, so a few hundred streams nobody reads leave the
   window to the others. Past them its window is renewed only as far as the

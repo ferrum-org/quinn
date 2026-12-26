@@ -218,14 +218,15 @@ fn many_streams_nobody_reads_leave_most_of_the_connections_window() {
 }
 
 #[test]
-fn streams_inherit_no_more_than_half_the_connections_window_until_they_are_read_or_closed() {
+fn a_window_is_inherited_from_streams_read_to_their_end_and_streams_nobody_reads_take_it_once() {
     let _guard = subscribe();
     const FIRST: usize = 64 << 10;
+    const HALF: usize = 4 << 20;
     let mut transport = TransportConfig::default();
     transport
         .stream_receive_window((FIRST as u32).into())
         .raised_stream_receive_window(Some((2u32 << 20).into()))
-        .receive_window((8u32 << 20).into())
+        .receive_window((2 * HALF as u32).into())
         .max_concurrent_uni_streams(200u32.into())
         .receive_account(Some(Arc::new(Pool::new(256 << 20))));
     let server = ServerConfig {
@@ -234,44 +235,44 @@ fn streams_inherit_no_more_than_half_the_connections_window_until_they_are_read_
     };
     let mut pair = Pair::new(Default::default(), server);
     let (client, server) = pair.connect();
-    (pair.server_conn_mut(server)).set_receive_window((8u32 << 20).into());
-    let upload = |pair: &mut Pair| {
+    (pair.server_conn_mut(server)).set_receive_window((2 * HALF as u32).into());
+    let upload = |pair: &mut Pair, most: usize| {
         let s = pair.client_streams(client).open(Dir::Uni).unwrap();
-        for _ in 0..8 {
-            write(pair, client, s, 4 << 20);
+        let (mut left, mut largest) = (most, 0);
+        while left > 0 {
+            let sent = write(pair, client, s, left);
+            largest = largest.max(sent);
+            left -= sent;
             read(pair, server, s, usize::MAX);
         }
-        s
+        (s, largest)
     };
     let finish = |pair: &mut Pair, s| {
         pair.client_send(client, s).finish().unwrap();
         pair.drive();
         read(pair, server, s, usize::MAX);
     };
-    let start = |pair: &mut Pair| {
+    let stop = |pair: &mut Pair| {
         let s = pair.client_streams(client).open(Dir::Uni).unwrap();
         write(pair, client, s, 2 << 10);
         read(pair, server, s, 2 << 10);
-        (s, write(pair, client, s, 4 << 20) + (2 << 10) - FIRST)
+        write(pair, client, s, 4 << 20) + (2 << 10) - FIRST
     };
-    for _ in 0..3 {
-        let s = upload(&mut pair);
+    let fast: Vec<_> = (0..4).map(|_| upload(&mut pair, 8 << 20).0).collect();
+    for s in fast {
         finish(&mut pair, s);
-        for _ in 0..10 {
-            upload(&mut pair);
-        }
-        let (streams, past): (Vec<_>, Vec<_>) = (0..40).map(|_| start(&mut pair)).unzip();
-        assert!(past[0] > 900 << 10, "{past:?}");
-        let past = past.iter().sum::<usize>();
-        assert!((3 << 20..=(4 << 20) + (40 << 11)).contains(&past), "{past}");
-        for (i, s) in streams.into_iter().enumerate() {
-            if i % 2 == 0 {
-                pair.client_send(client, s).reset(1u32.into()).unwrap();
-                pair.drive();
-                read(&mut pair, server, s, usize::MAX);
-            } else {
-                finish(&mut pair, s);
-            }
-        }
     }
+    let past: Vec<_> = (0..40).map(|_| stop(&mut pair)).collect();
+    assert!(past[0] > 900 << 10, "{past:?}");
+    let taken = past.iter().sum::<usize>();
+    assert!(
+        (HALF - FIRST..=HALF + (40 << 11)).contains(&taken),
+        "{past:?}"
+    );
+
+    let (s, largest) = upload(&mut pair, 1 << 20);
+    assert!(largest < 900 << 10, "{largest}");
+    finish(&mut pair, s);
+    let (_, largest) = upload(&mut pair, 1 << 20);
+    assert!(largest > 900 << 10, "{largest}");
 }
