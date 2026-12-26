@@ -469,6 +469,7 @@ const COMPACT_THRESHOLD: usize = 2 * MAX_CHUNKS;
 mod test {
     use super::*;
     use assert_matches::assert_matches;
+    use std::alloc::{GlobalAlloc, Layout, System};
 
     #[test]
     fn assemble_ordered() {
@@ -954,4 +955,36 @@ mod test {
             );
         }
     }
+
+    #[test]
+    fn a_read_without_a_tail_allocates_nothing() {
+        let mut x = Assembler::new();
+        for n in 0..8 {
+            x.insert(3 * n, Bytes::from_static(b"123"), 3).unwrap();
+        }
+        let before = ALLOCATED.get();
+        for _ in 0..8 {
+            assert!(x.read(3, true).is_some());
+        }
+        assert!(x.read(3, true).is_none());
+        assert_eq!(ALLOCATED.get() - before, 0);
+    }
+
+    thread_local!(static ALLOCATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+    struct Counting;
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            ALLOCATED.set(ALLOCATED.get() + 1);
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(at, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
 }
