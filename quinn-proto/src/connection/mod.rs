@@ -1769,17 +1769,26 @@ impl Connection {
         // XRAY-PATCH 52: an ACK older than one already here
         if space == SpaceId::Data {
             self.path.reordering.forget(now);
-            if prior_largest >= Some(ack.largest + packet_threshold) {
-                self.path.came_late(now, Late::default());
+            if new_largest {
+                self.path.reordering.newest_ack = Some(now);
+            } else if prior_largest >= Some(ack.largest + packet_threshold) {
+                let newest_ack = self.path.reordering.newest_ack.unwrap_or(now);
+                let late = Late {
+                    early: now.saturating_duration_since(newest_ack),
+                    ..Late::default()
+                };
+                self.path.came_late(now, late);
             }
         }
         let largest_sent = self.spaces[space].largest_acked_packet_sent;
         let late = |packet, sent| {
             let is_late =
                 space == SpaceId::Data && prior_largest >= Some(packet + packet_threshold);
+            let overtaken_by = largest_sent.saturating_duration_since(sent);
             is_late.then(|| Late {
                 took: now.saturating_duration_since(sent),
-                overtaken_by: largest_sent.saturating_duration_since(sent),
+                overtaken_by,
+                early: overtaken_by,
             })
         };
         self.take_back_late(now, space, &ack, late);
