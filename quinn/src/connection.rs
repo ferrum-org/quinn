@@ -278,6 +278,9 @@ impl Future for ConnectionDriver {
         // If a timer expires, there might be more to transmit. When we transmit something, we
         // might need to reset a timer. Hence, we must loop until neither happens.
         keep_going |= conn.drive_timer(cx);
+        if conn.inner.take_moved() {
+            conn.use_new_socket();
+        }
         conn.forward_endpoint_events();
         conn.forward_app_events(&self.conn.shared);
 
@@ -1190,9 +1193,7 @@ impl State {
                     self.inner.handle_event(event);
                 }
                 Poll::Ready(Some(ConnectionEvent::OverNewPath(event))) => {
-                    if self.inner.handle_event_over_new_path(event) {
-                        self.use_new_socket();
-                    }
+                    self.inner.handle_event_over_new_path(event);
                 }
                 Poll::Ready(Some(ConnectionEvent::Close { reason, error_code })) => {
                     self.close(error_code, reason, shared);

@@ -189,6 +189,7 @@ pub struct Connection {
     probed_when_heard: bool,
     path_watch: PathWatch,
     over_new_path: bool,
+    moved: bool,
     moves: Moves,
     lone_acks: u32,
     /// Outgoing spin bit state
@@ -361,6 +362,7 @@ impl Connection {
             probed_when_heard: false,
             path_watch: PathWatch::Off,
             over_new_path: false,
+            moved: false,
             moves: Moves::default(),
             lone_acks: 0,
             spin_zero: side.is_server()
@@ -3234,7 +3236,9 @@ impl Connection {
         let mut ack_eliciting = false;
         let mut challenged = false;
         self.streams.received_at = Some(now); // XRAY-PATCH 47
-        self.on_heard(now);
+        if self.over_new_path {
+            self.on_heard_over_new_path(now);
+        }
         let mut frames = frame::Iter::new(payload)?;
         while let Some(result) = frames.next() {
             let frame = result?;
@@ -3309,6 +3313,9 @@ impl Connection {
                 Frame::Padding | Frame::Ping => {}
                 Frame::Close(reason) => {
                     close = Some(reason);
+                }
+                Frame::PathChallenge(token) if self.answer_over_new_path(token) => {
+                    challenged = true;
                 }
                 Frame::PathChallenge(token) => {
                     challenged = self.side.is_client();

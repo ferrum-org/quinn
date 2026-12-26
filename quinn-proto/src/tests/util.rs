@@ -452,12 +452,13 @@ impl TestEndpoint {
                 if self.timeout.is_some_and(|x| x <= now) {
                     self.timeout = None;
                     conn.handle_timeout(now);
+                    self.moved |= conn.take_moved();
                 }
 
                 for (_, mut events) in self.conn_events.drain() {
                     for (over_new_path, event) in events.drain(..) {
                         match over_new_path {
-                            true => self.moved |= conn.handle_event_over_new_path(event),
+                            true => conn.handle_event_over_new_path(event),
                             false => conn.handle_event(event),
                         }
                     }

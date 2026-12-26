@@ -7338,39 +7338,56 @@ fn a_client_that_only_downloads_notices_a_dead_path() {
 }
 
 #[test]
-fn an_answer_moves_a_client_though_the_old_path_is_back() {
+fn an_answer_moves_a_client_only_while_the_old_path_is_silent() {
     let _guard = subscribe();
-    let (mut pair, client_ch, server_ch) = watched_pair(server_config());
-    let (home, mut new) = (pair.client.addr, pair.client.addr);
-    new.set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
-    let now = pair.time;
-    let conn = pair.client_conn_mut(client_ch);
-    conn.probe_new_path(now);
-    let mut probe = Vec::new();
-    assert!(conn.poll_new_path_transmit(now, &mut probe).is_some());
-    let probe = (now, None, probe.as_slice().into());
-    pair.server.inbound.push_back(probe);
-    pair.client.addr = new;
-    pair.drive_server();
-    let answer = mem::take(&mut pair.client.inbound);
-    pair.client.addr = home;
-    pair.drive_client();
-    pair.time += pair.latency;
-    pair.drive_server();
-    pair.time += pair.latency;
-    pair.drive_client();
-    assert!(
-        !pair.client.moved,
-        "the old path has answered, the new one not yet"
-    );
-    pair.client.inbound = answer;
-    pair.client.over_new_path = true;
-    pair.client.drive_incoming(pair.time, pair.server.addr);
-    pair.client.over_new_path = false;
-    pair.client.addr = new;
-    pair.drive();
-    assert!(pair.client.moved);
-    assert_eq!(pair.server_conn_mut(server_ch).remote_address(), new);
+    for old_path_answers in [true, false] {
+        let (mut pair, client_ch, server_ch) = watched_pair(server_config());
+        let (home, mut new) = (pair.client.addr, pair.client.addr);
+        new.set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
+        let now = pair.time;
+        let conn = pair.client_conn_mut(client_ch);
+        conn.probe_new_path(now);
+        let mut probe = Vec::new();
+        assert!(conn.poll_new_path_transmit(now, &mut probe).is_some());
+        pair.drive_client();
+        let over_old_path = mem::take(&mut pair.server.inbound);
+        assert!(!over_old_path.is_empty());
+        pair.time += pair.latency;
+        let probe = (pair.time, None, probe.as_slice().into());
+        pair.server.inbound.push_back(probe);
+        pair.client.addr = new;
+        pair.drive_server();
+        let answer = mem::take(&mut pair.client.inbound);
+        pair.client.addr = home;
+        if old_path_answers {
+            pair.server.inbound = over_old_path;
+            pair.drive_server();
+        }
+        let late = mem::replace(&mut pair.client.inbound, answer);
+        pair.time += pair.latency;
+        pair.client.over_new_path = true;
+        pair.client.drive_incoming(pair.time, pair.server.addr);
+        pair.client.over_new_path = false;
+        assert!(!pair.client.moved, "the old path has time to answer");
+        pair.client.inbound = late;
+        let until = pair.time + Duration::from_secs(1);
+        while pair.time < until && !pair.client.moved {
+            pair.drive_client();
+            if !old_path_answers && !pair.client.moved {
+                pair.server.inbound.clear();
+            }
+            pair.drive_server();
+            pair.time += Duration::from_millis(1);
+        }
+        assert_eq!(pair.client.moved, !old_path_answers);
+        if pair.client.moved {
+            pair.client.addr = new;
+        }
+        pair.drive();
+        let expected = if old_path_answers { home } else { new };
+        let remote = pair.server_conn_mut(server_ch).remote_address();
+        assert_eq!(remote, expected);
+    }
 }
 
 #[test]

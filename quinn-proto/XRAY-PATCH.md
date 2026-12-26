@@ -1099,7 +1099,8 @@ data asks for no 1-RTT probe (RFC 9002 section 6.2.1). Tests:
 ## 61. A client leaves a path that died without a word
 
 `connection/path_watch.rs` (`watch_path`, `take_path_degraded`,
-`probe_new_path`, `poll_new_path_transmit`, `handle_event_over_new_path`),
+`probe_new_path`, `poll_new_path_transmit`, `handle_event_over_new_path`,
+`take_moved`),
 `cid_queue.rs` and quinn's `Connection::path_degraded` and
 `Endpoint::probe_new_path`. When a NAT forgets
 a flow, a client learned it at the idle timeout. Off unless `watch_path` is
@@ -1114,11 +1115,14 @@ called.
   client's to the size its connections open with, whatever MTU it has found
   since, as Chrome's port migration and quic-go's `Path.Probe` do, and with a
   PING over the current path at the same time. It asks again after one probe timeout, twice that, and so on.
-- It moves once the server is heard on the new socket, also when the old path came
-  back meanwhile: Chrome does not call off a port migration either when the old
-  path makes progress. Any packet of the connection is an answer. The client stops
-  asking once a whole pause went by in which the old path acknowledged something
-  and the new one was silent, and then stays.
+- Any packet of the connection on the new socket is an answer. After the first one
+  the old path has what is left of a probe timeout past a round trip to answer
+  the PING, which went out together with the challenge. If it stays silent, the
+  client moves; if anything is acknowledged over it, before or after the answer,
+  the probe is over and the client stays. A move costs a server its estimates of
+  the path, and with a jitter of 30 ms and 1% loss a client that moved at the first
+  answer moved without need. The server's own challenges on the new socket are
+  answered there.
 - Go's Hysteria and MASQUE servers (`DisablePathManager`) send everything to
   wherever the last packet came from. A probe that came after the old path's
   packets took such a server to the new port, and a client that had gone back to
@@ -1152,7 +1156,7 @@ called.
   forged address took 1200 to it.
 
 Tests: `tests::a_dead_path_is_left_for_one_that_answers`,
-`tests::an_answer_moves_a_client_though_the_old_path_is_back`,
+`tests::an_answer_moves_a_client_only_while_the_old_path_is_silent`,
 `tests::a_server_that_followed_a_probe_is_heard_and_brought_back`,
 `tests::a_client_and_its_server_agree_on_the_path_after_an_outage`,
 `tests::every_new_port_gets_a_connection_id_of_its_own`,

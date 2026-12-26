@@ -271,7 +271,7 @@ impl Endpoint {
     }
 
     /// Asks the peer of `connection`, whose [`path_degraded()`], over `socket` too, and moves there
-    /// once it answers
+    /// if it answers there alone
     ///
     /// For an endpoint with one connection. Unlike [`rebind_abstract()`], nothing but probes goes
     /// out on `socket` before the peer has answered there. It is heard until another socket takes
