@@ -6676,7 +6676,8 @@ fn connect_with_max_pto(max_pto: Option<Duration>, latency: Duration) -> (Pair, 
     let mut transport = TransportConfig::default();
     transport
         .max_idle_timeout(None)
-        .handshake_idle_timeout(None);
+        .handshake_idle_timeout(None)
+        .deterministic_packet_numbers(true);
     let transport = Arc::new(transport);
     let mut client = client_config();
     client.transport_config(transport.clone());
