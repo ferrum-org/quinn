@@ -8,6 +8,17 @@ use crate::{Instant, MAX_CID_SIZE, ResetToken, coding::BufExt, packet::PartialDe
 #[derive(Debug)]
 pub struct ConnectionEvent(pub(crate) ConnectionEventInner);
 
+impl ConnectionEvent {
+    /// Marks a datagram that came to the address [`Connection::probe_new_path()`] asks from
+    ///
+    /// [`Connection::probe_new_path()`]: crate::Connection::probe_new_path
+    pub fn over_new_path(&mut self) {
+        if let ConnectionEventInner::Datagram(datagram) = &mut self.0 {
+            datagram.over_new_path = true;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum ConnectionEventInner {
     /// A datagram has been received for the Connection
@@ -24,6 +35,7 @@ pub(crate) struct DatagramConnectionEvent {
     pub(crate) ecn: Option<EcnCodepoint>,
     pub(crate) first_decode: PartialDecode,
     pub(crate) remaining: Option<BytesMut>,
+    pub(crate) over_new_path: bool,
 }
 
 /// Events sent from a Connection to an Endpoint

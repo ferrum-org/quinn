@@ -1159,10 +1159,11 @@ impl State {
         };
         let mut buf = Vec::new();
         let now = self.runtime.now();
-        if let Some(t) = self.inner.poll_new_path_transmit(now, &mut buf) {
+        while let Some(t) = self.inner.poll_new_path_transmit(now, &mut buf) {
             if let Err(e) = socket.try_send(&udp_transmit(&t, &buf)) {
                 tracing::debug!("new path not probed: {e}");
             }
+            buf.clear();
         }
     }
 

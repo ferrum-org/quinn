@@ -187,6 +187,7 @@ pub struct Connection {
     spin_zero: bool,
     probed_when_heard: bool,
     path_watch: PathWatch,
+    over_new_path: bool,
     lone_acks: u32,
     /// Outgoing spin bit state
     spin: bool,
@@ -357,6 +358,7 @@ impl Connection {
                 && config.client_shape == crate::ClientShape::Quinn,
             probed_when_heard: false,
             path_watch: PathWatch::Off,
+            over_new_path: false,
             lone_acks: 0,
             spin_zero: side.is_server()
                 || matches!(
@@ -1376,7 +1378,9 @@ impl Connection {
                 ecn,
                 first_decode,
                 remaining,
+                over_new_path,
             }) => {
+                self.over_new_path = over_new_path;
                 // If this packet could initiate a migration and we're a client or a server that
                 // forbids migration, drop the datagram. This could be relaxed to heuristically
                 // permit NAT-rebinding-like migration.
@@ -3227,6 +3231,9 @@ impl Connection {
         let mut ack_eliciting = false;
         let mut challenged = false;
         self.streams.received_at = Some(now); // XRAY-PATCH 47
+        if self.over_new_path {
+            self.on_heard_over_new_path(now);
+        }
         let mut frames = frame::Iter::new(payload)?;
         while let Some(result) = frames.next() {
             let frame = result?;
@@ -3304,6 +3311,7 @@ impl Connection {
                 Frame::Close(reason) => {
                     close = Some(reason);
                 }
+                Frame::PathChallenge(token) if self.answer_over_new_path(token) => {}
                 Frame::PathChallenge(token) => {
                     self.path_responses.push(number, token, remote);
                     if remote == self.path.remote {
@@ -3327,7 +3335,7 @@ impl Connection {
                             prev_path.challenge = None;
                             prev_path.challenge_pending = false;
                         }
-                    } else if !self.on_new_path_response(now, token) {
+                    } else {
                         debug!(token, "ignoring invalid PATH_RESPONSE");
                     }
                 }

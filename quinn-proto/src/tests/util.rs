@@ -323,6 +323,7 @@ pub(super) struct TestEndpoint {
     pub(super) outbound: VecDeque<(Transmit, Bytes)>,
     delayed: VecDeque<(Transmit, Bytes)>,
     pub(super) inbound: VecDeque<(Instant, Option<EcnCodepoint>, BytesMut)>,
+    pub(super) over_new_path: bool,
     accepted: Option<Result<ConnectionHandle, ConnectionError>>,
     pub(super) connections: HashMap<ConnectionHandle, Connection>,
     conn_events: HashMap<ConnectionHandle, VecDeque<ConnectionEvent>>,
@@ -367,6 +368,7 @@ impl TestEndpoint {
             outbound: VecDeque::new(),
             delayed: VecDeque::new(),
             inbound: VecDeque::new(),
+            over_new_path: false,
             accepted: None,
             connections: HashMap::default(),
             conn_events: HashMap::default(),
@@ -417,7 +419,10 @@ impl TestEndpoint {
                             }
                         }
                     }
-                    DatagramEvent::ConnectionEvent(ch, event) => {
+                    DatagramEvent::ConnectionEvent(ch, mut event) => {
+                        if self.over_new_path {
+                            event.over_new_path();
+                        }
                         if self.capture_inbound_packets {
                             let packet = self.connections[&ch].decode_packet(&event);
                             self.captured_packets.extend(packet);

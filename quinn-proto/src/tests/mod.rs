@@ -7076,6 +7076,7 @@ fn voice_over_a_path_that_dies(
         probes: 0,
     };
     let mut to_new_path = std::collections::VecDeque::new();
+    let mut from_new_path = std::collections::VecDeque::new();
     while pair.time < away + Duration::from_secs(6) && moved.answered.is_none() {
         let works = matches!(old, OldPath::Away(until) if pair.time >= away + until);
         let new_works = old == OldPath::Dead || works;
@@ -7085,12 +7086,17 @@ fn voice_over_a_path_that_dies(
         if !works {
             pair.server.inbound.clear();
         }
-        let over_new_path = pair.client.inbound.len();
         pair.drive_server();
         if !works {
-            pair.client.inbound.truncate(over_new_path);
+            pair.client.inbound.clear();
         }
         let now = pair.time;
+        let home_remote = pair.server.addr;
+        mem::swap(&mut pair.client.inbound, &mut from_new_path);
+        pair.client.over_new_path = true;
+        pair.client.drive_incoming(now, home_remote);
+        pair.client.over_new_path = false;
+        mem::swap(&mut pair.client.inbound, &mut from_new_path);
         let conn = pair.client_conn_mut(client_ch);
         if conn.take_path_degraded(now) {
             moved.degraded_after = now - away;
@@ -7105,9 +7111,11 @@ fn voice_over_a_path_that_dies(
         }
         if to_new_path.front().is_some_and(|&(at, ..)| at <= now) {
             let regular = mem::replace(&mut pair.server.inbound, mem::take(&mut to_new_path));
+            let old = mem::replace(&mut pair.client.inbound, mem::take(&mut from_new_path));
             pair.client.addr = new;
             pair.drive_server();
             pair.client.addr = home;
+            from_new_path = mem::replace(&mut pair.client.inbound, old);
             pair.server.inbound = regular;
         }
         if moved.probes > 0 {
@@ -7269,7 +7277,7 @@ fn a_client_that_only_downloads_notices_a_dead_path() {
     let died = pair.time + Duration::from_secs(1);
     let mut degraded = false;
     while pair.time < died + Duration::from_secs(2) && !degraded {
-        let _ = pair.server_send(server_ch, s).write(&[1; 30_000]);
+        let _ = pair.server_send(server_ch, s).write(&[1; 6_000]);
         pair.drive_client();
         pair.drive_server();
         if pair.time > died {
@@ -7287,4 +7295,44 @@ fn a_client_that_only_downloads_notices_a_dead_path() {
         pair.time += Duration::from_millis(5);
     }
     assert!(degraded);
+}
+
+#[test]
+fn a_server_that_moves_at_once_is_heard_and_answered_over_the_new_path() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = watched_pair(server_config());
+    let (home, mut new) = (pair.client.addr, pair.client.addr);
+    new.set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
+    let now = pair.time;
+    let conn = pair.client_conn_mut(client_ch);
+    conn.probe_new_path(now);
+    assert!(conn.poll_new_path_transmit(now, &mut Vec::new()).is_some());
+    conn.ping();
+    pair.client.drive_outgoing(now);
+    let (_, packet) = pair.client.outbound.pop_front().unwrap();
+    pair.client.outbound.clear();
+    pair.server
+        .inbound
+        .push_back((now, None, packet.as_ref().into()));
+    pair.client.addr = new;
+    pair.drive_server();
+    assert_eq!(pair.server_conn_mut(server_ch).remote_address(), new);
+    pair.client.addr = home;
+    pair.time += pair.latency;
+    let now = pair.time;
+    let answered = pair.client_conn_mut(client_ch).stats().frame_tx;
+    pair.client.over_new_path = true;
+    pair.client.drive_incoming(now, pair.server.addr);
+    pair.client.over_new_path = false;
+    pair.client.drive_outgoing(now);
+    let conn = pair.client_conn_mut(client_ch);
+    assert_eq!(conn.stats().frame_tx.path_response, answered.path_response);
+    assert!(conn.poll_new_path_transmit(now, &mut Vec::new()).is_some());
+    assert_eq!(
+        conn.stats().frame_tx.path_response,
+        answered.path_response + 1
+    );
+    assert_eq!(conn.new_path_answered(), None, "the old path has its time");
+    conn.handle_timeout(now + Duration::from_millis(200));
+    assert_eq!(conn.new_path_answered(), Some(true));
 }

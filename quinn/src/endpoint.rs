@@ -533,7 +533,7 @@ impl State {
             // We don't care about the `PollProgress` from old sockets.
             let poll_res =
                 self.recv_state
-                    .poll_socket(cx, &mut self.inner, &**socket, &*self.runtime);
+                    .poll_socket(cx, &mut self.inner, &**socket, &*self.runtime, false);
             if poll_res.is_err() {
                 self.prev_socket = None;
             }
@@ -541,14 +541,14 @@ impl State {
         if let Some(socket) = &self.new_socket {
             let poll_res =
                 self.recv_state
-                    .poll_socket(cx, &mut self.inner, &**socket, &*self.runtime);
+                    .poll_socket(cx, &mut self.inner, &**socket, &*self.runtime, true);
             if poll_res.is_err() {
                 self.new_socket = None;
             }
         }
         let poll_res =
             self.recv_state
-                .poll_socket(cx, &mut self.inner, &*self.socket, &*self.runtime);
+                .poll_socket(cx, &mut self.inner, &*self.socket, &*self.runtime, false);
         self.recv_state.recv_limiter.finish_cycle(get_time);
         let poll_res = poll_res?;
         if poll_res.received_connection_packet {
@@ -816,6 +816,7 @@ impl RecvState {
         endpoint: &mut proto::Endpoint,
         socket: &dyn AsyncUdpSocket,
         runtime: &dyn Runtime,
+        is_new_path: bool,
     ) -> Result<PollProgress, io::Error> {
         let mut received_connection_packet = false;
         let mut metas = [RecvMeta::default(); BATCH_SIZE];
@@ -858,7 +859,10 @@ impl RecvState {
                                         respond(transmit, &response_buffer, socket);
                                     }
                                 }
-                                Some(DatagramEvent::ConnectionEvent(handle, event)) => {
+                                Some(DatagramEvent::ConnectionEvent(handle, mut event)) => {
+                                    if is_new_path {
+                                        event.over_new_path();
+                                    }
                                     // Ignoring errors from dropped connections that haven't yet been cleaned up
                                     received_connection_packet = true;
                                     let _ = self
