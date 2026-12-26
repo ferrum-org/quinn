@@ -20,7 +20,7 @@ use tokio::sync::{Notify, futures::Notified, mpsc, oneshot};
 use tracing::{Instrument, Span, debug_span};
 
 use crate::{
-    ConnectionEvent, Duration, Instant, VarInt,
+    ConnectionEvent, Duration, Instant, ToEndpoint, VarInt,
     mutex::Mutex,
     recv_stream::RecvStream,
     runtime::{AsyncTimer, AsyncUdpSocket, Runtime, UdpPoller},
@@ -28,8 +28,8 @@ use crate::{
     udp_transmit,
 };
 use proto::{
-    ConnectionError, ConnectionHandle, ConnectionStats, Dir, EndpointEvent, Side, StreamEvent,
-    StreamId, congestion::Controller,
+    ConnectionError, ConnectionHandle, ConnectionStats, Dir, Side, StreamEvent, StreamId,
+    congestion::Controller,
 };
 
 /// In-progress connection attempt future
@@ -44,7 +44,7 @@ impl Connecting {
     pub(crate) fn new(
         handle: ConnectionHandle,
         conn: proto::Connection,
-        endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
+        endpoint_events: mpsc::UnboundedSender<ToEndpoint>,
         conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
         socket: Arc<dyn AsyncUdpSocket>,
         runtime: Arc<dyn Runtime>,
@@ -658,11 +658,11 @@ impl Connection {
     }
 
     /// Waits until the peer has acknowledged nothing for so long that another path is worth a
-    /// probe ([`Endpoint::move_if_answered()`]), `None` once the connection is closed
+    /// probe ([`Endpoint::probe_new_path()`]), `None` once the connection is closed
     ///
     /// Does not keep the connection open.
     ///
-    /// [`Endpoint::move_if_answered()`]: crate::Endpoint::move_if_answered
+    /// [`Endpoint::probe_new_path()`]: crate::Endpoint::probe_new_path
     pub fn path_degraded(&self) -> impl Future<Output = Option<Self>> + Send + use<> {
         self.0.state.lock("watch_path").inner.watch_path();
         let conn = self.0.0.clone();
@@ -686,29 +686,12 @@ impl Connection {
         }
     }
 
-    pub(crate) async fn answers_over(&self, socket: Arc<dyn AsyncUdpSocket>) -> bool {
-        {
-            let mut state = self.0.state.lock("probe_new_path");
-            let now = state.runtime.now();
-            state.new_socket = Some(socket);
-            state.inner.probe_new_path(now);
-            state.wake();
-        }
-        loop {
-            let changed = self.0.shared.path_watched.notified();
-            {
-                let mut state = self.0.state.lock("new_path_answered");
-                let answered = match state.error {
-                    Some(_) => Some(false),
-                    None => state.inner.new_path_answered(),
-                };
-                if let Some(answered) = answered {
-                    state.new_socket = None;
-                    return answered;
-                }
-            }
-            changed.await;
-        }
+    pub(crate) fn probe_new_path(&self, socket: Arc<dyn AsyncUdpSocket>) {
+        let mut state = self.0.state.lock("probe_new_path");
+        let now = state.runtime.now();
+        state.new_socket = Some(socket);
+        state.inner.probe_new_path(now);
+        state.wake();
     }
 
     /// See [`proto::Connection::set_max_pto()`]
@@ -967,7 +950,7 @@ impl ConnectionRef {
     fn new(
         handle: ConnectionHandle,
         conn: proto::Connection,
-        endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
+        endpoint_events: mpsc::UnboundedSender<ToEndpoint>,
         conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
         on_handshake_data: oneshot::Sender<()>,
         on_connected: oneshot::Sender<bool>,
@@ -1069,7 +1052,7 @@ pub(crate) struct State {
     timer: Option<Pin<Box<dyn AsyncTimer>>>,
     timer_deadline: Option<Instant>,
     conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
-    endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
+    endpoint_events: mpsc::UnboundedSender<ToEndpoint>,
     pub(crate) blocked_writers: FxHashMap<StreamId, Waker>,
     pub(crate) blocked_readers: FxHashMap<StreamId, Waker>,
     pub(crate) stopped: FxHashMap<StreamId, Arc<Notify>>,
@@ -1167,10 +1150,26 @@ impl State {
         }
     }
 
+    fn use_new_socket(&mut self) {
+        let Some(socket) = self.new_socket.take() else {
+            return;
+        };
+        // If the endpoint driver is gone, noop.
+        let _ = self.endpoint_events.send(ToEndpoint::Moved(socket.clone()));
+        self.use_socket(socket);
+    }
+
+    fn use_socket(&mut self, socket: Arc<dyn AsyncUdpSocket>) {
+        self.io_poller = socket.clone().create_io_poller();
+        self.socket = socket;
+    }
+
     fn forward_endpoint_events(&mut self) {
         while let Some(event) = self.inner.poll_endpoint_events() {
             // If the endpoint driver is gone, noop.
-            let _ = self.endpoint_events.send((self.handle, event));
+            let _ = self
+                .endpoint_events
+                .send(ToEndpoint::Proto(self.handle, event));
         }
     }
 
@@ -1183,15 +1182,17 @@ impl State {
         loop {
             match self.conn_events.poll_recv(cx) {
                 Poll::Ready(Some(ConnectionEvent::Rebind(socket))) => {
-                    self.socket = socket;
-                    self.io_poller = self.socket.clone().create_io_poller();
+                    self.new_socket = None;
+                    self.use_socket(socket);
                     self.inner.local_address_changed();
                 }
                 Poll::Ready(Some(ConnectionEvent::Proto(event))) => {
                     self.inner.handle_event(event);
                 }
                 Poll::Ready(Some(ConnectionEvent::OverNewPath(event))) => {
-                    self.inner.handle_event_over_new_path(event);
+                    if self.inner.handle_event_over_new_path(event) {
+                        self.use_new_socket();
+                    }
                 }
                 Poll::Ready(Some(ConnectionEvent::Close { reason, error_code })) => {
                     self.close(error_code, reason, shared);
@@ -1365,9 +1366,10 @@ impl Drop for State {
     fn drop(&mut self) {
         if !self.inner.is_drained() {
             // Ensure the endpoint can tidy up
-            let _ = self
-                .endpoint_events
-                .send((self.handle, proto::EndpointEvent::drained()));
+            let _ = self.endpoint_events.send(ToEndpoint::Proto(
+                self.handle,
+                proto::EndpointEvent::drained(),
+            ));
         }
     }
 }

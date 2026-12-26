@@ -4,6 +4,7 @@ use std::{
     convert::TryFrom,
     fmt, io, mem,
     net::{IpAddr, SocketAddr},
+    ops::Range,
     sync::Arc,
 };
 
@@ -187,6 +188,7 @@ pub struct Connection {
     spin_zero: bool,
     probed_when_heard: bool,
     path_watch: PathWatch,
+    has_new_path: bool,
     over_new_path: bool,
     moves: Moves,
     lone_acks: u32,
@@ -359,6 +361,7 @@ impl Connection {
                 && config.client_shape == crate::ClientShape::Quinn,
             probed_when_heard: false,
             path_watch: PathWatch::Off,
+            has_new_path: false,
             over_new_path: false,
             moves: Moves::default(),
             lone_acks: 0,
@@ -3233,9 +3236,7 @@ impl Connection {
         let mut ack_eliciting = false;
         let mut challenged = false;
         self.streams.received_at = Some(now); // XRAY-PATCH 47
-        if self.over_new_path {
-            self.on_heard_over_new_path(now);
-        }
+        self.on_heard(now);
         let mut frames = frame::Iter::new(payload)?;
         while let Some(result) = frames.next() {
             let frame = result?;
@@ -3310,9 +3311,6 @@ impl Connection {
                 Frame::Padding | Frame::Ping => {}
                 Frame::Close(reason) => {
                     close = Some(reason);
-                }
-                Frame::PathChallenge(token) if self.answer_over_new_path(token) => {
-                    challenged = true;
                 }
                 Frame::PathChallenge(token) => {
                     challenged = self.side.is_client();
@@ -3629,7 +3627,13 @@ impl Connection {
 
     /// Handle a change in the local address, i.e. an active migration
     pub fn local_address_changed(&mut self) {
-        self.update_rem_cid();
+        let next = self.rem_cids.next();
+        self.speak_from_new_address(next);
+    }
+
+    fn speak_from_new_address(&mut self, cid: Option<(ResetToken, Range<u64>)>) {
+        self.switch_rem_cid(cid);
+        self.has_new_path = false;
         self.ping();
         if self.highest_space == SpaceId::Data {
             self.pto_count = 0;
@@ -3645,9 +3649,13 @@ impl Connection {
 
     /// Switch to a previously unused remote connection ID, if possible
     fn update_rem_cid(&mut self) {
-        let (reset_token, retired) = match self.rem_cids.next() {
-            Some(x) => x,
-            None => return,
+        let next = self.rem_cids.next();
+        self.switch_rem_cid(next);
+    }
+
+    fn switch_rem_cid(&mut self, next: Option<(ResetToken, Range<u64>)>) {
+        let Some((reset_token, retired)) = next else {
+            return;
         };
 
         // Retire the current remote CID and any CIDs we had to skip.
@@ -4678,7 +4686,7 @@ pub enum Event {
     DatagramReceived,
     /// One or more application datagrams have been sent after blocking
     DatagramsUnblocked,
-    /// [`Connection::take_path_degraded`] or [`Connection::new_path_answered`] changed
+    /// [`Connection::take_path_degraded`] changed
     PathWatched,
 }
 

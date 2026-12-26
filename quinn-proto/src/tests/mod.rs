@@ -7058,7 +7058,7 @@ enum OldPath {
 
 struct Moved {
     degraded_after: Duration,
-    answered: Option<bool>,
+    moved: bool,
     probes: usize,
 }
 
@@ -7072,12 +7072,12 @@ fn voice_over_a_path_that_dies(
     new.set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
     let mut moved = Moved {
         degraded_after: Duration::MAX,
-        answered: None,
+        moved: false,
         probes: 0,
     };
     let mut to_new_path = std::collections::VecDeque::new();
     let mut from_new_path = std::collections::VecDeque::new();
-    while pair.time < away + Duration::from_secs(6) && moved.answered.is_none() {
+    while pair.time < away + Duration::from_secs(6) && !moved.moved {
         let works = matches!(old, OldPath::Away(until) if pair.time >= away + until);
         let new_works = old == OldPath::Dead || works;
         let voice = Bytes::from_static(&[7; 160]);
@@ -7118,22 +7118,26 @@ fn voice_over_a_path_that_dies(
             from_new_path = mem::replace(&mut pair.client.inbound, old);
             pair.server.inbound = regular;
         }
-        if moved.probes > 0 {
-            moved.answered = pair.client_conn_mut(client_ch).new_path_answered();
-        }
+        moved.moved = mem::take(&mut pair.client.moved);
         pair.time += Duration::from_millis(5);
     }
-    if moved.answered == Some(true) {
+    if moved.moved {
         pair.client.addr = new;
-        pair.client_conn_mut(client_ch).local_address_changed();
     }
     moved
 }
 
 fn watched_pair(server: ServerConfig) -> (Pair, ConnectionHandle, ConnectionHandle) {
+    watched_pair_with(client_config(), server)
+}
+
+fn watched_pair_with(
+    client: ClientConfig,
+    server: ServerConfig,
+) -> (Pair, ConnectionHandle, ConnectionHandle) {
     let mut pair = Pair::new(Default::default(), server);
     pair.latency = Duration::from_millis(30);
-    let (client_ch, server_ch) = pair.connect();
+    let (client_ch, server_ch) = pair.connect_with(client);
     let conn = pair.client_conn_mut(client_ch);
     conn.watch_path();
     conn.set_max_pto(Duration::from_secs(4));
@@ -7153,7 +7157,7 @@ fn a_dead_path_is_left_for_one_that_answers() {
     pair.server_send(server_ch, s).write(&[1; 500_000]).unwrap();
     let died = pair.time;
     let moved = voice_over_a_path_that_dies(&mut pair, client_ch, OldPath::Dead);
-    assert_eq!(moved.answered, Some(true));
+    assert!(moved.moved);
     assert_eq!(moved.probes, 1, "a full window holds no answer back");
     assert!(moved.degraded_after > Duration::from_millis(4 * 60));
     assert!(pair.time - died < Duration::from_millis(700));
@@ -7170,44 +7174,70 @@ fn a_dead_path_is_left_for_one_that_answers() {
 }
 
 #[test]
-fn a_path_that_was_only_away_is_kept() {
+fn a_client_and_its_server_agree_on_the_path_after_an_outage() {
     let _guard = subscribe();
     for away in [700, 2000, 4000].map(Duration::from_millis) {
         let (mut pair, client_ch, server_ch) = watched_pair(server_config());
         let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
         pair.server_send(server_ch, s).write(&[1; 500_000]).unwrap();
         let moved = voice_over_a_path_that_dies(&mut pair, client_ch, OldPath::Away(away));
-        assert_eq!(moved.answered, Some(false), "{away:?}");
         assert!((2..7).contains(&moved.probes), "{} probes", moved.probes);
+        pair.drive();
+        let at = pair.client.addr;
+        assert_eq!(pair.server_conn_mut(server_ch).remote_address(), at);
     }
 }
 
 #[test]
-fn a_probe_and_the_move_after_it_share_a_fresh_connection_id() {
+fn every_new_port_gets_a_connection_id_of_its_own() {
     let _guard = subscribe();
-    let (mut pair, client_ch, _) = watched_pair(server_config());
-    let now = pair.time;
-    let conn = pair.client_conn_mut(client_ch);
     let id = |packet: &[u8]| packet[1..9].to_vec();
-    let sent = |conn: &mut Connection, now| {
+    for shape in [ClientShape::QuicGo, ClientShape::Chrome] {
+        let mut transport = TransportConfig::default();
+        transport.client_shape(shape);
+        let mut client = client_config();
+        client.transport_config(Arc::new(transport));
+        let (mut pair, client_ch, _) = watched_pair_with(client, server_config());
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            let now = pair.time;
+            let conn = pair.client_conn_mut(client_ch);
+            conn.probe_new_path(now);
+            let mut probe = Vec::new();
+            assert!(conn.poll_new_path_transmit(now, &mut probe).is_some());
+            assert_eq!(probe.len(), 1200);
+            let mut buf = Vec::new();
+            assert!(
+                conn.poll_transmit(now, 1, &mut buf).is_some(),
+                "{shape:?} {}",
+                seen.len()
+            );
+            seen.push(id(&probe));
+            assert!(
+                !seen.contains(&id(&buf)),
+                "{shape:?}: the old port keeps its own"
+            );
+            pair.server
+                .inbound
+                .push_back((now, None, buf.as_slice().into()));
+            pair.drive();
+            pair.time += Duration::from_secs(1);
+            pair.drive();
+        }
+        let conn = pair.client_conn_mut(client_ch);
+        assert!(!conn.is_closed());
+        let distinct: std::collections::HashSet<_> = seen.iter().collect();
+        assert_eq!(distinct.len(), seen.len(), "{shape:?}");
+        let moved = voice_over_a_path_that_dies(&mut pair, client_ch, OldPath::Dead);
+        assert!(moved.moved);
+        pair.drive();
+        let now = pair.time;
         let mut buf = Vec::new();
+        let conn = pair.client_conn_mut(client_ch);
         conn.ping();
         assert!(conn.poll_transmit(now, 1, &mut buf).is_some());
-        id(&buf)
-    };
-    let before = sent(conn, now);
-    conn.ping();
-    assert!(conn.poll_transmit(now, 1, &mut Vec::new()).is_some());
-    let now = now + Duration::from_secs(1);
-    conn.handle_timeout(now);
-    conn.probe_new_path(now);
-    let mut probe = Vec::new();
-    assert!(conn.poll_new_path_transmit(now, &mut probe).is_some());
-    assert_eq!(probe.len(), 1200);
-    assert_ne!(id(&probe), before);
-    assert_eq!(sent(conn, now), before);
-    conn.local_address_changed();
-    assert_eq!(sent(conn, now), id(&probe));
+        assert!(!seen.contains(&id(&buf)));
+    }
 }
 
 #[test]
@@ -7217,7 +7247,7 @@ fn a_server_that_forbids_migration_is_not_asked_elsewhere() {
     server.migration(false);
     let (mut pair, client_ch, _) = watched_pair(server);
     let moved = voice_over_a_path_that_dies(&mut pair, client_ch, OldPath::Dead);
-    assert_eq!((moved.probes, moved.answered), (0, None));
+    assert_eq!((moved.probes, moved.moved), (0, false));
 }
 
 #[test]
@@ -7308,43 +7338,46 @@ fn a_client_that_only_downloads_notices_a_dead_path() {
 }
 
 #[test]
-fn a_server_that_moves_at_once_is_heard_and_answered_over_the_new_path() {
+fn a_server_that_moves_at_once_is_followed_however_late_it_is_heard() {
     let _guard = subscribe();
     let (mut pair, client_ch, server_ch) = watched_pair(server_config());
-    let (home, mut new) = (pair.client.addr, pair.client.addr);
+    let mut new = pair.client.addr;
     new.set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
     let now = pair.time;
     let conn = pair.client_conn_mut(client_ch);
     conn.probe_new_path(now);
     assert!(conn.poll_new_path_transmit(now, &mut Vec::new()).is_some());
-    conn.ping();
+    pair.drive();
+    pair.time += Duration::from_secs(2);
+    pair.drive();
+    assert!(
+        !pair.client.moved,
+        "the old path is alive, the new one silent"
+    );
+
+    let now = pair.time;
+    pair.client_conn_mut(client_ch).ping();
     pair.client.drive_outgoing(now);
     let (_, packet) = pair.client.outbound.pop_front().unwrap();
-    pair.client.outbound.clear();
-    pair.server
-        .inbound
-        .push_back((now, None, packet.as_ref().into()));
+    let packet = (now, None, packet.as_ref().into());
+    pair.server.inbound.push_back(packet);
     pair.client.addr = new;
     pair.drive_server();
     assert_eq!(pair.server_conn_mut(server_ch).remote_address(), new);
-    pair.client.addr = home;
+    assert!(!pair.client.inbound.is_empty());
     pair.time += pair.latency;
-    let now = pair.time;
     let answered = pair.client_conn_mut(client_ch).stats().frame_tx;
     pair.client.over_new_path = true;
-    pair.client.drive_incoming(now, pair.server.addr);
+    pair.client.drive_incoming(pair.time, pair.server.addr);
     pair.client.over_new_path = false;
-    pair.client.drive_outgoing(now);
+    pair.drive();
+    assert!(pair.client.moved);
     let conn = pair.client_conn_mut(client_ch);
-    assert_eq!(conn.stats().frame_tx.path_response, answered.path_response);
-    assert!(conn.poll_new_path_transmit(now, &mut Vec::new()).is_some());
     assert_eq!(
         conn.stats().frame_tx.path_response,
         answered.path_response + 1
     );
-    assert_eq!(conn.new_path_answered(), None, "the old path has its time");
-    conn.handle_timeout(now + Duration::from_millis(200));
-    assert_eq!(conn.new_path_answered(), Some(true));
+    assert_eq!(pair.server_conn_mut(server_ch).remote_address(), new);
 }
 
 #[test]
@@ -7354,18 +7387,18 @@ fn who_kills_every_path_gets_no_more_than_four_moves_a_minute() {
     let first = pair.time;
     for _ in 0..4 {
         let moved = voice_over_a_path_that_dies(&mut pair, client_ch, OldPath::Dead);
-        assert_eq!(moved.answered, Some(true));
+        assert!(moved.moved);
         pair.drive();
     }
     let kept = voice_over_a_path_that_dies(&mut pair, client_ch, OldPath::Dead);
-    assert_eq!((kept.probes, kept.answered), (0, None));
+    assert_eq!((kept.probes, kept.moved), (0, false));
     while pair.time < first + Duration::from_secs(70) {
         pair.client_conn_mut(client_ch).ping();
         pair.drive();
         pair.time += Duration::from_secs(1);
     }
     let moved = voice_over_a_path_that_dies(&mut pair, client_ch, OldPath::Dead);
-    assert_eq!(moved.answered, Some(true));
+    assert!(moved.moved);
 }
 
 #[test]
@@ -7418,7 +7451,7 @@ fn a_server_that_did_not_authenticate_is_not_asked_elsewhere() {
     pair.client_conn_mut(client_ch)
         .set_max_pto(Duration::from_secs(60));
     let moved = voice_over_a_path_that_dies(&mut pair, client_ch, OldPath::Dead);
-    assert_eq!((moved.probes, moved.answered), (0, None));
+    assert_eq!((moved.probes, moved.moved), (0, false));
 }
 
 #[test]

@@ -104,6 +104,12 @@ enum ConnectionEvent {
     Rebind(Arc<dyn AsyncUdpSocket>),
 }
 
+#[derive(Debug)]
+enum ToEndpoint {
+    Proto(proto::ConnectionHandle, proto::EndpointEvent),
+    Moved(Arc<dyn AsyncUdpSocket>),
+}
+
 fn udp_transmit<'a>(t: &proto::Transmit, buffer: &'a [u8]) -> udp::Transmit<'a> {
     udp::Transmit {
         destination: t.destination,

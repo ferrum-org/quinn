@@ -5,6 +5,7 @@ use super::{
 use crate::{ConnectionEvent, Instant, coding::BufMutExt, frame};
 use rand::RngExt;
 use std::{mem, time::Duration};
+use tracing::trace;
 
 const DEGRADED_AFTER_PTOS: u32 = 4;
 const MAX_BACKOFF_EXPONENT: u32 = 8;
@@ -43,15 +44,12 @@ pub(super) enum PathWatch {
     Alive { waits: u32 },
     Degraded { waits: u32 },
     Probing(Probe),
-    Answered,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Probe {
     queued: bool,
-    response: Option<u64>,
-    answered: bool,
-    asked: Instant,
+    old_path_is_alive: bool,
     round: u32,
 }
 
@@ -59,8 +57,7 @@ impl Connection {
     /// Watch whether the peer acknowledges what this client sends, once it has authenticated
     /// ([`Self::set_max_pto`])
     ///
-    /// An [`Event::PathWatched`] tells that [`Self::take_path_degraded`] or
-    /// [`Self::new_path_answered`] changed.
+    /// An [`Event::PathWatched`] tells that [`Self::take_path_degraded`] changed.
     pub fn watch_path(&mut self) {
         if self.path_watch == PathWatch::Off {
             self.path_watch = PathWatch::Alive { waits: 0 };
@@ -81,18 +78,15 @@ impl Connection {
 
     /// Ask the peer over a new local address with PATH_CHALLENGE, and over the current one
     ///
-    /// The challenges, and the answers to those of the peer, come from [`Self::poll_new_path_transmit`].
+    /// The challenges come from [`Self::poll_new_path_transmit`]. The connection moves to the new
+    /// address with the first packet that comes there ([`Self::handle_event_over_new_path`]).
     pub fn probe_new_path(&mut self, now: Instant) {
-        if !matches!(self.path_watch, PathWatch::Off | PathWatch::Probing(_)) {
-            self.ask_over_both(now, 0);
+        if matches!(self.path_watch, PathWatch::Off | PathWatch::Probing(_)) {
+            return;
         }
-    }
-
-    /// Whether the peer answered over the new path alone, `None` while that is not known
-    pub fn new_path_answered(&self) -> Option<bool> {
-        match self.path_watch {
-            PathWatch::Probing(_) => None,
-            watch => Some(watch == PathWatch::Answered),
+        self.has_new_path = self.rem_cids.start_probe();
+        if self.has_new_path {
+            self.ask_over_both(now, 0);
         }
     }
 
@@ -101,9 +95,7 @@ impl Connection {
         self.allow_probe();
         self.path_watch = PathWatch::Probing(Probe {
             queued: true,
-            response: None,
-            answered: false,
-            asked: now,
+            old_path_is_alive: false,
             round,
         });
         self.wake_path_watch(now, 1, round);
@@ -120,20 +112,26 @@ impl Connection {
             && self.state.is_established()
             && self.spaces[SpaceId::Handshake].crypto.is_none()
             && !self.peer_params.disable_active_migration
-            && self.rem_cids.spare().is_some()
+            && self.rem_cids.has_unused()
     }
 
     pub(super) fn on_path_watch_timeout(&mut self, now: Instant) {
-        self.path_watch = match self.path_watch {
-            PathWatch::Alive { waits } if self.may_leave_path(now) => PathWatch::Degraded { waits },
-            PathWatch::Probing(probe) if probe.answered => {
-                self.moves.count(now);
-                PathWatch::Answered
+        match self.path_watch {
+            PathWatch::Alive { waits } if self.may_leave_path(now) => {
+                self.path_watch = PathWatch::Degraded { waits };
+                self.events.push_back(Event::PathWatched);
             }
-            PathWatch::Probing(probe) => return self.ask_over_both(now, probe.round + 1),
-            _ => return,
-        };
-        self.events.push_back(Event::PathWatched);
+            PathWatch::Probing(probe) if probe.old_path_is_alive => {
+                let unanswered = self.rem_cids.drop_probe();
+                self.spaces[SpaceId::Data]
+                    .pending
+                    .retire_cids
+                    .extend(unanswered);
+                self.watch_again(now);
+            }
+            PathWatch::Probing(probe) => self.ask_over_both(now, probe.round + 1),
+            _ => {}
+        }
     }
 
     pub(super) fn watch_sent(&mut self, now: Instant) {
@@ -159,9 +157,14 @@ impl Connection {
     }
 
     pub(super) fn watch_acked(&mut self, now: Instant) {
-        if self.path_watch == PathWatch::Off || self.over_new_path {
-            return;
+        match &mut self.path_watch {
+            PathWatch::Off => {}
+            PathWatch::Probing(probe) => probe.old_path_is_alive = true,
+            _ => self.watch_again(now),
         }
+    }
+
+    fn watch_again(&mut self, now: Instant) {
         self.restart_path_watch();
         if self.path.in_flight.ack_eliciting != 0 && self.may_leave_path(now) {
             self.expect_progress(now, 0);
@@ -170,10 +173,8 @@ impl Connection {
 
     pub(super) fn restart_path_watch(&mut self) {
         self.timers.stop(Timer::PathWatch);
-        match mem::replace(&mut self.path_watch, PathWatch::Alive { waits: 0 }) {
-            PathWatch::Off => self.path_watch = PathWatch::Off,
-            PathWatch::Alive { .. } => {}
-            _ => self.events.push_back(Event::PathWatched),
+        if self.path_watch != PathWatch::Off {
+            self.path_watch = PathWatch::Alive { waits: 0 };
         }
     }
 
@@ -186,34 +187,27 @@ impl Connection {
         self.timers.set(Timer::PathWatch, now + pause);
     }
 
-    pub(super) fn answer_over_new_path(&mut self, challenge: u64) -> bool {
-        match &mut self.path_watch {
-            PathWatch::Probing(probe) if self.over_new_path => {
-                probe.response = Some(challenge);
-                true
-            }
-            _ => false,
+    pub(super) fn on_heard(&mut self, now: Instant) {
+        if self.over_new_path && self.has_new_path {
+            trace!("the peer answers over the new path");
+            self.moves.count(now);
+            let next = self.rem_cids.switch_to_probe();
+            self.speak_from_new_address(next);
         }
     }
 
-    pub(super) fn on_heard_over_new_path(&mut self, now: Instant) {
-        let pto = self.pto(SpaceId::Data);
-        if let PathWatch::Probing(probe) = &mut self.path_watch {
-            probe.answered = true;
-            let old_path_had_its_time = probe.asked + pto;
-            self.timers
-                .set(Timer::PathWatch, old_path_had_its_time.max(now));
-        }
-    }
-
-    /// [`handle_event()`] for a datagram that came to the address [`probe_new_path()`] asks from
+    /// [`handle_event()`] for a datagram that came to the address [`probe_new_path()`] asks from,
+    /// returns whether the connection moved there
     ///
     /// [`handle_event()`]: Self::handle_event
     /// [`probe_new_path()`]: Self::probe_new_path
-    pub fn handle_event_over_new_path(&mut self, event: ConnectionEvent) {
+    #[must_use]
+    pub fn handle_event_over_new_path(&mut self, event: ConnectionEvent) -> bool {
+        let could_move = self.has_new_path;
         self.over_new_path = true;
         self.handle_event(event);
         self.over_new_path = false;
+        could_move && !self.has_new_path
     }
 
     /// Returns a datagram to send from the new local address, written to `buf`
@@ -225,11 +219,10 @@ impl Connection {
         if !self.state.is_established() {
             return None;
         }
-        let (frame, token) = match mem::take(&mut probe.queued) {
-            true => (frame::FrameType::PATH_CHALLENGE, self.rng.random()),
-            false => (frame::FrameType::PATH_RESPONSE, probe.response.take()?),
-        };
-        let cid = self.rem_cids.spare()?;
+        if !mem::take(&mut probe.queued) {
+            return None;
+        }
+        let cid = self.rem_cids.probe()?;
         let size = match self.config.client_shape.is_chrome() {
             true => self.config.get_initial_mtu(),
             false => MIN_INITIAL_SIZE,
@@ -238,12 +231,9 @@ impl Connection {
         let capacity = buf.capacity();
         let mut builder =
             PacketBuilder::new(now, SpaceId::Data, cid, buf, capacity, 0, false, self)?;
-        buf.write(frame);
-        buf.write(token);
-        match frame {
-            frame::FrameType::PATH_CHALLENGE => self.stats.frame_tx.path_challenge += 1,
-            _ => self.stats.frame_tx.path_response += 1,
-        }
+        buf.write(frame::FrameType::PATH_CHALLENGE);
+        buf.write(self.rng.random::<u64>());
+        self.stats.frame_tx.path_challenge += 1;
         builder.pad_to(size);
         builder.finish(self, now, buf);
         self.stats.udp_tx.on_sent(1, buf.len());

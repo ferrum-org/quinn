@@ -1058,7 +1058,8 @@ Tests: `tests::an_abandoned_handshake_ends_like_nginx_s`,
 `connection/mod.rs` (`on_path_validation_failed`): back on the old path the
 timer still belonged to the new one, so what had been lost before the move
 waited for something else to set it. Backport of upstream 31f7f12f, which is
-in `main` and not in 0.11.x. Test:
+in `main` and not in 0.11.x. A debug build failed an assertion there, 255 times
+in 3000 random series of moves. Test:
 `tests::a_failed_migration_does_not_stall_what_was_lost_before`.
 
 ## 58. A migrated path starts without the old one's probe timeout
@@ -1098,8 +1099,9 @@ data asks for no 1-RTT probe (RFC 9002 section 6.2.1). Tests:
 ## 61. A client leaves a path that died without a word
 
 `connection/path_watch.rs` (`watch_path`, `take_path_degraded`,
-`probe_new_path`, `new_path_answered`, `poll_new_path_transmit`) and quinn's
-`Connection::path_degraded` and `Endpoint::move_if_answered`. When a NAT forgets
+`probe_new_path`, `poll_new_path_transmit`, `handle_event_over_new_path`),
+`cid_queue.rs` and quinn's `Connection::path_degraded` and
+`Endpoint::probe_new_path`. When a NAT forgets
 a flow, a client learned it at the idle timeout. Off unless `watch_path` is
 called.
 
@@ -1109,16 +1111,25 @@ called.
   unanswered and no timer.
 - The client then asks from another socket with a PATH_CHALLENGE alone in a
   packet under a fresh connection ID, padded to 1200 bytes, or a Chrome-shaped
-  client's to the size its connections open with, whatever MTU it has found since, as Chrome's port migration and
-  quic-go's `Path.Probe` do, and with a PING over the current path at the same
-  time. It asks again after one probe timeout, twice that, and so on.
-- It moves only if the new path answers and the old one does not within a probe
-  timeout. A path that was only away answers over the old socket and is kept.
-  Any packet of the connection on the new socket is an answer: Hysteria's Go
-  server (`DisablePathManager`) moves with the first packet it gets and sends its
-  PATH_RESPONSE among its data. An ACK that came there says nothing of the old
-  path, and a PATH_CHALLENGE that came there is answered there, or a server that
-  validates the new path would wait for it.
+  client's to the size its connections open with, whatever MTU it has found
+  since, as Chrome's port migration and quic-go's `Path.Probe` do, and with a
+  PING over the current path at the same time. It asks again after one probe timeout, twice that, and so on.
+- It moves once the server is heard on the new socket, whether or not the old
+  path came back meanwhile: Chrome does not call off a port migration either when
+  the old path makes progress. Any packet of the connection is an answer, and it
+  may come long after the question. Go's Hysteria and MASQUE servers
+  (`DisablePathManager`) send everything to wherever the last packet came from. A
+  probe that overtook the old path's packets, or came after them, took the server
+  to the new port, and a client that had gone back to the old one and only
+  downloaded sat in silence, up to the idle timeout.
+- So the new socket is heard until another one takes its place. The client stops
+  asking there once a whole pause went by in which the old path acknowledged
+  something and the new one was silent. After a move the socket it left is heard
+  until the next one: a late packet from there takes such a server back.
+- Every new port gets a connection ID that no other port carried. The ID of the
+  probes is kept apart from the active one and from the unused ones; the move
+  takes it on, and a client that stops asking retires it, so that the server
+  gives another. A Chrome-shaped client may hold two at a time.
 - It moves four times in a row at most, as Chrome does in a session's whole life
   (`kMaxReadersPerQuicSession`), and again once the last move is a minute old. Who
   drops every flow would otherwise get a new port from it each time.
@@ -1139,16 +1150,17 @@ called.
   forged address took 1200 to it.
 
 Tests: `tests::a_dead_path_is_left_for_one_that_answers`,
-`tests::a_server_that_moves_at_once_is_heard_and_answered_over_the_new_path`,
-`tests::a_path_that_was_only_away_is_kept`,
-`tests::a_probe_and_the_move_after_it_share_a_fresh_connection_id`,
+`tests::a_server_that_moves_at_once_is_followed_however_late_it_is_heard`,
+`tests::a_client_and_its_server_agree_on_the_path_after_an_outage`,
+`tests::every_new_port_gets_a_connection_id_of_its_own`,
 `tests::a_server_that_forbids_migration_is_not_asked_elsewhere`,
 `tests::a_server_that_did_not_authenticate_is_not_asked_elsewhere`,
 `tests::an_idle_connection_does_not_watch_its_path`,
 `tests::a_client_that_only_downloads_notices_a_dead_path`,
 `tests::who_kills_every_path_gets_no_more_than_four_moves_a_minute`,
 `tests::a_full_window_holds_no_answer_to_a_challenge_back`,
-`tests::an_answer_to_a_challenge_is_no_amplification`.
+`tests::an_answer_to_a_challenge_is_no_amplification`, and quinn's
+`tests::a_client_is_heard_at_the_address_it_left`.
 
 ## 62. A client that moved takes no padding for stream data
 
@@ -1173,7 +1185,7 @@ Test: `connection::assembler::test::a_read_without_a_tail_allocates_nothing`.
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (407 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (434 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

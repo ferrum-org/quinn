@@ -324,6 +324,7 @@ pub(super) struct TestEndpoint {
     delayed: VecDeque<(Transmit, Bytes)>,
     pub(super) inbound: VecDeque<(Instant, Option<EcnCodepoint>, BytesMut)>,
     pub(super) over_new_path: bool,
+    pub(super) moved: bool,
     accepted: Option<Result<ConnectionHandle, ConnectionError>>,
     pub(super) connections: HashMap<ConnectionHandle, Connection>,
     conn_events: HashMap<ConnectionHandle, VecDeque<(bool, ConnectionEvent)>>,
@@ -369,6 +370,7 @@ impl TestEndpoint {
             delayed: VecDeque::new(),
             inbound: VecDeque::new(),
             over_new_path: false,
+            moved: false,
             accepted: None,
             connections: HashMap::default(),
             conn_events: HashMap::default(),
@@ -455,7 +457,7 @@ impl TestEndpoint {
                 for (_, mut events) in self.conn_events.drain() {
                     for (over_new_path, event) in events.drain(..) {
                         match over_new_path {
-                            true => conn.handle_event_over_new_path(event),
+                            true => self.moved |= conn.handle_event_over_new_path(event),
                             false => conn.handle_event(event),
                         }
                     }
