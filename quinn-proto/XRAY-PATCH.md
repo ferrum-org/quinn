@@ -1067,8 +1067,9 @@ reorders, whether it was deemed lost before (§49) or not, and so is an ACK that
 comes after a newer one. A loss proves nothing. What such a packet shows is
 remembered: how much later the packet was sent that overtook it, and how long
 its answer took. A packet is then lost once three later ones are acknowledged
-of which the last was sent 9/8 of that later, or after 9/8 of that round trip,
-at most three round trips. 10 to 20 s without proof and all is as before; a path
+of which the last was sent 9/8 of that later, or after 9/8 of that round trip.
+An answer that comes two probe timeouts after its packet teaches nothing: by then
+§49 has forgotten the packet. 10 to 20 s without proof and all is as before; a path
 to another host starts anew. Until the first proof nothing differs from RFC 9002.
 
 The wait grows with what was seen and is not switched on as a whole: a few
@@ -1111,15 +1112,23 @@ controller that measures the rate took 20 ms of packets acknowledged at once for
 a faster line and for ACKs that come in bunches: BBR believed in 255 Mbit/s on a
 line of 200, its window grew by 0.5 MB, and the line lost 8.7% where 1% is lost
 without reordering. Such packets leave the bytes in flight at once, but the
-controller hears of them when the ACKs in order tell of them too (`told_early`),
-at the latest with the first ACK in order sent after the early one. Whether such
-a packet overtook others itself is judged when its ACK comes: later those before
-it may have been deemed lost. Leaving them
-out instead starved it: at 5% and 100 ms nearly all news comes early, and
-Hysteria had 41 Mbit/s instead of 155.
+controller hears of them when the ACKs in order tell of them too (`told_early`).
+An ACK in order sent after the last early one tells of all of them, whatever it
+still lists. There may be no ACK in order at all: a peer that skips a packet
+number per packet makes every ACK look early, and the server kept a record of
+every packet it ever sent. So once 8192 packets wait (`MAX_TOLD_EARLY`, about
+half a megabyte), the next ACK counts as one in order and the controller hears of
+them. Packets that come 50 ms early at 200 Mbit/s ask for about 900.
+
+Whether such a packet overtook others itself is judged when its ACK comes: later
+those before it may have been deemed lost. Leaving them out instead starved the
+controller: at 5% and 100 ms nearly all news comes early, and Hysteria had
+41 Mbit/s instead of 155.
 
 Tests: `tests::a_packet_that_overtakes_others_measures_no_round_trip`,
 `tests::packets_that_change_places_leave_the_least_round_trip`,
+`tests::acks_that_overtook_others_measure_no_round_trip`,
+`tests::a_controller_hears_of_packets_whatever_numbers_the_peer_skips`,
 `tests::a_controller_hears_of_packets_as_the_acks_in_order_tell_of_them`.
 
 ## 54. A packet is taken however many overtook it
@@ -1134,32 +1143,24 @@ received, so no packet is ever taken twice. Tests:
 `connection::spaces::test::a_packet_is_taken_once_however_many_overtook_it`,
 `connection::spaces::test::what_is_forgotten_of_many_losses_is_not_taken`.
 
-## 55. A packet number is long enough for a packet that comes late
+## 55. A Chrome-shaped client writes packet numbers as Chrome does
 
 `connection/paths.rs` (`PathData::packet_number`), `packet.rs`
 (`PacketNumber::like_chrome`), `connection/packet_builder.rs`,
-`connection/mod.rs` (`predict_1rtt_overhead`): the length of a packet number
-follows from the largest one acknowledged. After an ACK of a packet that
-overtook others that is one byte, and a packet that more than 128 overtake is
-then taken for another number and cannot be decrypted.
-
-The bytes that 0-RTT and 1-RTT packet numbers take:
+`connection/mod.rs` (`predict_1rtt_overhead`). The bytes that 0-RTT and 1-RTT
+packet numbers take:
 
 | | by |
 |---|---|
-| nginx | sent since the largest one acknowledged: 1 up to 127, 2 up to 32767, 3, 4 |
-| a server here, and a client that is not Chrome | the same, plus how many packets overtook the latest one that §52 remembers |
-| Chrome (QUICHE `UpdatePacketNumberLength`) | four times the packets unanswered or the window in packets, whichever is more: 1 below 256, 2 below 65536, then 4 |
-| a client here in Chrome's shape | the same |
+| nginx, a server here, and a client that is not Chrome | sent since the largest one acknowledged: 1 up to 127, 2 up to 32767, 3, 4 |
+| Chrome (QUICHE `UpdatePacketNumberLength`), and a client here in Chrome's shape | four times the packets unanswered or the window in packets, whichever is more: 1 below 256, 2 below 65536, then 4 |
 
-So a client in Chrome's shape does not depend on reordering at all. A server
-differs from nginx only where the sum passes a length: a late packet or two on a
-slow path change nothing, at 200 Mbit/s nginx itself takes two bytes nearly
-always. Header protection hides the length; it shows only as a byte more in a
-packet that is not full. Of a sudden deeper reordering a packet may still be
-lost, as nginx's is, and is sent again. Initial and Handshake packets are as
-before.
-Test: `tests::a_packet_number_is_as_long_as_what_overtakes_the_packet_asks_for`.
+Neither depends on whether the path reorders. Header protection hides the
+length, but it shows as a byte more in a packet that is not full, so a length
+that remembered reordering told of it for 10 to 20 s. By nginx's rule a packet
+that more than about 127 others overtake cannot be read if it was sent within 127
+of the largest one acknowledged; it is sent again, as nginx's is.
+Test: `tests::a_packet_number_is_as_long_as_nginx_s_after_reordering`.
 
 ## 56. A controller hears which packet is the oldest unanswered
 
@@ -1183,7 +1184,7 @@ Test: `connection::assembler::test::a_read_without_a_tail_allocates_nothing`.
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (407 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (424 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

@@ -226,15 +226,13 @@ impl PathData {
         space.oldest_unanswered().into_iter().chain(early).min()
     }
 
-    /// XRAY-PATCH 55: the number of a 0-RTT or 1-RTT packet, long enough for one that comes as late
-    /// as others did
+    /// XRAY-PATCH 55: the number of a 0-RTT or 1-RTT packet, as long as Chrome or nginx makes it
     pub(super) fn packet_number(
         &self,
         n: u64,
         space: &PacketSpace,
         like_chrome: bool,
     ) -> PacketNumber {
-        let largest_acked = space.largest_acked_packet.unwrap_or(0);
         if like_chrome {
             let next_acked = space.largest_acked_packet.map_or(0, |largest| largest + 1);
             let awaited = space
@@ -243,8 +241,7 @@ impl PathData {
             let window = self.congestion.window() / u64::from(self.current_mtu());
             return PacketNumber::like_chrome(n, n.saturating_sub(awaited).max(window));
         }
-        let overtaken = self.reordering.most().packets;
-        PacketNumber::new(n, largest_acked.saturating_sub(overtaken))
+        PacketNumber::new(n, space.largest_acked_packet.unwrap_or(0))
     }
 
     /// XRAY-PATCH §14: the estimate for a controller, `None` before a sample
@@ -391,6 +388,10 @@ pub(super) struct Reordering {
     least_in_order: Option<Duration>,
 }
 
+/// XRAY-PATCH 53: how many of them are kept from a controller at most: a peer that skips packet
+/// numbers makes every ACK look like one that overtook others
+pub(super) const MAX_TOLD_EARLY: usize = 8192;
+
 /// XRAY-PATCH 53: a packet acknowledged by an ACK that overtook others
 #[derive(Copy, Clone)]
 pub(super) struct ToldEarly {
@@ -405,8 +406,6 @@ pub(super) struct Late {
     pub(super) took: Duration,
     /// How much later the packet was sent that overtook it
     pub(super) overtaken_by: Duration,
-    /// XRAY-PATCH 55: how many later packets had been answered before it
-    pub(super) packets: u64,
 }
 
 impl Late {
@@ -414,7 +413,6 @@ impl Late {
         Self {
             took: self.took.max(other.took),
             overtaken_by: self.overtaken_by.max(other.overtaken_by),
-            packets: self.packets.max(other.packets),
         }
     }
 }

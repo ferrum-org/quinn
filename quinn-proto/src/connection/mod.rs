@@ -67,7 +67,7 @@ use packet_crypto::{PrevCrypto, ZeroRttCrypto};
 
 mod paths;
 pub use paths::RttEstimator;
-use paths::{Late, PathData, PathResponses, ToldEarly};
+use paths::{Late, MAX_TOLD_EARLY, PathData, PathResponses, ToldEarly};
 
 pub(crate) mod qlog;
 
@@ -1781,7 +1781,6 @@ impl Connection {
             is_late.then(|| Late {
                 took: now.saturating_duration_since(sent),
                 overtaken_by: largest_sent.saturating_duration_since(sent),
-                packets: prior_largest.map_or(0, |largest| largest - packet),
             })
         };
         self.take_back_late(now, space, &ack, late);
@@ -1797,7 +1796,9 @@ impl Connection {
 
         // XRAY-PATCH 53: what an ACK tells ahead of others waits for them
         let ack_overtook = space == SpaceId::Data && self.spaces[space].dedup.overtook(number);
-        let is_early = ack_overtook && self.path.reordering.is_seen();
+        let is_early = ack_overtook
+            && self.path.reordering.is_seen()
+            && self.path.told_early.len() < MAX_TOLD_EARLY;
         self.congestion_acked.clear();
         let mut oldest_told = None;
         if space == SpaceId::Data && !is_early && !self.path.told_early.is_empty() {
@@ -1897,7 +1898,7 @@ impl Connection {
             }),
         };
         if let Some(rtt) = measured {
-            let ack_delay = if space != SpaceId::Data || !new_largest {
+            let ack_delay = if space != SpaceId::Data {
                 Duration::from_micros(0)
             } else {
                 cmp::min(
@@ -2119,7 +2120,7 @@ impl Connection {
         let mut overtaken_by = Duration::ZERO;
         if pn_space == SpaceId::Data {
             let late = self.path.reordering.most();
-            rtt = rtt.max(late.took.min(3 * rtt));
+            rtt = rtt.max(late.took);
             overtaken_by = late.overtaken_by.mul_f32(self.config.time_threshold);
         }
         let loss_delay = cmp::max(rtt.mul_f32(self.config.time_threshold), TIMER_GRANULARITY);
@@ -4304,6 +4305,11 @@ impl Connection {
         .ok()?;
 
         Some(packet.payload.to_vec())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn skip_packet_number(&mut self) {
+        self.spaces[SpaceId::Data].next_packet_number += 1;
     }
 
     /// The number of bytes of packets containing retransmittable frames that have not been
