@@ -182,6 +182,7 @@ pub struct Connection {
     spin_enabled: bool,
     /// XRAY-PATCH 28: the spin bit is always 0 when not in use (nginx, quic-go)
     spin_zero: bool,
+    probed_when_heard: bool,
     /// Outgoing spin bit state
     spin: bool,
     /// Packet number spaces: initial, handshake, 1-RTT
@@ -349,6 +350,7 @@ impl Connection {
                 && rng.random_ratio(7, 8)
                 && side.is_client()
                 && config.client_shape == crate::ClientShape::Quinn,
+            probed_when_heard: false,
             spin_zero: side.is_server()
                 || matches!(
                     config.client_shape,
@@ -1860,6 +1862,7 @@ impl Connection {
         if self.peer_completed_address_validation() {
             self.pto_count = 0;
         }
+        self.probed_when_heard = false;
 
         // Explicit congestion notification
         if let Some(neqo) = &mut self.path.neqo_ecn {
@@ -3490,6 +3493,14 @@ impl Connection {
         }
 
         let space = &mut self.spaces[SpaceId::Data];
+        if self.highest_space == SpaceId::Data
+            && !self.state.is_handshake()
+            && self.pto_count > 1
+            && !self.probed_when_heard
+        {
+            self.probed_when_heard = true;
+            space.loss_probes = space.loss_probes.max(1);
+        }
         if space
             .pending_acks
             .packet_received(now, number, ack_eliciting, &space.dedup)

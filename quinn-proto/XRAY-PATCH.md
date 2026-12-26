@@ -1079,6 +1079,22 @@ over: one probe however often it is called before the next packet. The probe
 goes past the window, as every probe may (RFC 9002 section 7.5). Test:
 `tests::a_client_speaks_from_its_new_address_at_once`.
 
+## 60. A peer heard again after an outage is answered at once
+
+`connection/mod.rs` (`process_payload`): with the window full of what an outage
+lost, data that waits holds back even the ACK of what comes in, and the probe
+timeout has backed off by seconds, so a server that heard its client again
+stayed silent until that timeout. The first 1-RTT packet after two or more
+unanswered probe timeouts, if it acknowledges nothing new itself, now lets one
+probe go, which takes the ACK with it. The back-off stays, and there is no
+second such probe before something is acknowledged: a peer that is heard but
+does not hear gets one probe more. Not before the handshake is done: early
+data asks for no 1-RTT probe (RFC 9002 section 6.2.1). Tests:
+`tests::a_peer_heard_again_is_answered_at_once`,
+`tests::a_peer_heard_by_its_ack_gets_no_probe`,
+`tests::a_peer_that_does_not_hear_is_not_flooded_with_probes`,
+`tests::early_data_brings_no_probe_before_the_handshake_is_done`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
