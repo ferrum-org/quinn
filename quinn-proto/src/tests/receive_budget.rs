@@ -218,7 +218,7 @@ fn many_streams_nobody_reads_leave_most_of_the_connections_window() {
 }
 
 #[test]
-fn streams_inherit_no_more_than_the_connections_window_until_they_are_read_or_closed() {
+fn streams_inherit_no_more_than_half_the_connections_window_until_they_are_read_or_closed() {
     let _guard = subscribe();
     const FIRST: usize = 64 << 10;
     let mut transport = TransportConfig::default();
@@ -263,7 +263,7 @@ fn streams_inherit_no_more_than_the_connections_window_until_they_are_read_or_cl
         let (streams, past): (Vec<_>, Vec<_>) = (0..40).map(|_| start(&mut pair)).unzip();
         assert!(past[0] > 900 << 10, "{past:?}");
         let past = past.iter().sum::<usize>();
-        assert!((7 << 20..=(8 << 20) + (40 << 11)).contains(&past), "{past}");
+        assert!((3 << 20..=(4 << 20) + (40 << 11)).contains(&past), "{past}");
         for (i, s) in streams.into_iter().enumerate() {
             if i % 2 == 0 {
                 pair.client_send(client, s).reset(1u32.into()).unwrap();

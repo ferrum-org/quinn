@@ -942,11 +942,13 @@ HTTP/3 connections take from the one its HTTP/2 connections do.
 - A stream goes on with the window the last one read to its end had earned, up
   to 1 MiB: the POSTs of one upload do not each start over.
 - Windows inherited so are credit nobody has earned yet: past the streams' own
-  they are together no larger than the connection's window (12 to 16 streams of
-  an XHTTP server with 1 MiB each), and further streams start from their own.
+  they are together no larger than half the connection's window (6 to 8 streams
+  of an XHTTP server with 1 MiB each), and further streams start from their own.
   A stream leaves its part to others once it is closed or has read as much as it
-  inherited. Without that bound 1000 uploads whose target reads nothing, on 7
-  connections after one that was fast, held 790 MiB instead of 300.
+  inherited. Without that bound 1000 uploads whose target reads nothing, after
+  fast ones on the same 7 connections, held 720 MiB at 20 ms instead of 190. At
+  three eighths of the window an upload at 200 Mbit/s, 40 ms and 3% loss is 7%
+  slower, at a quarter 43%.
 - A stream's first 64 KiB (less if the connection's window is under 32 MiB: a
   512th of it) are its own, so a few hundred streams nobody reads leave the
   window to the others. Past them its window is renewed only as far as the

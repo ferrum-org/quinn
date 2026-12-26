@@ -164,7 +164,7 @@ pub struct StreamsState {
     /// The window the last stream read to its end had earned.
     earned_window: u64,
     /// How far the windows inherited are past the streams' own: no more than
-    /// the connection's window.
+    /// half the connection's window.
     inherited: u64,
     /// The streams whose unread bytes the account had no room for.
     awaiting_room: Vec<StreamId>,
@@ -1181,7 +1181,7 @@ impl StreamsState {
             return (false, false);
         }
         self.inherited -= rs.inherited;
-        let free = self.receive_window.saturating_sub(self.inherited);
+        let free = (self.receive_window / 2).saturating_sub(self.inherited);
         rs.inherit_window(first, self.earned_window, free);
         self.inherited += rs.inherited;
         let most = (self.stream_receive_window).max(self.max_stream_receive_window);
