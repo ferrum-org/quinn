@@ -1053,14 +1053,6 @@ and 640 ms, p95 1975 and 1756 ms, 0 and 7 failed (250 ms round trip: 28 and 17).
 Tests: `tests::an_abandoned_handshake_ends_like_nginx_s`,
 `tests::a_client_that_misses_the_server_flight_gets_it_again_on_its_first_probe`.
 
-## 57. The loss timer is set again after a failed path validation
-
-`connection/mod.rs` (`on_path_validation_failed`): back on the old path the
-timer still belonged to the new one, so what had been lost before the move
-waited for something else to set it. Backport of upstream 31f7f12f, which is
-in `main` and not in 0.11.x. Test:
-`tests::a_failed_migration_does_not_stall_what_was_lost_before`.
-
 ## 58. A migrated path starts without the old one's probe timeout
 
 `connection/mod.rs` (`migrate`): the old path's loss detection timer fired
@@ -1140,7 +1132,8 @@ Tests: `tests::a_dead_path_is_left_for_one_that_answers`,
 `tests::a_server_that_forbids_migration_is_not_asked_elsewhere`,
 `tests::an_idle_connection_does_not_watch_its_path`,
 `tests::a_client_that_only_downloads_notices_a_dead_path`,
-`tests::who_kills_every_path_gets_no_more_than_four_moves_a_minute`.
+`tests::who_kills_every_path_gets_no_more_than_four_moves_a_minute`,
+`tests::a_full_window_holds_no_answer_to_a_challenge_back`.
 
 ## 62. A client that moved takes no padding for stream data
 
