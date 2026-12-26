@@ -326,7 +326,7 @@ pub(super) struct TestEndpoint {
     pub(super) over_new_path: bool,
     accepted: Option<Result<ConnectionHandle, ConnectionError>>,
     pub(super) connections: HashMap<ConnectionHandle, Connection>,
-    conn_events: HashMap<ConnectionHandle, VecDeque<ConnectionEvent>>,
+    conn_events: HashMap<ConnectionHandle, VecDeque<(bool, ConnectionEvent)>>,
     pub(super) captured_packets: Vec<Vec<u8>>,
     pub(super) capture_inbound_packets: bool,
     pub(super) handle_incoming: Box<dyn FnMut(&Incoming) -> IncomingConnectionBehavior>,
@@ -419,16 +419,16 @@ impl TestEndpoint {
                             }
                         }
                     }
-                    DatagramEvent::ConnectionEvent(ch, mut event) => {
-                        if self.over_new_path {
-                            event.over_new_path();
-                        }
+                    DatagramEvent::ConnectionEvent(ch, event) => {
                         if self.capture_inbound_packets {
                             let packet = self.connections[&ch].decode_packet(&event);
                             self.captured_packets.extend(packet);
                         }
 
-                        self.conn_events.entry(ch).or_default().push_back(event);
+                        self.conn_events
+                            .entry(ch)
+                            .or_default()
+                            .push_back((self.over_new_path, event));
                     }
                     DatagramEvent::Response(transmit) => {
                         let size = transmit.size;
@@ -453,8 +453,11 @@ impl TestEndpoint {
                 }
 
                 for (_, mut events) in self.conn_events.drain() {
-                    for event in events.drain(..) {
-                        conn.handle_event(event);
+                    for (over_new_path, event) in events.drain(..) {
+                        match over_new_path {
+                            true => conn.handle_event_over_new_path(event),
+                            false => conn.handle_event(event),
+                        }
                     }
                 }
 

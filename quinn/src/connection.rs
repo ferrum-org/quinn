@@ -1190,6 +1190,9 @@ impl State {
                 Poll::Ready(Some(ConnectionEvent::Proto(event))) => {
                     self.inner.handle_event(event);
                 }
+                Poll::Ready(Some(ConnectionEvent::OverNewPath(event))) => {
+                    self.inner.handle_event_over_new_path(event);
+                }
                 Poll::Ready(Some(ConnectionEvent::Close { reason, error_code })) => {
                     self.close(error_code, reason, shared);
                 }

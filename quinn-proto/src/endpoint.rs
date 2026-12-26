@@ -170,7 +170,6 @@ impl Endpoint {
                 ecn,
                 first_decode,
                 remaining,
-                over_new_path: false,
             },
             Err(PacketDecodeError::UnsupportedVersion {
                 src_cid,

@@ -100,6 +100,7 @@ enum ConnectionEvent {
         reason: bytes::Bytes,
     },
     Proto(proto::ConnectionEvent),
+    OverNewPath(proto::ConnectionEvent),
     Rebind(Arc<dyn AsyncUdpSocket>),
 }
 

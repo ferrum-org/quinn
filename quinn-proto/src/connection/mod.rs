@@ -1380,9 +1380,7 @@ impl Connection {
                 ecn,
                 first_decode,
                 remaining,
-                over_new_path,
             }) => {
-                self.over_new_path = over_new_path;
                 // If this packet could initiate a migration and we're a client or a server that
                 // forbids migration, drop the datagram. This could be relaxed to heuristically
                 // permit NAT-rebinding-like migration.
@@ -3238,8 +3236,7 @@ impl Connection {
         let mut frames = frame::Iter::new(payload)?;
         while let Some(result) = frames.next() {
             let frame = result?;
-            if self.side.is_client()
-                && challenged
+            if challenged
                 && frames.is_empty()
                 && matches!(&frame, Frame::Stream(f) if f.data.last() == Some(&0))
             {
@@ -3249,7 +3246,6 @@ impl Connection {
                     .leave_unacknowledged(number);
                 return Ok(());
             }
-            challenged |= matches!(frame, Frame::PathChallenge(_));
             let span = match frame {
                 Frame::Padding => continue,
                 _ => Some(trace_span!("frame", ty = %frame.ty())),
@@ -3312,8 +3308,11 @@ impl Connection {
                 Frame::Close(reason) => {
                     close = Some(reason);
                 }
-                Frame::PathChallenge(token) if self.answer_over_new_path(token) => {}
+                Frame::PathChallenge(token) if self.answer_over_new_path(token) => {
+                    challenged = true;
+                }
                 Frame::PathChallenge(token) => {
+                    challenged = self.side.is_client();
                     self.path_responses.push(number, token, remote);
                     if remote == self.path.remote {
                         // PATH_CHALLENGE on active path, possible off-path packet forwarding

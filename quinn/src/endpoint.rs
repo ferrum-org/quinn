@@ -859,18 +859,16 @@ impl RecvState {
                                         respond(transmit, &response_buffer, socket);
                                     }
                                 }
-                                Some(DatagramEvent::ConnectionEvent(handle, mut event)) => {
-                                    if is_new_path {
-                                        event.over_new_path();
-                                    }
+                                Some(DatagramEvent::ConnectionEvent(handle, event)) => {
                                     // Ignoring errors from dropped connections that haven't yet been cleaned up
                                     received_connection_packet = true;
-                                    let _ = self
-                                        .connections
-                                        .senders
-                                        .get_mut(&handle)
-                                        .unwrap()
-                                        .send(ConnectionEvent::Proto(event));
+                                    let _ =
+                                        self.connections.senders.get_mut(&handle).unwrap().send(
+                                            match is_new_path {
+                                                true => ConnectionEvent::OverNewPath(event),
+                                                false => ConnectionEvent::Proto(event),
+                                            },
+                                        );
                                 }
                                 Some(DatagramEvent::Response(transmit)) => {
                                     respond(transmit, &response_buffer, socket);

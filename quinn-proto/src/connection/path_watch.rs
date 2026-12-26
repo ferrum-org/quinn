@@ -2,7 +2,7 @@ use super::{
     Connection, Event, MAX_PTO, MIN_INITIAL_SIZE, SpaceId, Transmit, packet_builder::PacketBuilder,
     timer::Timer,
 };
-use crate::{Instant, coding::BufMutExt, frame};
+use crate::{ConnectionEvent, Instant, coding::BufMutExt, frame};
 use rand::RngExt;
 use std::{mem, time::Duration};
 
@@ -204,6 +204,16 @@ impl Connection {
             self.timers
                 .set(Timer::PathWatch, old_path_had_its_time.max(now));
         }
+    }
+
+    /// [`handle_event()`] for a datagram that came to the address [`probe_new_path()`] asks from
+    ///
+    /// [`handle_event()`]: Self::handle_event
+    /// [`probe_new_path()`]: Self::probe_new_path
+    pub fn handle_event_over_new_path(&mut self, event: ConnectionEvent) {
+        self.over_new_path = true;
+        self.handle_event(event);
+        self.over_new_path = false;
     }
 
     /// Returns a datagram to send from the new local address, written to `buf`
