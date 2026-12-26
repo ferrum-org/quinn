@@ -967,7 +967,12 @@ async fn a_client_is_heard_at_the_address_it_left() {
     client_end.rebind(local()).unwrap();
     hello().await;
     *only.lock().unwrap() = Some(left);
-    tokio::time::timeout(Duration::from_secs(5), hello())
+    let hellos = async {
+        for _ in 0..300 {
+            hello().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), hellos)
         .await
         .expect("the client hears its old address");
     relay.abort();

@@ -1125,7 +1125,9 @@ called.
 - So the new socket is heard until another one takes its place. The client stops
   asking there once a whole pause went by in which the old path acknowledged
   something and the new one was silent. After a move the socket it left is heard
-  until the next one: a late packet from there takes such a server back.
+  until the next one: a late packet from there takes such a server back. Every
+  socket heard is read to its end: upstream leaves an old one half read when a
+  cycle's work is spent, and then nothing wakes the driver for the rest.
 - Every new port gets a connection ID that no other port carried. The ID of the
   probes is kept apart from the active one and from the unused ones; the move
   takes it on, and a client that stops asking retires it, so that the server

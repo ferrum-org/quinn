@@ -522,28 +522,29 @@ impl State {
     fn drive_recv(&mut self, cx: &mut Context) -> Result<bool, io::Error> {
         let get_time = || self.runtime.now();
         self.recv_state.recv_limiter.start_cycle(get_time);
-        if let Some(socket) = &self.prev_socket {
-            // We don't care about the progress from old sockets.
-            let poll_res =
-                self.recv_state
-                    .poll_socket(cx, &mut self.inner, &**socket, &*self.runtime, false);
-            if poll_res.is_err() {
-                self.prev_socket = None;
-            }
-        };
-        if let Some(socket) = &self.new_socket {
-            let poll_res =
-                self.recv_state
-                    .poll_socket(cx, &mut self.inner, &**socket, &*self.runtime, true);
-            if poll_res.is_err() {
-                self.new_socket = None;
+        let mut keep_going = false;
+        for (socket, is_new_path) in [(&mut self.prev_socket, false), (&mut self.new_socket, true)]
+        {
+            let Some(open) = socket else {
+                continue;
+            };
+            let poll_res = self.recv_state.poll_socket(
+                cx,
+                &mut self.inner,
+                &**open,
+                &*self.runtime,
+                is_new_path,
+            );
+            match poll_res {
+                Ok(more) => keep_going |= more,
+                Err(_) => *socket = None,
             }
         }
         let poll_res =
             self.recv_state
                 .poll_socket(cx, &mut self.inner, &*self.socket, &*self.runtime, false);
         self.recv_state.recv_limiter.finish_cycle(get_time);
-        poll_res
+        Ok(poll_res? | keep_going)
     }
 
     fn handle_events(&mut self, cx: &mut Context, shared: &Shared) -> bool {
