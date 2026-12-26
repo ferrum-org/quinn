@@ -1053,6 +1053,14 @@ and 640 ms, p95 1975 and 1756 ms, 0 and 7 failed (250 ms round trip: 28 and 17).
 Tests: `tests::an_abandoned_handshake_ends_like_nginx_s`,
 `tests::a_client_that_misses_the_server_flight_gets_it_again_on_its_first_probe`.
 
+## 57. The loss timer is set again after a failed path validation
+
+`connection/mod.rs` (`on_path_validation_failed`): back on the old path the
+timer still belonged to the new one, so what had been lost before the move
+waited for something else to set it. Backport of upstream 31f7f12f, which is
+in `main` and not in 0.11.x. Test:
+`tests::a_failed_migration_does_not_stall_what_was_lost_before`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
