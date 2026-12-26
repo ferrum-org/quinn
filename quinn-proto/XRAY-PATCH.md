@@ -1061,6 +1061,15 @@ waited for something else to set it. Backport of upstream 31f7f12f, which is
 in `main` and not in 0.11.x. Test:
 `tests::a_failed_migration_does_not_stall_what_was_lost_before`.
 
+## 58. A migrated path starts without the old one's probe timeout
+
+`connection/mod.rs` (`migrate`): the old path's loss detection timer fired
+with nothing in flight on the new one, which failed a debug assertion; a
+release build woke once for nothing. A server whose anti-amplification budget
+has no room for a packet to the new address gets there every time. The timer is
+set again for the new path. Test:
+`tests::a_migrated_path_has_no_probe_timeout_of_the_old_one`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
