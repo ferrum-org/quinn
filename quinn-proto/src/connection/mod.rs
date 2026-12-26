@@ -67,7 +67,7 @@ use packet_crypto::{PrevCrypto, ZeroRttCrypto};
 
 mod paths;
 pub use paths::RttEstimator;
-use paths::{PathData, PathResponses};
+use paths::{Late, PathData, PathResponses};
 
 pub(crate) mod qlog;
 
@@ -1748,6 +1748,8 @@ impl Connection {
         if ack.largest >= self.spaces[space].next_packet_number {
             return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
         }
+        let packet_threshold = u64::from(self.config.packet_threshold);
+        let prior_largest = self.spaces[space].largest_acked_packet;
         let new_largest = {
             let space = &mut self.spaces[space];
             if space.largest_acked_packet.is_none_or(|pn| ack.largest > pn) {
@@ -1764,7 +1766,23 @@ impl Connection {
             }
         };
 
-        self.take_back_late(now, space, &ack);
+        // XRAY-PATCH 52: an ACK older than one already here
+        if space == SpaceId::Data {
+            self.path.reordering.forget(now);
+            if prior_largest >= Some(ack.largest + packet_threshold) {
+                self.path.came_late(now, Late::default());
+            }
+        }
+        let largest_sent = self.spaces[space].largest_acked_packet_sent;
+        let late = |packet, sent| {
+            let is_late =
+                space == SpaceId::Data && prior_largest >= Some(packet + packet_threshold);
+            is_late.then(|| Late {
+                took: now.saturating_duration_since(sent),
+                overtaken_by: largest_sent.saturating_duration_since(sent),
+            })
+        };
+        self.take_back_late(now, space, &ack, late);
 
         // Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
         let mut newly_acked = ArrayRangeSet::new();
@@ -1783,8 +1801,12 @@ impl Connection {
         let mut ect0_acked = 0;
         let prior_in_flight = self.path.in_flight.bytes;
         self.congestion_acked.clear();
+        let mut oldest_acked = None;
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
+                if info.ack_eliciting && info.path_generation == self.path.generation() {
+                    oldest_acked.get_or_insert((packet, info.time_sent));
+                }
                 ect0_acked += usize::from(info.ect0);
                 if space == SpaceId::Data
                     && info.ack_eliciting
@@ -1823,6 +1845,11 @@ impl Connection {
             self.app_limited,
             self.spaces[space].largest_acked_packet,
         );
+
+        // XRAY-PATCH 52
+        if let Some(late) = oldest_acked.and_then(|(packet, sent)| late(packet, sent)) {
+            self.path.came_late(now, late);
+        }
 
         if new_largest && ack_eliciting_acked {
             let ack_delay = if space != SpaceId::Data {
@@ -2008,15 +2035,25 @@ impl Connection {
     }
 
     /// XRAY-PATCH 49: a packet acknowledged after it was deemed lost was only late
-    fn take_back_late(&mut self, now: Instant, space: SpaceId, ack: &frame::Ack) {
+    fn take_back_late(
+        &mut self,
+        now: Instant,
+        space: SpaceId,
+        ack: &frame::Ack,
+        late: impl Fn(u64, Instant) -> Option<Late>,
+    ) {
         let two_pto = 2 * self.pto(space);
         let lost = &mut self.spaces[space].lost_packets;
         if lost.is_empty() {
             return;
         }
         for range in ack.iter() {
-            while let Some((&packet, &(_, size))) = lost.range(range.clone()).next() {
+            while let Some((&packet, &(sent, size))) = lost.range(range.clone()).next() {
                 lost.remove(&packet);
+                // XRAY-PATCH 52
+                if let Some(late) = late(packet, sent) {
+                    self.path.came_late(now, late);
+                }
                 self.stats.path.lost_packets -= 1;
                 self.stats.path.lost_bytes -= u64::from(size);
             }
@@ -2033,11 +2070,19 @@ impl Connection {
         let mut lost_packets = Vec::<u64>::new();
         let mut lost_mtu_probe = None;
         let in_flight_mtu_probe = self.path.mtud.in_flight_mtu_probe();
-        let rtt = self.path.rtt.conservative();
+        let mut rtt = self.path.rtt.conservative();
+        // XRAY-PATCH 52: a path that reorders is given the time its late packets take
+        let mut overtaken_by = Duration::ZERO;
+        if pn_space == SpaceId::Data {
+            let late = self.path.reordering.most();
+            rtt = rtt.max(late.took.min(3 * rtt));
+            overtaken_by = late.overtaken_by.mul_f32(self.config.time_threshold);
+        }
         let loss_delay = cmp::max(rtt.mul_f32(self.config.time_threshold), TIMER_GRANULARITY);
 
         let largest_acked_packet = self.spaces[pn_space].largest_acked_packet.unwrap();
-        let packet_threshold = self.config.packet_threshold as u64;
+        let largest_acked_sent = self.spaces[pn_space].largest_acked_packet_sent;
+        let packet_threshold = u64::from(self.config.packet_threshold);
         let mut size_of_lost_packets = 0u64;
         let mut ect0_lost = 0;
 
@@ -2064,7 +2109,9 @@ impl Connection {
             // However, we avoid this subtraction as it can panic and there's no
             // saturating equivalent of this substraction operation with a Duration.
             let packet_too_old = now.saturating_duration_since(info.time_sent) >= loss_delay;
-            if packet_too_old || largest_acked_packet >= packet + packet_threshold {
+            let overtaken = largest_acked_packet >= packet + packet_threshold
+                && largest_acked_sent.saturating_duration_since(info.time_sent) >= overtaken_by;
+            if packet_too_old || overtaken {
                 if Some(packet) == in_flight_mtu_probe {
                     // Lost MTU probes are not included in `lost_packets`, because they should not
                     // trigger a congestion control response
@@ -2092,13 +2139,9 @@ impl Connection {
                     }
                 }
             } else {
-                let next_loss_time = info.time_sent + loss_delay;
-                space.loss_time = Some(
-                    space
-                        .loss_time
-                        .map_or(next_loss_time, |x| cmp::min(x, next_loss_time)),
-                );
-                persistent_congestion_start = None;
+                // XRAY-PATCH 52: the later ones were sent later
+                space.loss_time = Some(info.time_sent + loss_delay);
+                break;
             }
 
             prev_packet = Some(packet);

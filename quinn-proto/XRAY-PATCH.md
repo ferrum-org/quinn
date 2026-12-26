@@ -1029,6 +1029,33 @@ and 640 ms, p95 1975 and 1756 ms, 0 and 7 failed (250 ms round trip: 28 and 17).
 Tests: `tests::an_abandoned_handshake_ends_like_nginx_s`,
 `tests::a_client_that_misses_the_server_flight_gets_it_again_on_its_first_probe`.
 
+## 52. Late packets are waited for as long as they lately took
+
+`connection/paths.rs` (`Reordering`, `Late`, `PathData::came_late`),
+`connection/mod.rs` (`on_ack_received`, `take_back_late`, `detect_lost_packets`):
+RFC 9002 deems a packet lost once three later ones are acknowledged. On a path
+that reorders (1% of the packets overtake the others by half a round trip)
+every loss declared was a late packet, and the congestion window stayed at
+18-30 KB where 2 MB fitted.
+
+A packet acknowledged after one sent three or more later is proof that the path
+reorders, whether it was deemed lost before (§49) or not, and so is an ACK that
+comes after a newer one. A loss proves nothing. What such a packet shows is
+remembered: how much later the packet was sent that overtook it, and how long
+its answer took. A packet is then lost once three later ones are acknowledged
+of which the last was sent 9/8 of that later, or after 9/8 of that round trip,
+at most three round trips. 10 to 20 s without proof and all is as before; a path
+to another host starts anew. Until the first proof nothing differs from RFC 9002.
+
+The wait grows with what was seen and is not switched on as a whole: a few
+packets in 100 000 change places with their neighbours on any path (a sender
+moved to another CPU is enough), and time alone after one of them cost XHTTP 3%
+at 0.5-2% loss. Answers that came in order do not count either: under loss they
+lengthen the wait (-15% at 1% loss and 100 ms). Tests:
+`tests::a_path_that_reorders_has_only_late_packets_declared_lost`,
+`tests::a_loss_is_declared_early_on_a_path_that_reorders_a_little`,
+`tests::losses_do_not_pass_for_reordering`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:

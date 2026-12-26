@@ -6626,6 +6626,133 @@ fn a_late_packet_is_not_counted_as_lost() {
     assert_eq!((path.lost_packets, path.lost_bytes), (0, 0));
 }
 
+/// The client's packets, 1 ms apart, on a path of 50 ms each way. `shift` tells by how much later or
+/// earlier the n-th of them arrives. Returns how often the client believed that some were lost.
+fn send_unevenly(
+    pair: &mut Pair,
+    (client_ch, c): (ConnectionHandle, StreamId),
+    packets: u64,
+    shift: impl Fn(u64) -> i64,
+) -> u64 {
+    let before = pair.client_conn_mut(client_ch).stats().path;
+    let start = pair.time;
+    for ms in 0..packets + 1000 {
+        pair.time = start + Duration::from_millis(ms);
+        if ms < packets {
+            pair.client_send(client_ch, c).write(&[0; 100]).unwrap();
+        }
+        for (at, ecn, packet) in pair.hold() {
+            let at = match ms < packets {
+                true if shift(ms) < 0 => at - Duration::from_millis(shift(ms).unsigned_abs()),
+                true => at + Duration::from_millis(shift(ms).unsigned_abs()),
+                false => at,
+            };
+            let inbound = &mut pair.server.inbound;
+            let place = inbound.partition_point(|x| x.0 <= at);
+            inbound.insert(place, (at, ecn, packet));
+        }
+        pair.drive_server();
+    }
+    pair.client_conn_mut(client_ch)
+        .stats()
+        .path
+        .congestion_events
+        - before.congestion_events
+}
+
+/// Never holds a packet back
+#[derive(Clone)]
+struct WideOpen;
+
+impl congestion::Controller for WideOpen {
+    fn on_congestion_event(&mut self, _: Instant, _: Instant, _: bool, _: u64) {}
+    fn on_mtu_update(&mut self, _: u16) {}
+    fn window(&self) -> u64 {
+        1 << 20
+    }
+    fn clone_box(&self) -> Box<dyn congestion::Controller> {
+        Box::new(self.clone())
+    }
+    fn initial_window(&self) -> u64 {
+        self.window()
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+
+impl congestion::ControllerFactory for WideOpen {
+    fn build(self: Arc<Self>, _: Instant, _: u16) -> Box<dyn congestion::Controller> {
+        Box::new((*self).clone())
+    }
+}
+
+fn connect_over_50_ms() -> (Pair, (ConnectionHandle, StreamId)) {
+    let mut transport = TransportConfig::default();
+    transport
+        .congestion_controller_factory(Arc::new(WideOpen))
+        .mtu_discovery_config(None);
+    let mut client = client_config();
+    client.transport_config(Arc::new(transport));
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(50);
+    let (client_ch, _) = pair.connect_with(client);
+    pair.drive();
+    let c = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    (pair, (client_ch, c))
+}
+
+#[test]
+fn a_path_that_reorders_has_only_late_packets_declared_lost() {
+    let _guard = subscribe();
+    let (mut pair, client) = connect_over_50_ms();
+    let late = |by| move |n| if n % 40 == 20 { by } else { 0 };
+    assert_eq!(send_unevenly(&mut pair, client, 60, late(8)), 1);
+    assert_eq!(send_unevenly(&mut pair, client, 400, late(8)), 0);
+    send_unevenly(&mut pair, client, 120, late(60));
+    assert_eq!(send_unevenly(&mut pair, client, 400, late(60)), 0);
+
+    pair.time += Duration::from_secs(22);
+    send_unevenly(&mut pair, client, 1, |_| 0);
+    assert_eq!(send_unevenly(&mut pair, client, 60, late(8)), 1);
+}
+
+#[test]
+fn a_loss_is_declared_early_on_a_path_that_reorders_a_little() {
+    let _guard = subscribe();
+    let (mut pair, client) = connect_over_50_ms();
+    let late = |n| if n == 20 { 8 } else { 0 };
+    send_unevenly(&mut pair, client, 60, late);
+    let start = pair.time;
+    pair.client_send(client.0, client.1)
+        .write(&[0; 100])
+        .unwrap();
+    assert!(!pair.hold().is_empty());
+    for ms in 1.. {
+        pair.time = start + Duration::from_millis(ms);
+        pair.client_send(client.0, client.1)
+            .write(&[0; 100])
+            .unwrap();
+        pair.drive_client();
+        pair.drive_server();
+        if pair.client_conn_mut(client.0).stats().path.lost_packets > 0 {
+            assert!((108..=112).contains(&ms), "{ms}");
+            break;
+        }
+    }
+}
+
+#[test]
+fn losses_do_not_pass_for_reordering() {
+    let _guard = subscribe();
+    let (mut pair, client) = connect_over_50_ms();
+    pair.lose(0.1, 7);
+    send_unevenly(&mut pair, client, 500, |_| 0);
+    pair.lose(0.0, 7);
+    let late = |n| if n == 20 { 8 } else { 0 };
+    assert_eq!(send_unevenly(&mut pair, client, 60, late), 1);
+}
+
 fn connect_with_max_pto(max_pto: Option<Duration>, latency: Duration) -> (Pair, ConnectionHandle) {
     let mut transport = TransportConfig::default();
     transport
