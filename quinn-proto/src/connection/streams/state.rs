@@ -163,6 +163,9 @@ pub struct StreamsState {
     pub(super) lender: Option<Lender>,
     /// The window the last stream read to its end had earned.
     earned_window: u64,
+    /// How far the windows inherited are past the streams' own: no more than
+    /// the connection's window.
+    inherited: u64,
     /// The streams whose unread bytes the account had no room for.
     awaiting_room: Vec<StreamId>,
     /// When the socket gave the datagram being processed.
@@ -233,6 +236,7 @@ impl StreamsState {
             tuning: WindowTuning::default(),
             lender: None,
             earned_window: 0,
+            inherited: 0,
             awaiting_room: Vec::new(),
             received_at: None,
             initial_max_stream_data_uni: 0u32.into(),
@@ -1170,10 +1174,16 @@ impl StreamsState {
     pub(super) fn lend_window(&mut self, rs: &mut Recv, id: StreamId, read: u64) -> (bool, bool) {
         let first = self.initial_recv_max_data(id);
         rs.earn(read, first);
+        if rs.assembler.bytes_read() >= first + rs.inherited {
+            self.inherited -= mem::take(&mut rs.inherited);
+        }
         if !rs.can_send_flow_control() || rs.assembler.bytes_read() < self.raised_credit_after {
             return (false, false);
         }
-        rs.inherit_window(first, self.earned_window);
+        self.inherited -= rs.inherited;
+        let free = self.receive_window.saturating_sub(self.inherited);
+        rs.inherit_window(first, self.earned_window, free);
+        self.inherited += rs.inherited;
         let most = (self.stream_receive_window).max(self.max_stream_receive_window);
         let Some(lender) = &self.lender else {
             return (false, false);
@@ -1283,6 +1293,7 @@ impl StreamsState {
     }
 
     pub(super) fn stream_recv_freed(&mut self, id: StreamId, recv: StreamRecv) {
+        self.inherited -= recv.as_open_recv().map_or(0, |recv| recv.inherited);
         // XRAY-PATCH §34: only our own streams reuse a freed `Recv`, and only
         // as many as were open at once; the peer's are dropped.
         if id.initiator() == self.side {

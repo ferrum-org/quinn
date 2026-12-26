@@ -6364,6 +6364,52 @@ fn raised_window_waits_for_more_than_a_request_head() {
     assert!(send(&mut pair) > 1 << 20, "the raised window");
 }
 
+/// XRAY-PATCH 48: a blocked writer is woken once a sixteenth of the queue went
+/// out: neither for every packet nor when the next request would come too late.
+#[test]
+fn a_blocked_writer_wakes_when_a_sixteenth_of_its_queue_is_sent() {
+    let _guard = subscribe();
+    let mut server = server_config();
+    Arc::get_mut(&mut server.transport)
+        .unwrap()
+        .stream_receive_window(VarInt::from_u32(8 << 20));
+    let mut congestion = congestion::CubicConfig::default();
+    congestion.initial_window(4 << 20);
+    let mut client = client_config();
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(congestion));
+    client.transport_config(Arc::new(transport));
+    let mut pair = Pair::new(Default::default(), server);
+    let (client, _) = pair.connect_with(client);
+    let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+    let queue = pair
+        .client_send(client, s)
+        .write(&vec![7; 8 << 20])
+        .unwrap();
+    assert_eq!(
+        pair.client_send(client, s).write(b"x"),
+        Err(WriteError::Blocked)
+    );
+    let mut now = pair.time;
+    let conn = pair.client_conn_mut(client);
+    let mut sent = 0;
+    while !std::iter::from_fn(|| conn.poll())
+        .any(|event| matches!(event, Event::Stream(StreamEvent::Writable { .. })))
+    {
+        match conn.poll_transmit(now, 1, &mut Vec::new()) {
+            Some(transmit) => sent += transmit.size,
+            None => {
+                now += Duration::from_millis(1);
+                conn.handle_timeout(now);
+            }
+        }
+    }
+    assert!(
+        (queue / 17..queue / 14).contains(&sent),
+        "{sent} of {queue}"
+    );
+}
+
 /// XRAY-PATCH 27: the ECN codepoint of each datagram a client of `shape`
 /// sends to a server of `server` while connecting and uploading 64 KiB, in
 /// runs of (codepoint, datagrams, those starting with a long header).

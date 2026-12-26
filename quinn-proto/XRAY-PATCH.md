@@ -681,12 +681,15 @@ stream window, keeps the advertised credit for each new peer stream (patch
 so a new stream's first round trip still carries at most 64 KiB) and turns
 auto-tuning on up to the configured ceilings. A stream gets more than its
 advertised credit once 1280 bytes were read (`RAISED_CREDIT_AFTER`, or half the
-credit if that is less), so one of which only a request's headers were read, its
-body waiting for its turn (XHTTP packet-up), takes no more of the connection's
-window than it was promised, unless its headers are longer than that. The first
-packet of a POST carries as much. At a half of the credit the next POST of an
-upload got its window only after 32 KiB of it came, and a loss among those cost
-a round trip more: the sender ran dry. Tests:
+credit if that is less). At a half of the credit the next POST of an upload got
+its window only after 32 KiB of it came, and a loss among those cost a round
+trip more: the sender ran dry. This tells a stream that carries data from one
+that brought only a small request, not a body that is read from one whose turn
+has not come: the first read of an XHTTP packet-up POST takes the part of the
+body that came in the packet of its headers too (ferrum's client: 1370 bytes at
+the median, 1280 or more for 55% of the POSTs), so about half of the POSTs get
+their window before anybody asked for the body. What such streams may take
+together is bounded in patch 47. Tests:
 `tests::held_stream_window_grows_only_once_raised`,
 `tests::raised_window_waits_for_more_than_a_request_head`,
 `transport_parameters::test::nginx_default_limits_encode_like_the_capture`
@@ -938,6 +941,12 @@ HTTP/3 connections take from the one its HTTP/2 connections do.
   connection a third of its speed.
 - A stream goes on with the window the last one read to its end had earned, up
   to 1 MiB: the POSTs of one upload do not each start over.
+- Windows inherited so are credit nobody has earned yet: past the streams' own
+  they are together no larger than the connection's window (12 to 16 streams of
+  an XHTTP server with 1 MiB each), and further streams start from their own.
+  A stream leaves its part to others once it is closed or has read as much as it
+  inherited. Without that bound 1000 uploads whose target reads nothing, on 7
+  connections after one that was fast, held 790 MiB instead of 300.
 - A stream's first 64 KiB (less if the connection's window is under 32 MiB: a
   512th of it) are its own, so a few hundred streams nobody reads leave the
   window to the others. Past them its window is renewed only as far as the
@@ -972,7 +981,9 @@ two windows or at what is in flight plus half a window (at least 128 KiB),
 whichever is smaller. A blocked writer wakes when a sixteenth of that queue is
 free, not on every ACK (at a half, the last bytes of an XHTTP POST were taken too
 late for the next one to get its window before the queue was empty); the last
-128 KiB never wait, so a small window on a short path does not run dry. `get` finds the segment by its end offset with a binary search.
+128 KiB never wait, so a small window on a short path does not run dry. `get`
+finds the segment by its end offset with a binary search. Test:
+`tests::a_blocked_writer_wakes_when_a_sixteenth_of_its_queue_is_sent`.
 
 ## 49. A late packet is taken back from the lost ones
 

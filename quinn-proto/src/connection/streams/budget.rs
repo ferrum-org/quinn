@@ -70,8 +70,12 @@ impl Earned {
         self.first
     }
 
-    pub(super) fn inherit(&mut self, window: u64) {
-        self.window = self.window.max(window.min(FREELY));
+    /// Goes on with `window`, `most` bytes past its own at the most; returns how
+    /// far past.
+    pub(super) fn inherit(&mut self, window: u64, most: u64) -> u64 {
+        let growth = window.min(FREELY).saturating_sub(self.window).min(most);
+        self.window += growth;
+        growth
     }
 
     /// The reader has read all there was.

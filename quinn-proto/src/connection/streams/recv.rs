@@ -25,6 +25,8 @@ pub(super) struct Recv {
     /// XRAY-PATCH 47
     loan: Loan,
     pub(super) earned: Earned,
+    /// How far the window it inherited is past its own, until it read as much.
+    pub(super) inherited: u64,
     pub(super) awaits_room: bool,
 }
 
@@ -40,6 +42,7 @@ impl Recv {
             tuning: WindowTuning::default(),
             loan: Loan::default(),
             earned: Earned::default(),
+            inherited: 0,
             awaits_room: false,
         })
     }
@@ -55,6 +58,7 @@ impl Recv {
         self.tuning = WindowTuning::default();
         self.loan = Loan::default();
         self.earned = Earned::default();
+        self.inherited = 0;
         self.awaits_room = false;
     }
 
@@ -197,10 +201,10 @@ impl Recv {
     }
 
     /// XRAY-PATCH 47: a stream that had only its `first` window goes on with the
-    /// one the stream before it earned.
-    pub(super) fn inherit_window(&mut self, first: u64, window: u64) {
-        if self.sent_max_stream_data == first {
-            self.earned.inherit(window);
+    /// one the stream before it earned, `most` bytes past its own at the most.
+    pub(super) fn inherit_window(&mut self, first: u64, window: u64, most: u64) {
+        if self.sent_max_stream_data == first && self.inherited == 0 {
+            self.inherited = self.earned.inherit(window, most);
         }
     }
 

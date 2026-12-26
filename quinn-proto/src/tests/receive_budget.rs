@@ -216,3 +216,62 @@ fn many_streams_nobody_reads_leave_most_of_the_connections_window() {
     assert_eq!(write(&mut pair, client, live, 2 << 20), 1 << 20);
     assert_eq!(read(&mut pair, server, live, usize::MAX), 1 << 20);
 }
+
+#[test]
+fn streams_inherit_no_more_than_the_connections_window_until_they_are_read_or_closed() {
+    let _guard = subscribe();
+    const FIRST: usize = 64 << 10;
+    let mut transport = TransportConfig::default();
+    transport
+        .stream_receive_window((FIRST as u32).into())
+        .raised_stream_receive_window(Some((2u32 << 20).into()))
+        .receive_window((8u32 << 20).into())
+        .max_concurrent_uni_streams(200u32.into())
+        .receive_account(Some(Arc::new(Pool::new(256 << 20))));
+    let server = ServerConfig {
+        transport: Arc::new(transport),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let (client, server) = pair.connect();
+    (pair.server_conn_mut(server)).set_receive_window((8u32 << 20).into());
+    let upload = |pair: &mut Pair| {
+        let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+        for _ in 0..8 {
+            write(pair, client, s, 4 << 20);
+            read(pair, server, s, usize::MAX);
+        }
+        s
+    };
+    let finish = |pair: &mut Pair, s| {
+        pair.client_send(client, s).finish().unwrap();
+        pair.drive();
+        read(pair, server, s, usize::MAX);
+    };
+    let start = |pair: &mut Pair| {
+        let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+        write(pair, client, s, 2 << 10);
+        read(pair, server, s, 2 << 10);
+        (s, write(pair, client, s, 4 << 20) + (2 << 10) - FIRST)
+    };
+    for _ in 0..3 {
+        let s = upload(&mut pair);
+        finish(&mut pair, s);
+        for _ in 0..10 {
+            upload(&mut pair);
+        }
+        let (streams, past): (Vec<_>, Vec<_>) = (0..40).map(|_| start(&mut pair)).unzip();
+        assert!(past[0] > 900 << 10, "{past:?}");
+        let past = past.iter().sum::<usize>();
+        assert!((7 << 20..=(8 << 20) + (40 << 11)).contains(&past), "{past}");
+        for (i, s) in streams.into_iter().enumerate() {
+            if i % 2 == 0 {
+                pair.client_send(client, s).reset(1u32.into()).unwrap();
+                pair.drive();
+                read(&mut pair, server, s, usize::MAX);
+            } else {
+                finish(&mut pair, s);
+            }
+        }
+    }
+}
