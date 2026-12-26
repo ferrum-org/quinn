@@ -7001,6 +7001,20 @@ fn a_controller_hears_of_packets_whatever_numbers_the_peer_skips() {
 }
 
 #[test]
+fn a_packet_number_after_an_early_ack_is_long_enough_for_a_late_packet() {
+    let _guard = subscribe();
+    let (mut pair, client) = connect_over_50_ms();
+    pair.latency = Duration::from_millis(200);
+    let early = |n| if n == 500 || n == 700 { -195 } else { 0 };
+    send_and_answer_unevenly(&mut pair, client, 1200, early, early);
+    let lost = |pair: &mut Pair| pair.client_conn_mut(client.0).stats().path.lost_packets;
+    let before = lost(&mut pair);
+    let early_answer = |n| if (500..510).contains(&n) { -195 } else { 0 };
+    send_and_answer_unevenly(&mut pair, client, 1200, early, early_answer);
+    assert_eq!(lost(&mut pair), before);
+}
+
+#[test]
 fn a_packet_number_is_as_long_as_nginx_s_after_reordering() {
     let _guard = subscribe();
     let late = |by| move |n| if n == 150 { by } else { 0 };

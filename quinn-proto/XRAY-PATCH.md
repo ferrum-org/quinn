@@ -1155,15 +1155,25 @@ packet numbers take:
 
 | | by |
 |---|---|
-| nginx, a server here, and a client that is not Chrome | sent since the largest one acknowledged: 1 up to 127, 2 up to 32767, 3, 4 |
+| nginx | sent since the largest one acknowledged: 1 up to 127, 2 up to 32767, 3, 4 |
+| a server here, and a client that is not Chrome | the same, since the one before the oldest unanswered if that is older |
 | Chrome (QUICHE `UpdatePacketNumberLength`), and a client here in Chrome's shape | four times the packets unanswered or the window in packets, whichever is more: 1 below 256, 2 below 65536, then 4 |
 
-Neither depends on whether the path reorders. Header protection hides the
-length, but it shows as a byte more in a packet that is not full, so a length
-that remembered reordering told of it for 10 to 20 s. By nginx's rule a packet
-that more than about 127 others overtake cannot be read if it was sent within 127
-of the largest one acknowledged; it is sent again, as nginx's is.
-Test: `tests::a_packet_number_is_as_long_as_nginx_s_after_reordering`.
+While packets are acknowledged in order the oldest unanswered one follows the
+largest acknowledged one, and a server here writes what nginx writes. Behind a
+hole, until it is filled or declared lost, a number may be a byte longer. By
+nginx's own rule an ACK of a packet that overtook others makes the next numbers
+one byte long, the 128 and more on their way before them notwithstanding, and
+when a later one overtakes these they cannot be read: with 1% reordered at
+200 Mbit/s and 100 ms XHTTP/3 had 108-128 Mbit/s and not 188.
+
+Nothing is remembered: a length that kept the depth of the reordering seen told
+of it for 10 to 20 s, as a byte more in a packet that is not full (header
+protection hides the length itself). A packet that more than about 127 others
+overtake when fewer were on their way still may not be read and is sent again,
+as nginx's is.
+Tests: `tests::a_packet_number_is_as_long_as_nginx_s_after_reordering`,
+`tests::a_packet_number_after_an_early_ack_is_long_enough_for_a_late_packet`.
 
 ## 56. A controller hears which packet is the oldest unanswered
 
@@ -1187,7 +1197,7 @@ Test: `connection::assembler::test::a_read_without_a_tail_allocates_nothing`.
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (426 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (427 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

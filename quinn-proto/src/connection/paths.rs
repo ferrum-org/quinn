@@ -233,15 +233,15 @@ impl PathData {
         space: &PacketSpace,
         like_chrome: bool,
     ) -> PacketNumber {
+        let next_acked = space.largest_acked_packet.map_or(0, |largest| largest + 1);
+        let awaited = space
+            .oldest_unanswered()
+            .map_or(next_acked, |oldest| oldest.min(next_acked));
         if like_chrome {
-            let next_acked = space.largest_acked_packet.map_or(0, |largest| largest + 1);
-            let awaited = space
-                .oldest_unanswered()
-                .map_or(next_acked, |oldest| oldest.min(next_acked));
             let window = self.congestion.window() / u64::from(self.current_mtu());
             return PacketNumber::like_chrome(n, n.saturating_sub(awaited).max(window));
         }
-        PacketNumber::new(n, space.largest_acked_packet.unwrap_or(0))
+        PacketNumber::new(n, awaited.saturating_sub(1))
     }
 
     /// XRAY-PATCH §14: the estimate for a controller, `None` before a sample
