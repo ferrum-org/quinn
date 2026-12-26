@@ -189,6 +189,13 @@ impl Pair {
         }
     }
 
+    /// Lets the client send, and takes that off the link
+    pub(super) fn hold(&mut self) -> Vec<(Instant, Option<EcnCodepoint>, BytesMut)> {
+        let on_its_way = self.server.inbound.len();
+        self.drive_client();
+        self.server.inbound.drain(on_its_way..).collect()
+    }
+
     pub(super) fn drive_server(&mut self) {
         let span = info_span!("server");
         let _guard = span.enter();

@@ -43,6 +43,7 @@ pub(super) struct PathData {
     /// Used in persistent congestion determination.
     pub(super) first_packet_after_rtt_sample: Option<(SpaceId, u64)>,
     pub(super) in_flight: InFlight,
+    pub(super) reordering: Reordering,
     /// Number of the first packet sent on this path
     ///
     /// Used to determine whether a packet was sent on an earlier path. Insufficient to determine if
@@ -104,6 +105,7 @@ impl PathData {
                 ),
             first_packet_after_rtt_sample: None,
             in_flight: InFlight::new(),
+            reordering: Reordering::default(),
             first_packet: None,
             #[cfg(feature = "qlog")]
             recovery_metrics: RecoveryMetrics::default(),
@@ -134,6 +136,7 @@ impl PathData {
             mtud: prev.mtud.clone(),
             first_packet_after_rtt_sample: prev.first_packet_after_rtt_sample,
             in_flight: InFlight::new(),
+            reordering: prev.reordering,
             first_packet: None,
             #[cfg(feature = "qlog")]
             recovery_metrics: prev.recovery_metrics.clone(),
@@ -146,6 +149,7 @@ impl PathData {
     /// This is useful when it is known the underlying path has changed.
     pub(super) fn reset(&mut self, now: Instant, config: &TransportConfig) {
         self.rtt = RttEstimator::new(config.initial_rtt);
+        self.reordering = Reordering::default();
         self.congestion = config
             .congestion_controller_factory
             .clone()
@@ -168,6 +172,11 @@ impl PathData {
     /// Returns the path's current MTU
     pub(super) fn current_mtu(&self) -> u16 {
         self.mtud.current_mtu()
+    }
+
+    /// XRAY-PATCH 52: what is answered now was overtaken
+    pub(super) fn came_late(&mut self, now: Instant, late: Late) {
+        self.reordering.see(now, late);
     }
 
     /// Account for transmission of `packet` with number `pn` in `space`
@@ -288,6 +297,59 @@ impl RecoveryMetrics {
             ssthresh: updated.ssthresh,
             pacing_rate: updated.pacing_rate,
         })
+    }
+}
+
+/// XRAY-PATCH 52: how late the packets came that at least [`TransportConfig::packet_threshold`]
+/// later ones overtook, forgotten 10 to 20 s after the last of them
+#[derive(Copy, Clone, Default)]
+pub(super) struct Reordering {
+    /// The most in the present period and in the one before
+    seen: [Option<Late>; 2],
+    since: Option<Instant>,
+}
+
+#[derive(Copy, Clone, Default)]
+pub(super) struct Late {
+    /// How long the packet took to be answered
+    pub(super) took: Duration,
+    /// How much later the packet was sent that overtook it
+    pub(super) overtaken_by: Duration,
+}
+
+impl Late {
+    fn max(self, other: Self) -> Self {
+        Self {
+            took: self.took.max(other.took),
+            overtaken_by: self.overtaken_by.max(other.overtaken_by),
+        }
+    }
+}
+
+impl Reordering {
+    const PERIOD: Duration = Duration::from_secs(10);
+
+    pub(super) fn is_seen(&self) -> bool {
+        self.seen.iter().any(Option::is_some)
+    }
+
+    pub(super) fn most(&self) -> Late {
+        let [present, before] = self.seen.map(Option::unwrap_or_default);
+        present.max(before)
+    }
+
+    fn see(&mut self, now: Instant, late: Late) {
+        self.since.get_or_insert(now);
+        self.seen[0] = Some(late.max(self.seen[0].unwrap_or_default()));
+    }
+
+    pub(super) fn forget(&mut self, now: Instant) {
+        let Some(since) = self.since else { return };
+        let periods = now.saturating_duration_since(since).as_secs() / Self::PERIOD.as_secs();
+        if periods > 0 {
+            self.seen = [None, self.seen[0].filter(|_| periods == 1)];
+            self.since = self.is_seen().then_some(now);
+        }
     }
 }
 
