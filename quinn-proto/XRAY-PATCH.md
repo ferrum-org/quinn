@@ -1095,6 +1095,41 @@ data asks for no 1-RTT probe (RFC 9002 section 6.2.1). Tests:
 `tests::a_peer_that_does_not_hear_is_not_flooded_with_probes`,
 `tests::early_data_brings_no_probe_before_the_handshake_is_done`.
 
+## 61. A client leaves a path that died without a word
+
+`connection/path_watch.rs` (`watch_path`, `take_path_degraded`,
+`probe_new_path`, `new_path_answered`, `poll_new_path_transmit`) and quinn's
+`Connection::path_degraded` and `Endpoint::move_if_answered`. When a NAT forgets
+a flow, a client learned it at the idle timeout. Off unless `watch_path` is
+called.
+
+- Four probe timeouts without anything newly acknowledged, the first after
+  sending an ack-eliciting packet, and the path counts as degraded (QUICHE's
+  `kNumProbeTimeoutsForPathDegradingDelay`). An idle connection has nothing
+  unanswered and no timer.
+- The client then asks from another socket with a PATH_CHALLENGE alone in a
+  padded packet under a fresh connection ID, as Chrome's port migration and
+  quic-go's `Path.Probe` do, and with a PING over the current path at the same
+  time. It asks again after one probe timeout, twice that, and so on.
+- It moves only if the new path answers and the old one does not within a probe
+  timeout. A path that was only away answers over the old socket and is kept.
+- It does not ask before the handshake is confirmed, with
+  `disable_active_migration`, or without a spare connection ID.
+- A client that only downloads sends nothing that is acknowledged. Every 20th
+  packet with an ACK alone takes a PING if nothing else is in flight, as in
+  quic-go (`MaxNonAckElicitingAcks`) and QUICHE. Below a few Mbit/s such a client
+  can still have nothing unanswered when the path dies, and then waits for its
+  keep-alive.
+- A server answers a PATH_CHALLENGE from another address past a full congestion
+  window.
+
+Tests: `tests::a_dead_path_is_left_for_one_that_answers`,
+`tests::a_path_that_was_only_away_is_kept`,
+`tests::a_probe_and_the_move_after_it_share_a_fresh_connection_id`,
+`tests::a_server_that_forbids_migration_is_not_asked_elsewhere`,
+`tests::an_idle_connection_does_not_watch_its_path`,
+`tests::a_client_that_only_downloads_notices_a_dead_path`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:

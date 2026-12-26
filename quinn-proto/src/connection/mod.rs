@@ -65,6 +65,9 @@ use packet_builder::PacketBuilder;
 mod packet_crypto;
 use packet_crypto::{PrevCrypto, ZeroRttCrypto};
 
+mod path_watch;
+use path_watch::PathWatch;
+
 mod paths;
 pub use paths::RttEstimator;
 use paths::{PathData, PathResponses};
@@ -183,6 +186,8 @@ pub struct Connection {
     /// XRAY-PATCH 28: the spin bit is always 0 when not in use (nginx, quic-go)
     spin_zero: bool,
     probed_when_heard: bool,
+    path_watch: PathWatch,
+    lone_acks: u32,
     /// Outgoing spin bit state
     spin: bool,
     /// Packet number spaces: initial, handshake, 1-RTT
@@ -351,6 +356,8 @@ impl Connection {
                 && side.is_client()
                 && config.client_shape == crate::ClientShape::Quinn,
             probed_when_heard: false,
+            path_watch: PathWatch::Off,
+            lone_acks: 0,
             spin_zero: side.is_server()
                 || matches!(
                     config.client_shape,
@@ -574,6 +581,8 @@ impl Connection {
         if let Some(challenge) = self.send_path_challenge(now, buf) {
             return Some(challenge);
         }
+
+        self.ask_for_an_ack();
 
         // If we need to send a probe, make sure we have something to send.
         let bare_probes = self.shakes_hands_as_nginx();
@@ -1482,6 +1491,7 @@ impl Connection {
                 }
                 Timer::Pacing => trace!("pacing timer expired"),
                 Timer::MtuProbe => trace!("MTU probe due"),
+                Timer::PathWatch => self.on_path_watch_timeout(now),
                 Timer::PushNewCid => {
                     // Update `retire_prior_to` field in NEW_CONNECTION_ID frame
                     let num_new_cid = self.local_cid_state.on_cid_timeout().into();
@@ -1863,6 +1873,7 @@ impl Connection {
             self.pto_count = 0;
         }
         self.probed_when_heard = false;
+        self.watch_acked(now);
 
         // Explicit congestion notification
         if let Some(neqo) = &mut self.path.neqo_ecn {
@@ -3288,6 +3299,8 @@ impl Connection {
                             true => self.immediate_ack(),
                             false => self.ping(),
                         }
+                    } else {
+                        self.allow_probe();
                     }
                 }
                 Frame::PathResponse(token) => {
@@ -3300,7 +3313,7 @@ impl Connection {
                             prev_path.challenge = None;
                             prev_path.challenge_pending = false;
                         }
-                    } else {
+                    } else if !self.on_new_path_response(now, token) {
                         debug!(token, "ignoring invalid PATH_RESPONSE");
                     }
                 }
@@ -3492,15 +3505,15 @@ impl Connection {
             }
         }
 
-        let space = &mut self.spaces[SpaceId::Data];
         if self.highest_space == SpaceId::Data
             && !self.state.is_handshake()
             && self.pto_count > 1
             && !self.probed_when_heard
         {
             self.probed_when_heard = true;
-            space.loss_probes = space.loss_probes.max(1);
+            self.allow_probe();
         }
+        let space = &mut self.spaces[SpaceId::Data];
         if space
             .pending_acks
             .packet_received(now, number, ack_eliciting, &space.dedup)
@@ -3595,9 +3608,14 @@ impl Connection {
         self.ping();
         if self.highest_space == SpaceId::Data {
             self.pto_count = 0;
-            let probes = &mut self.spaces[SpaceId::Data].loss_probes;
-            *probes = (*probes).max(1);
+            self.allow_probe();
         }
+        self.restart_path_watch();
+    }
+
+    fn allow_probe(&mut self) {
+        let space = &mut self.spaces[SpaceId::Data];
+        space.loss_probes = space.loss_probes.max(1);
     }
 
     /// Switch to a previously unused remote connection ID, if possible
@@ -4635,6 +4653,8 @@ pub enum Event {
     DatagramReceived,
     /// One or more application datagrams have been sent after blocking
     DatagramsUnblocked,
+    /// [`Connection::take_path_degraded`] or [`Connection::new_path_answered`] changed
+    PathWatched,
 }
 
 /// neqo `CryptoStates::init`'s first Initial packet number for the random

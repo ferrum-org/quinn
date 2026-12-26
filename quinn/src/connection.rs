@@ -273,6 +273,7 @@ impl Future for ConnectionDriver {
                 conn.implicit_close(&self.conn.shared);
             }
         })?;
+        conn.probe_new_path();
 
         // If a timer expires, there might be more to transmit. When we transmit something, we
         // might need to reset a timer. Hence, we must loop until neither happens.
@@ -656,6 +657,60 @@ impl Connection {
         conn.wake();
     }
 
+    /// Waits until the peer has acknowledged nothing for so long that another path is worth a
+    /// probe ([`Endpoint::move_if_answered()`]), `None` once the connection is closed
+    ///
+    /// Does not keep the connection open.
+    ///
+    /// [`Endpoint::move_if_answered()`]: crate::Endpoint::move_if_answered
+    pub fn path_degraded(&self) -> impl Future<Output = Option<Self>> + Send + use<> {
+        self.0.state.lock("watch_path").inner.watch_path();
+        let conn = self.0.0.clone();
+        async move {
+            loop {
+                let changed = conn.shared.path_watched.notified();
+                {
+                    let mut state = conn.state.lock("path_degraded");
+                    let now = state.runtime.now();
+                    if state.error.is_some() {
+                        return None;
+                    }
+                    if state.inner.take_path_degraded(now) {
+                        conn.shared.ref_count.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                }
+                changed.await;
+            }
+            Some(Self(ConnectionRef(conn)))
+        }
+    }
+
+    pub(crate) async fn answers_over(&self, socket: Arc<dyn AsyncUdpSocket>) -> bool {
+        {
+            let mut state = self.0.state.lock("probe_new_path");
+            let now = state.runtime.now();
+            state.new_socket = Some(socket);
+            state.inner.probe_new_path(now);
+            state.wake();
+        }
+        loop {
+            let changed = self.0.shared.path_watched.notified();
+            {
+                let mut state = self.0.state.lock("new_path_answered");
+                let answered = match state.error {
+                    Some(_) => Some(false),
+                    None => state.inner.new_path_answered(),
+                };
+                if let Some(answered) = answered {
+                    state.new_socket = None;
+                    return answered;
+                }
+            }
+            changed.await;
+        }
+    }
+
     /// See [`proto::Connection::set_max_pto()`]
     pub fn set_max_pto(&self, max_pto: Duration) {
         self.0.state.lock("set_max_pto").inner.set_max_pto(max_pto);
@@ -940,6 +995,7 @@ impl ConnectionRef {
                 runtime,
                 send_buffer: Vec::new(),
                 buffered_transmit: None,
+                new_socket: None,
             }),
             shared: Shared::default(),
         }))
@@ -997,6 +1053,7 @@ pub(crate) struct Shared {
     stream_incoming: [Notify; 2],
     datagram_received: Notify,
     datagrams_unblocked: Notify,
+    path_watched: Notify,
     closed: Notify,
     /// Number of live handles that can used to initiate or handle I/O; excludes the driver
     ref_count: AtomicUsize,
@@ -1024,6 +1081,7 @@ pub(crate) struct State {
     send_buffer: Vec<u8>,
     /// We buffer a transmit when the underlying I/O would block
     buffered_transmit: Option<proto::Transmit>,
+    new_socket: Option<Arc<dyn AsyncUdpSocket>>,
 }
 
 impl State {
@@ -1093,6 +1151,19 @@ impl State {
         }
 
         Ok(false)
+    }
+
+    fn probe_new_path(&mut self) {
+        let Some(socket) = &self.new_socket else {
+            return;
+        };
+        let mut buf = Vec::new();
+        let now = self.runtime.now();
+        if let Some(t) = self.inner.poll_new_path_transmit(now, &mut buf) {
+            if let Err(e) = socket.try_send(&udp_transmit(&t, &buf)) {
+                tracing::debug!("new path not probed: {e}");
+            }
+        }
     }
 
     fn forward_endpoint_events(&mut self) {
@@ -1174,6 +1245,9 @@ impl State {
                 DatagramsUnblocked => {
                     shared.datagrams_unblocked.notify_waiters();
                 }
+                PathWatched => {
+                    shared.path_watched.notify_waiters();
+                }
                 Stream(StreamEvent::Readable { id }) => wake_stream(id, &mut self.blocked_readers),
                 Stream(StreamEvent::Available { dir }) => {
                     // Might mean any number of streams are ready, so we wake up everyone
@@ -1252,6 +1326,7 @@ impl State {
         shared.stream_incoming[Dir::Bi as usize].notify_waiters();
         shared.datagram_received.notify_waiters();
         shared.datagrams_unblocked.notify_waiters();
+        shared.path_watched.notify_waiters();
         if let Some(x) = self.on_connected.take() {
             let _ = x.send(false);
         }

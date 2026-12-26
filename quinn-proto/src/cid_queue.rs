@@ -127,6 +127,10 @@ impl CidQueue {
         self.buffer[self.cursor].unwrap().0
     }
 
+    pub(crate) fn spare(&self) -> Option<ConnectionId> {
+        self.iter().nth(1).map(|(_, (cid, _))| cid)
+    }
+
     /// Return the sequence number of active remote CID
     pub(crate) fn active_seq(&self) -> u64 {
         self.offset

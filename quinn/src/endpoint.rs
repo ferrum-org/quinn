@@ -18,6 +18,7 @@ use std::{
 #[cfg(all(not(wasm_browser), any(feature = "aws-lc-rs", feature = "ring")))]
 use crate::runtime::default_runtime;
 use crate::{
+    Connection,
     runtime::{AsyncUdpSocket, Runtime},
     udp_transmit,
 };
@@ -268,6 +269,34 @@ impl Endpoint {
         Ok(())
     }
 
+    /// Moves `connection`, whose [`path_degraded()`], to `socket` if its peer answers there and
+    /// not on the current socket; returns whether it did
+    ///
+    /// For an endpoint with one connection. Unlike [`rebind_abstract()`], nothing but probes goes
+    /// out on `socket` before the peer has answered there.
+    ///
+    /// [`path_degraded()`]: Connection::path_degraded
+    /// [`rebind_abstract()`]: Self::rebind_abstract
+    pub async fn move_if_answered(
+        &self,
+        connection: &Connection,
+        socket: Arc<dyn AsyncUdpSocket>,
+    ) -> io::Result<bool> {
+        {
+            let mut inner = self.inner.state.lock().unwrap();
+            inner.new_socket = Some(socket.clone());
+            if let Some(driver) = inner.driver.take() {
+                driver.wake();
+            }
+        }
+        let answered = connection.answers_over(socket.clone()).await;
+        self.inner.state.lock().unwrap().new_socket = None;
+        if answered {
+            self.rebind_abstract(socket)?;
+        }
+        Ok(answered)
+    }
+
     /// Replace the server configuration, affecting new incoming connections only
     ///
     /// Useful for e.g. refreshing TLS certificates without disrupting existing connections.
@@ -477,6 +506,7 @@ pub(crate) struct State {
     /// During an active migration, abandoned_socket receives traffic
     /// until the first packet arrives on the new socket.
     prev_socket: Option<Arc<dyn AsyncUdpSocket>>,
+    new_socket: Option<Arc<dyn AsyncUdpSocket>>,
     inner: proto::Endpoint,
     recv_state: RecvState,
     driver: Option<Waker>,
@@ -508,6 +538,14 @@ impl State {
                 self.prev_socket = None;
             }
         };
+        if let Some(socket) = &self.new_socket {
+            let poll_res =
+                self.recv_state
+                    .poll_socket(cx, &mut self.inner, &**socket, &*self.runtime);
+            if poll_res.is_err() {
+                self.new_socket = None;
+            }
+        }
         let poll_res =
             self.recv_state
                 .poll_socket(cx, &mut self.inner, &*self.socket, &*self.runtime);
@@ -697,6 +735,7 @@ impl EndpointRef {
             state: Mutex::new(State {
                 socket,
                 prev_socket: None,
+                new_socket: None,
                 inner,
                 ipv6,
                 events,

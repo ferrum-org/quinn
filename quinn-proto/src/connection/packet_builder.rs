@@ -238,6 +238,11 @@ impl PacketBuilder {
             false => 0,
         };
 
+        conn.lone_acks = match ack_eliciting {
+            true => 0,
+            false => conn.lone_acks.saturating_add(1),
+        };
+
         let packet = SentPacket {
             path_generation: conn.path.generation(),
             largest_acked: sent.largest_acked,
@@ -274,6 +279,7 @@ impl PacketBuilder {
                     conn.reset_idle_timeout(now, space_id);
                 }
                 conn.permit_idle_reset = false;
+                conn.watch_sent(now);
             }
             conn.set_loss_detection_timer(now);
             conn.path.pacing.on_transmit(now, size);

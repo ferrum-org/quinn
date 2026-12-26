@@ -7049,3 +7049,203 @@ fn a_peer_that_does_not_hear_is_not_flooded_with_probes() {
     let probes = after.ping + after.immediate_ack - before.ping - before.immediate_ack;
     assert!((5..=20).contains(&probes), "{probes}");
 }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum OldPath {
+    Dead,
+    Away(Duration),
+}
+
+struct Moved {
+    degraded_after: Duration,
+    answered: Option<bool>,
+    probes: usize,
+}
+
+fn voice_over_a_path_that_dies(
+    pair: &mut Pair,
+    client_ch: ConnectionHandle,
+    old: OldPath,
+) -> Moved {
+    let away = pair.time;
+    let (home, mut new) = (pair.client.addr, pair.client.addr);
+    new.set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
+    let mut moved = Moved {
+        degraded_after: Duration::MAX,
+        answered: None,
+        probes: 0,
+    };
+    let mut to_new_path = std::collections::VecDeque::new();
+    while pair.time < away + Duration::from_secs(6) && moved.answered.is_none() {
+        let works = matches!(old, OldPath::Away(until) if pair.time >= away + until);
+        let new_works = old == OldPath::Dead || works;
+        let voice = Bytes::from_static(&[7; 160]);
+        let _ = pair.client_datagrams(client_ch).send(voice, true);
+        pair.drive_client();
+        if !works {
+            pair.server.inbound.clear();
+        }
+        let over_new_path = pair.client.inbound.len();
+        pair.drive_server();
+        if !works {
+            pair.client.inbound.truncate(over_new_path);
+        }
+        let now = pair.time;
+        let conn = pair.client_conn_mut(client_ch);
+        if conn.take_path_degraded(now) {
+            moved.degraded_after = now - away;
+            conn.probe_new_path(now);
+        }
+        let mut buf = Vec::new();
+        if conn.poll_new_path_transmit(now, &mut buf).is_some() {
+            moved.probes += 1;
+            if new_works {
+                to_new_path.push_back((now + pair.latency, None, buf.as_slice().into()));
+            }
+        }
+        if to_new_path.front().is_some_and(|&(at, ..)| at <= now) {
+            let regular = mem::replace(&mut pair.server.inbound, mem::take(&mut to_new_path));
+            pair.client.addr = new;
+            pair.drive_server();
+            pair.client.addr = home;
+            pair.server.inbound = regular;
+        }
+        if moved.probes > 0 {
+            moved.answered = pair.client_conn_mut(client_ch).new_path_answered();
+        }
+        pair.time += Duration::from_millis(5);
+    }
+    if moved.answered == Some(true) {
+        pair.client.addr = new;
+        pair.client_conn_mut(client_ch).local_address_changed();
+    }
+    moved
+}
+
+fn watched_pair(server: ServerConfig) -> (Pair, ConnectionHandle, ConnectionHandle) {
+    let mut pair = Pair::new(Default::default(), server);
+    pair.latency = Duration::from_millis(30);
+    let (client_ch, server_ch) = pair.connect();
+    pair.client_conn_mut(client_ch).watch_path();
+    for _ in 0..20 {
+        pair.client_conn_mut(client_ch).ping();
+        pair.drive();
+    }
+    (pair, client_ch, server_ch)
+}
+
+#[test]
+fn a_dead_path_is_left_for_one_that_answers() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = watched_pair(server_config());
+    let home = pair.client.addr;
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    pair.server_send(server_ch, s).write(&[1; 500_000]).unwrap();
+    let died = pair.time;
+    let moved = voice_over_a_path_that_dies(&mut pair, client_ch, OldPath::Dead);
+    assert_eq!(moved.answered, Some(true));
+    assert_eq!(moved.probes, 1, "a full window holds no answer back");
+    assert!(moved.degraded_after > Duration::from_millis(4 * 60));
+    assert!(pair.time - died < Duration::from_millis(700));
+    assert_eq!(pair.server_conn_mut(server_ch).remote_address(), home);
+    pair.drive();
+    assert_eq!(
+        pair.server_conn_mut(server_ch).remote_address(),
+        pair.client.addr
+    );
+    let mut recv = pair.client_recv(client_ch, s);
+    let mut chunks = recv.read(true).unwrap();
+    assert!(chunks.next(usize::MAX).unwrap().is_some());
+    let _ = chunks.finalize();
+}
+
+#[test]
+fn a_path_that_was_only_away_is_kept() {
+    let _guard = subscribe();
+    for away in [700, 2000, 4000].map(Duration::from_millis) {
+        let (mut pair, client_ch, server_ch) = watched_pair(server_config());
+        let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+        pair.server_send(server_ch, s).write(&[1; 500_000]).unwrap();
+        let moved = voice_over_a_path_that_dies(&mut pair, client_ch, OldPath::Away(away));
+        assert_eq!(moved.answered, Some(false), "{away:?}");
+        assert!((2..7).contains(&moved.probes), "{} probes", moved.probes);
+    }
+}
+
+#[test]
+fn a_probe_and_the_move_after_it_share_a_fresh_connection_id() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, _) = watched_pair(server_config());
+    let now = pair.time;
+    let conn = pair.client_conn_mut(client_ch);
+    let id = |packet: &[u8]| packet[1..9].to_vec();
+    let sent = |conn: &mut Connection, now| {
+        let mut buf = Vec::new();
+        conn.ping();
+        assert!(conn.poll_transmit(now, 1, &mut buf).is_some());
+        id(&buf)
+    };
+    let before = sent(conn, now);
+    conn.ping();
+    assert!(conn.poll_transmit(now, 1, &mut Vec::new()).is_some());
+    let now = now + Duration::from_secs(1);
+    conn.handle_timeout(now);
+    conn.probe_new_path(now);
+    let mut probe = Vec::new();
+    assert!(conn.poll_new_path_transmit(now, &mut probe).is_some());
+    assert_eq!(probe.len(), 1200);
+    assert_ne!(id(&probe), before);
+    assert_eq!(sent(conn, now), before);
+    conn.local_address_changed();
+    assert_eq!(sent(conn, now), id(&probe));
+}
+
+#[test]
+fn a_server_that_forbids_migration_is_not_asked_elsewhere() {
+    let _guard = subscribe();
+    let mut server = server_config();
+    server.migration(false);
+    let (mut pair, client_ch, _) = watched_pair(server);
+    let moved = voice_over_a_path_that_dies(&mut pair, client_ch, OldPath::Dead);
+    assert_eq!((moved.probes, moved.answered), (0, None));
+}
+
+#[test]
+fn an_idle_connection_does_not_watch_its_path() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, _) = watched_pair(server_config());
+    let idle_since = pair.time;
+    pair.drive();
+    let wakeup = pair.client.next_wakeup();
+    assert!(wakeup.is_none_or(|at| at > idle_since + Duration::from_secs(2)));
+    let now = pair.time;
+    assert!(!pair.client_conn_mut(client_ch).take_path_degraded(now));
+}
+
+#[test]
+fn a_client_that_only_downloads_notices_a_dead_path() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = watched_pair(server_config());
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    let died = pair.time + Duration::from_secs(1);
+    let mut degraded = false;
+    while pair.time < died + Duration::from_secs(2) && !degraded {
+        let _ = pair.server_send(server_ch, s).write(&[1; 30_000]);
+        pair.drive_client();
+        pair.drive_server();
+        if pair.time > died {
+            pair.server.inbound.clear();
+            pair.client.inbound.clear();
+        }
+        let mut recv = pair.client_recv(client_ch, s);
+        if let Ok(mut chunks) = recv.read(true) {
+            while let Ok(Some(_)) = chunks.next(usize::MAX) {}
+            let _ = chunks.finalize();
+        }
+        let now = pair.time;
+        degraded = pair.client_conn_mut(client_ch).take_path_degraded(now);
+        assert!(!degraded || now > died, "the path was alive");
+        pair.time += Duration::from_millis(5);
+    }
+    assert!(degraded);
+}
