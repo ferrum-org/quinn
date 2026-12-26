@@ -1100,7 +1100,8 @@ called.
   `kNumProbeTimeoutsForPathDegradingDelay`). An idle connection has nothing
   unanswered and no timer.
 - The client then asks from another socket with a PATH_CHALLENGE alone in a
-  padded packet under a fresh connection ID, as Chrome's port migration and
+  packet under a fresh connection ID, padded to 1200 bytes, or a Chrome-shaped
+  client's to the size its connections open with, whatever MTU it has found since, as Chrome's port migration and
   quic-go's `Path.Probe` do, and with a PING over the current path at the same
   time. It asks again after one probe timeout, twice that, and so on.
 - It moves only if the new path answers and the old one does not within a probe

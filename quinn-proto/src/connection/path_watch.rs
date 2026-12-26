@@ -221,7 +221,7 @@ impl Connection {
         };
         let cid = self.rem_cids.spare()?;
         let size = match self.config.client_shape.is_chrome() {
-            true => self.path.current_mtu(),
+            true => self.config.get_initial_mtu(),
             false => MIN_INITIAL_SIZE,
         };
         buf.reserve(size.into());

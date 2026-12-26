@@ -7340,3 +7340,30 @@ fn a_server_that_did_not_authenticate_is_not_asked_elsewhere() {
     let moved = voice_over_a_path_that_dies(&mut pair, client_ch, OldPath::Dead);
     assert_eq!((moved.probes, moved.answered), (0, None));
 }
+
+#[test]
+fn chrome_probes_with_the_size_its_connections_open_with() {
+    let _guard = subscribe();
+    let mut transport = TransportConfig::default();
+    transport.client_shape(ClientShape::Chrome);
+    transport.initial_mtu(1250);
+    let mut client = client_config();
+    client.transport_config(Arc::new(transport));
+    let mut pair = Pair::default();
+    pair.mtu = 1452;
+    let (client_ch, _) = pair.connect_with(client);
+    let conn = pair.client_conn_mut(client_ch);
+    conn.watch_path();
+    conn.set_max_pto(Duration::from_secs(4));
+    for _ in 0..20 {
+        pair.client_conn_mut(client_ch).ping();
+        pair.drive();
+    }
+    let now = pair.time;
+    let conn = pair.client_conn_mut(client_ch);
+    assert!(conn.current_mtu() > 1250);
+    conn.probe_new_path(now);
+    let mut probe = Vec::new();
+    assert!(conn.poll_new_path_transmit(now, &mut probe).is_some());
+    assert_eq!(probe.len(), 1250);
+}
