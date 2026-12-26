@@ -228,7 +228,7 @@ a new address, as a port-only change keeps the MTU.
 `congestion.rs` (`Controller::on_packet_sent`, `on_packets_acked_and_lost`,
 `RttSample`), `connection/packet_builder.rs` (`PacketBuilder::finish_and_track`),
 `connection/mod.rs` (`on_ack_received`, `detect_lost_packets`) and
-`connection/paths.rs` (`RttEstimator::sample`): quinn tells a controller only
+`connection/paths.rs` (`PathData::rtt_sample`): quinn tells a controller only
 aggregate bytes acked and one loss event per ACK, while Hysteria's congestion
 control (Chromium's BBRv1 in `core/internal/congestion/bbr`, and Brutal's
 ack rate) is driven by quic-go's per-packet `OnPacketSent` and
@@ -1055,6 +1055,24 @@ lengthen the wait (-15% at 1% loss and 100 ms). Tests:
 `tests::a_path_that_reorders_has_only_late_packets_declared_lost`,
 `tests::a_loss_is_declared_early_on_a_path_that_reorders_a_little`,
 `tests::losses_do_not_pass_for_reordering`.
+
+## 53. A packet that overtook others measures no round trip
+
+`connection/mod.rs` (`on_ack_received`), `connection/spaces.rs`
+(`PacketSpace::overtook`), `connection/paths.rs` (`Reordering::confirmed`,
+`PathData::rtt_sample`), `congestion.rs` (`RttSample::measured`, `reorders`): the
+round trip is measured on the largest packet of an ACK, and where packets
+overtake each other that is the one that did. The smoothed round trip fell by up
+to half, late packets passed for lost ones, and the least one was as short as
+0.1 ms.
+
+While §52 has proof of reordering the oldest packet that an ACK newly acknowledges is measured,
+and only if most of the packets sent just before it have been answered. The
+order decides, not how short the round trip is, so a path that has become
+shorter is followed at once. A packet with none before it on their way shows no
+order: the longer one of two measurements in a row is taken. A controller gets
+that measurement and is told that no other packet of the ACK is one. Test:
+`tests::a_packet_that_overtakes_others_measures_no_round_trip`.
 
 ## Running the tests
 

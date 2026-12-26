@@ -6753,6 +6753,30 @@ fn losses_do_not_pass_for_reordering() {
     assert_eq!(send_unevenly(&mut pair, client, 60, late), 1);
 }
 
+#[test]
+fn a_packet_that_overtakes_others_measures_no_round_trip() {
+    let _guard = subscribe();
+    let (mut pair, client) = connect_over_50_ms();
+    let early = |n| if n % 20 == 10 { -50 } else { 0 };
+    send_unevenly(&mut pair, client, 400, early);
+    send_unevenly(&mut pair, client, 1, |_| -50);
+    let path = pair.client_conn_mut(client.0).stats().path;
+    assert!(
+        path.min_rtt > Duration::from_millis(80),
+        "{:?}",
+        path.min_rtt
+    );
+    assert!(path.rtt > Duration::from_millis(99), "{:?}", path.rtt);
+
+    pair.latency = Duration::from_millis(10);
+    let early = |n| if n % 20 == 10 { -10 } else { 0 };
+    send_unevenly(&mut pair, client, 400, early);
+    let path = pair.client_conn_mut(client.0).stats().path;
+    let shorter = Duration::from_millis(20)..Duration::from_millis(25);
+    assert!(shorter.contains(&path.min_rtt), "{:?}", path.min_rtt);
+    assert!(shorter.contains(&path.rtt), "{:?}", path.rtt);
+}
+
 fn connect_with_max_pto(max_pto: Option<Duration>, latency: Duration) -> (Pair, ConnectionHandle) {
     let mut transport = TransportConfig::default();
     transport

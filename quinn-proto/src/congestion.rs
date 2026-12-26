@@ -125,6 +125,11 @@ pub struct RttSample {
     pub smoothed: Duration,
     /// Minimum RTT, ignoring ack delay
     pub min: Duration,
+    /// XRAY-PATCH 53: what this ACK measured, ack delay included
+    pub measured: Option<Duration>,
+    /// XRAY-PATCH 53: whether packets overtake each other on this path. Only `measured` is a round
+    /// trip then, a packet that overtook others looks faster than the path is
+    pub reorders: bool,
 }
 
 /// Common congestion controller metrics

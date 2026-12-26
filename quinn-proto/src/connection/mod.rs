@@ -1851,8 +1851,18 @@ impl Connection {
             self.path.came_late(now, late);
         }
 
-        if new_largest && ack_eliciting_acked {
-            let ack_delay = if space != SpaceId::Data {
+        // XRAY-PATCH 53: where packets overtake each other the largest one is the one that did
+        let measured = match self.path.reordering.is_seen() && space == SpaceId::Data {
+            true => oldest_acked
+                .filter(|&(packet, _)| !self.spaces[space].overtook(packet))
+                .map(|(_, sent)| now.saturating_duration_since(sent))
+                .map(|rtt| self.path.reordering.confirmed(rtt)),
+            false => (new_largest && ack_eliciting_acked).then(|| {
+                now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent)
+            }),
+        };
+        if let Some(rtt) = measured {
+            let ack_delay = if space != SpaceId::Data || !new_largest {
                 Duration::from_micros(0)
             } else {
                 cmp::min(
@@ -1860,7 +1870,6 @@ impl Connection {
                     Duration::from_micros(ack.delay << self.peer_params.ack_delay_exponent.0),
                 )
             };
-            let rtt = now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
             self.path.rtt.update(ack_delay, rtt);
             if self.path.first_packet_after_rtt_sample.is_none() {
                 self.path.first_packet_after_rtt_sample =
@@ -1879,7 +1888,7 @@ impl Connection {
                 prior_in_flight,
                 &self.congestion_acked,
                 &self.congestion_lost,
-                self.path.rtt.sample(),
+                self.path.rtt_sample(measured),
             );
         }
 
@@ -2212,7 +2221,7 @@ impl Connection {
                     old_bytes_in_flight,
                     &[],
                     &self.congestion_lost,
-                    self.path.rtt.sample(),
+                    self.path.rtt_sample(None),
                 );
             }
         }
