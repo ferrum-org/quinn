@@ -4,11 +4,38 @@ use super::{
 };
 use crate::{Instant, coding::BufMutExt, frame};
 use rand::RngExt;
-use std::mem;
+use std::{mem, time::Duration};
 
 const DEGRADED_AFTER_PTOS: u32 = 4;
 const MAX_BACKOFF_EXPONENT: u32 = 8;
 const MAX_LONE_ACKS: u32 = 4;
+const MOVES_IN_A_ROW: u32 = 4;
+const MOVES_ARE_FORGOTTEN_AFTER: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Default)]
+pub(super) struct Moves {
+    in_a_row: u32,
+    last: Option<Instant>,
+}
+
+impl Moves {
+    fn are_old(&self, now: Instant) -> bool {
+        self.last
+            .is_none_or(|last| now >= last + MOVES_ARE_FORGOTTEN_AFTER)
+    }
+
+    fn allow_another(&self, now: Instant) -> bool {
+        self.in_a_row < MOVES_IN_A_ROW || self.are_old(now)
+    }
+
+    fn count(&mut self, now: Instant) {
+        if self.are_old(now) {
+            self.in_a_row = 0;
+        }
+        self.in_a_row += 1;
+        self.last = Some(now);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PathWatch {
@@ -81,8 +108,9 @@ impl Connection {
         self.wake_path_watch(now, 1, round);
     }
 
-    fn may_leave_path(&self) -> bool {
+    fn may_leave_path(&self, now: Instant) -> bool {
         self.side.is_client()
+            && self.moves.allow_another(now)
             && self.state.is_established()
             && self.spaces[SpaceId::Handshake].crypto.is_none()
             && !self.peer_params.disable_active_migration
@@ -91,8 +119,11 @@ impl Connection {
 
     pub(super) fn on_path_watch_timeout(&mut self, now: Instant) {
         self.path_watch = match self.path_watch {
-            PathWatch::Alive { waits } if self.may_leave_path() => PathWatch::Degraded { waits },
-            PathWatch::Probing(probe) if probe.answered => PathWatch::Answered,
+            PathWatch::Alive { waits } if self.may_leave_path(now) => PathWatch::Degraded { waits },
+            PathWatch::Probing(probe) if probe.answered => {
+                self.moves.count(now);
+                PathWatch::Answered
+            }
             PathWatch::Probing(probe) => return self.ask_over_both(now, probe.round + 1),
             _ => return,
         };
@@ -102,7 +133,7 @@ impl Connection {
     pub(super) fn watch_sent(&mut self, now: Instant) {
         if matches!(self.path_watch, PathWatch::Alive { .. })
             && self.timers.get(Timer::PathWatch).is_none()
-            && self.may_leave_path()
+            && self.may_leave_path(now)
         {
             self.expect_progress(now, 0);
         }
@@ -124,7 +155,7 @@ impl Connection {
             return;
         }
         self.restart_path_watch();
-        if self.path.in_flight.ack_eliciting != 0 && self.may_leave_path() {
+        if self.path.in_flight.ack_eliciting != 0 && self.may_leave_path(now) {
             self.expect_progress(now, 0);
         }
     }

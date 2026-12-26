@@ -7238,6 +7238,8 @@ fn a_download_of_zeros_goes_on_after_a_move() {
     pair.drive();
     let server_ch = pair.server.assert_accept();
     let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    let before = pair.client_conn_mut(client_ch).stats().frame_rx.stream;
+    pair.client.capture_inbound_packets = true;
     let whole = vec![0; 400_000];
     let (mut written, mut read, mut moves) = (0, 0, 0);
     let start = pair.time;
@@ -7267,6 +7269,12 @@ fn a_download_of_zeros_goes_on_after_a_move() {
         }
         let _ = chunks.finalize();
     }
+    let arrived = (pair.client.captured_packets.iter())
+        .flat_map(|p| frame::Iter::new(p.clone().into()).unwrap())
+        .filter(|f| matches!(f, Ok(Frame::Stream(_))))
+        .count() as u64;
+    let taken = pair.client_conn_mut(client_ch).stats().frame_rx.stream - before;
+    assert!(taken < arrived, "zeros after a challenge may be padding");
 }
 
 #[test]
@@ -7335,4 +7343,46 @@ fn a_server_that_moves_at_once_is_heard_and_answered_over_the_new_path() {
     assert_eq!(conn.new_path_answered(), None, "the old path has its time");
     conn.handle_timeout(now + Duration::from_millis(200));
     assert_eq!(conn.new_path_answered(), Some(true));
+}
+
+#[test]
+fn who_kills_every_path_gets_no_more_than_four_moves_a_minute() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, _) = watched_pair(server_config());
+    let first = pair.time;
+    for _ in 0..4 {
+        let moved = voice_over_a_path_that_dies(&mut pair, client_ch, OldPath::Dead);
+        assert_eq!(moved.answered, Some(true));
+        pair.drive();
+    }
+    let kept = voice_over_a_path_that_dies(&mut pair, client_ch, OldPath::Dead);
+    assert_eq!((kept.probes, kept.answered), (0, None));
+    while pair.time < first + Duration::from_secs(70) {
+        pair.client_conn_mut(client_ch).ping();
+        pair.drive();
+        pair.time += Duration::from_secs(1);
+    }
+    let moved = voice_over_a_path_that_dies(&mut pair, client_ch, OldPath::Dead);
+    assert_eq!(moved.answered, Some(true));
+}
+
+#[test]
+fn a_full_window_holds_no_answer_to_a_challenge_back() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = watched_pair(server_config());
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    pair.server_send(server_ch, s).write(&[1; 500_000]).unwrap();
+    pair.drive_server();
+    pair.client.inbound.clear();
+    let now = pair.time;
+    let conn = pair.client_conn_mut(client_ch);
+    conn.probe_new_path(now);
+    let mut probe = Vec::new();
+    assert!(conn.poll_new_path_transmit(now, &mut probe).is_some());
+    let probe = (now, None, probe.as_slice().into());
+    pair.server.inbound.push_back(probe);
+    let port = CLIENT_PORTS.lock().unwrap().next().unwrap();
+    pair.client.addr.set_port(port);
+    pair.drive_server();
+    assert!(!pair.client.inbound.is_empty());
 }

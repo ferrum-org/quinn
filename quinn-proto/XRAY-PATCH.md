@@ -1113,22 +1113,34 @@ called.
   time. It asks again after one probe timeout, twice that, and so on.
 - It moves only if the new path answers and the old one does not within a probe
   timeout. A path that was only away answers over the old socket and is kept.
+  Any packet of the connection on the new socket is an answer: Hysteria's Go
+  server (`DisablePathManager`) moves with the first packet it gets and sends its
+  PATH_RESPONSE among its data. An ACK that came there says nothing of the old
+  path, and a PATH_CHALLENGE that came there is answered there, or a server that
+  validates the new path would wait for it.
+- It moves four times in a row at most, as Chrome does in a session's whole life
+  (`kMaxReadersPerQuicSession`), and again once the last move is a minute old. Who
+  drops every flow would otherwise get a new port from it each time.
 - It does not ask before the handshake is confirmed, with
   `disable_active_migration`, or without a spare connection ID.
-- A client that only downloads sends nothing that is acknowledged. Every 20th
-  packet with an ACK alone takes a PING if nothing else is in flight, as in
-  quic-go (`MaxNonAckElicitingAcks`) and QUICHE. Below a few Mbit/s such a client
-  can still have nothing unanswered when the path dies, and then waits for its
-  keep-alive.
+- A client that only downloads sends nothing that is acknowledged. Every fifth
+  packet with an ACK alone takes a PING if nothing else is in flight. quic-go
+  (`MaxNonAckElicitingAcks`) and QUICHE do so every 20th, too seldom here: with
+  30 ms and 5 or 10 Mbit/s XHTTP/3 then noticed only at its keep-alive, after
+  10 s, in most runs. Below about 2 Mbit/s such a client can still have nothing
+  unanswered when the path dies, and then waits for its keep-alive, or for the
+  idle timeout if it has none.
 - A server answers a PATH_CHALLENGE from another address past a full congestion
   window.
 
 Tests: `tests::a_dead_path_is_left_for_one_that_answers`,
+`tests::a_server_that_moves_at_once_is_heard_and_answered_over_the_new_path`,
 `tests::a_path_that_was_only_away_is_kept`,
 `tests::a_probe_and_the_move_after_it_share_a_fresh_connection_id`,
 `tests::a_server_that_forbids_migration_is_not_asked_elsewhere`,
 `tests::an_idle_connection_does_not_watch_its_path`,
-`tests::a_client_that_only_downloads_notices_a_dead_path`.
+`tests::a_client_that_only_downloads_notices_a_dead_path`,
+`tests::who_kills_every_path_gets_no_more_than_four_moves_a_minute`.
 
 ## 62. A client that moved takes no padding for stream data
 
@@ -1138,8 +1150,7 @@ without a length (§30), so after a client's move the zeros came out as data. A
 client does not take, nor acknowledge, a packet with a PATH_CHALLENGE that ends in a
 STREAM frame whose last byte is 0: the server sends its data again. That is at
 most what the server may send before the new path is validated. Test:
-`tests::a_download_of_zeros_goes_on_after_a_move` (that such data is not lost;
-the damage itself needs a 0.30.0 server).
+`tests::a_download_of_zeros_goes_on_after_a_move`.
 
 ## Running the tests
 

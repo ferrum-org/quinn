@@ -66,7 +66,7 @@ mod packet_crypto;
 use packet_crypto::{PrevCrypto, ZeroRttCrypto};
 
 mod path_watch;
-use path_watch::PathWatch;
+use path_watch::{Moves, PathWatch};
 
 mod paths;
 pub use paths::RttEstimator;
@@ -188,6 +188,7 @@ pub struct Connection {
     probed_when_heard: bool,
     path_watch: PathWatch,
     over_new_path: bool,
+    moves: Moves,
     lone_acks: u32,
     /// Outgoing spin bit state
     spin: bool,
@@ -359,6 +360,7 @@ impl Connection {
             probed_when_heard: false,
             path_watch: PathWatch::Off,
             over_new_path: false,
+            moves: Moves::default(),
             lone_acks: 0,
             spin_zero: side.is_server()
                 || matches!(
