@@ -8,7 +8,10 @@ use super::{
     pacing::Pacer,
     spaces::{PacketSpace, SentPacket},
 };
-use crate::{Duration, Instant, TIMER_GRANULARITY, TransportConfig, congestion, packet::SpaceId};
+use crate::{
+    Duration, Instant, TIMER_GRANULARITY, TransportConfig, congestion,
+    packet::{PacketNumber, SpaceId},
+};
 
 #[cfg(feature = "qlog")]
 use qlog::events::quic::MetricsUpdated;
@@ -181,6 +184,14 @@ impl PathData {
             self.rtt.min = self.rtt.get();
         }
         self.reordering.see(now, late);
+    }
+
+    /// XRAY-PATCH 55: at least two bytes where a packet may come after more than 128 later ones
+    pub(super) fn packet_number(&self, n: u64, largest_acked: Option<u64>) -> PacketNumber {
+        match PacketNumber::new(n, largest_acked.unwrap_or(0)) {
+            PacketNumber::U8(_) if self.reordering.is_seen() => PacketNumber::U16(n as u16),
+            number => number,
+        }
     }
 
     /// XRAY-PATCH §14: the estimate for a controller, `None` before a sample

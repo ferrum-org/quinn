@@ -6777,6 +6777,17 @@ fn a_packet_that_overtakes_others_measures_no_round_trip() {
     assert!(shorter.contains(&path.rtt), "{:?}", path.rtt);
 }
 
+#[test]
+fn a_packet_that_140_overtook_is_read() {
+    let _guard = subscribe();
+    let (mut pair, client) = connect_over_50_ms();
+    let late = |by| move |n| if n == 20 { by } else { 0 };
+    send_unevenly(&mut pair, client, 60, late(8));
+    send_unevenly(&mut pair, client, 400, late(140));
+    let path = pair.client_conn_mut(client.0).stats().path;
+    assert_eq!(path.lost_packets, 0);
+}
+
 fn connect_with_max_pto(max_pto: Option<Duration>, latency: Duration) -> (Pair, ConnectionHandle) {
     let mut transport = TransportConfig::default();
     transport

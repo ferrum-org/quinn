@@ -1086,6 +1086,19 @@ received, so no packet is ever taken twice. Tests:
 `connection::spaces::test::a_packet_is_taken_once_however_many_overtook_it`,
 `connection::spaces::test::what_is_forgotten_of_many_losses_is_not_taken`.
 
+## 55. Packet numbers take two bytes where packets overtake each other
+
+`connection/paths.rs` (`PathData::packet_number`), `connection/packet_builder.rs`,
+`connection/mod.rs` (`predict_1rtt_overhead`): the length of a packet number
+follows from the largest one acknowledged. After an ACK of a packet that
+overtook others that is one byte, and a packet that more than 128 overtake is
+then taken for another number and cannot be decrypted. While §52 has proof of
+reordering a 1-RTT packet number has at least two bytes, as quic-go's always
+have. Initial and Handshake packets, and any path without that proof, are as
+before. Header protection hides the length; a packet of the same content is a
+byte longer.
+Test: `tests::a_packet_that_140_overtook_is_read`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
