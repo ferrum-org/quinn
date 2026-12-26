@@ -383,8 +383,13 @@ impl StreamsState {
                     && rs.can_send_flow_control()
                     && rs.assembler.bytes_read() >= self.raised_credit_after;
                 let most = (self.stream_receive_window).max(self.max_stream_receive_window);
-                let widened = may_widen.then(|| rs.widen_past_gap(lender, initial, most));
-                (covered, widened.flatten())
+                let widened = may_widen
+                    .then(|| rs.widen_past_gap(lender, initial, most))
+                    .flatten();
+                if widened.is_some() {
+                    self.earned_window = self.earned_window.max(rs.earned.window());
+                }
+                (covered, widened)
             });
             self.on_stream_frame(true, id);
             return Ok(match covered {

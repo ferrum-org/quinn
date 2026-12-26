@@ -368,3 +368,35 @@ fn a_window_read_within_four_long_round_trips_doubles() {
         assert_eq!(write(&mut pair, client, s, 32 << 20), window);
     }
 }
+
+#[test]
+fn a_stream_opened_beside_one_that_grew_past_a_lost_packet_inherits_its_window() {
+    let _guard = subscribe();
+    const FIRST: usize = 64 << 10;
+    const HEAD: usize = 2 << 10;
+    let (mut pair, client, server) = raised_pair(Duration::from_millis(300));
+    for _ in 0..3 {
+        let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+        for part in [FIRST, HEAD] {
+            assert_eq!(write(&mut pair, client, s, part), part);
+            read(&mut pair, server, s, usize::MAX);
+        }
+        pair.client_send(client, s).finish().unwrap();
+        pair.drive();
+        read(&mut pair, server, s, usize::MAX);
+    }
+    let open = |pair: &mut Pair| {
+        let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+        assert_eq!(write(pair, client, s, HEAD), HEAD);
+        assert_eq!(read(pair, server, s, usize::MAX), HEAD);
+        s
+    };
+    let lossy = open(&mut pair);
+    let data = vec![7; 100 << 10];
+    assert_eq!(pair.client_send(client, lossy).write(&data), Ok(data.len()));
+    pair.drive_client();
+    pair.server.inbound.pop_front().unwrap();
+    pair.drive();
+    let beside = open(&mut pair);
+    assert_eq!(write(&mut pair, client, beside, 4 << 20), 6 * FIRST);
+}

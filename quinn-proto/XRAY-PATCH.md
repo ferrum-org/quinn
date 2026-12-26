@@ -946,6 +946,7 @@ HTTP/3 connections take from the one its HTTP/2 connections do.
   Counted by what was read alone, the repair made such a reader a slow one, and
   its window stayed at 64 KiB: an XHTTP upload at 600 ms and 10% loss each way
   had 0.5 Mbit/s, not 7. The limit of a second alone left it 5.
+  The streams beside it may inherit that window at once, out of the same `legacy`.
 - A stream goes on with the window the last one read to its end had earned, up
   to 1 MiB: the POSTs of one upload do not each start over.
 - Windows inherited so are credit nobody has earned yet, so how far past their
