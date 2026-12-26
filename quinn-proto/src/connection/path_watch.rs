@@ -1,5 +1,5 @@
 use super::{
-    Connection, Event, MIN_INITIAL_SIZE, SpaceId, Transmit, packet_builder::PacketBuilder,
+    Connection, Event, MAX_PTO, MIN_INITIAL_SIZE, SpaceId, Transmit, packet_builder::PacketBuilder,
     timer::Timer,
 };
 use crate::{Instant, coding::BufMutExt, frame};
@@ -56,7 +56,8 @@ pub(super) struct Probe {
 }
 
 impl Connection {
-    /// Watch whether the peer acknowledges what this client sends
+    /// Watch whether the peer acknowledges what this client sends, once it has authenticated
+    /// ([`Self::set_max_pto`])
     ///
     /// An [`Event::PathWatched`] tells that [`Self::take_path_degraded`] or
     /// [`Self::new_path_answered`] changed.
@@ -108,8 +109,13 @@ impl Connection {
         self.wake_path_watch(now, 1, round);
     }
 
+    fn knows_its_peer(&self) -> bool {
+        self.max_pto < MAX_PTO
+    }
+
     fn may_leave_path(&self, now: Instant) -> bool {
         self.side.is_client()
+            && self.knows_its_peer()
             && self.moves.allow_another(now)
             && self.state.is_established()
             && self.spaces[SpaceId::Handshake].crypto.is_none()
@@ -140,8 +146,10 @@ impl Connection {
     }
 
     pub(super) fn ask_for_an_ack(&mut self) {
+        let knows_its_peer = self.knows_its_peer();
         let space = &mut self.spaces[SpaceId::Data];
         if self.path_watch != PathWatch::Off
+            && knows_its_peer
             && self.lone_acks >= MAX_LONE_ACKS
             && self.path.in_flight.ack_eliciting == 0
             && space.pending_acks.can_send()

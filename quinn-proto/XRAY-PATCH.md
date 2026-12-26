@@ -1113,6 +1113,8 @@ called.
 - It moves four times in a row at most, as Chrome does in a session's whole life
   (`kMaxReadersPerQuicSession`), and again once the last move is a minute old. Who
   drops every flow would otherwise get a new port from it each time.
+- It neither watches nor asks before `set_max_pto` (§50) told that the server has
+  authenticated: a stranger's server gets no other packets than a browser's.
 - It does not ask before the handshake is confirmed, with
   `disable_active_migration`, or without a spare connection ID.
 - A client that only downloads sends nothing that is acknowledged. Every fifth
@@ -1130,6 +1132,7 @@ Tests: `tests::a_dead_path_is_left_for_one_that_answers`,
 `tests::a_path_that_was_only_away_is_kept`,
 `tests::a_probe_and_the_move_after_it_share_a_fresh_connection_id`,
 `tests::a_server_that_forbids_migration_is_not_asked_elsewhere`,
+`tests::a_server_that_did_not_authenticate_is_not_asked_elsewhere`,
 `tests::an_idle_connection_does_not_watch_its_path`,
 `tests::a_client_that_only_downloads_notices_a_dead_path`,
 `tests::who_kills_every_path_gets_no_more_than_four_moves_a_minute`,

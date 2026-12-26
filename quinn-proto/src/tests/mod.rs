@@ -7076,7 +7076,9 @@ fn watched_pair(server: ServerConfig) -> (Pair, ConnectionHandle, ConnectionHand
     let mut pair = Pair::new(Default::default(), server);
     pair.latency = Duration::from_millis(30);
     let (client_ch, server_ch) = pair.connect();
-    pair.client_conn_mut(client_ch).watch_path();
+    let conn = pair.client_conn_mut(client_ch);
+    conn.watch_path();
+    conn.set_max_pto(Duration::from_secs(4));
     for _ in 0..20 {
         pair.client_conn_mut(client_ch).ping();
         pair.drive();
@@ -7327,4 +7329,14 @@ fn a_full_window_holds_no_answer_to_a_challenge_back() {
     pair.client.addr.set_port(port);
     pair.drive_server();
     assert!(!pair.client.inbound.is_empty());
+}
+
+#[test]
+fn a_server_that_did_not_authenticate_is_not_asked_elsewhere() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, _) = watched_pair(server_config());
+    pair.client_conn_mut(client_ch)
+        .set_max_pto(Duration::from_secs(60));
+    let moved = voice_over_a_path_that_dies(&mut pair, client_ch, OldPath::Dead);
+    assert_eq!((moved.probes, moved.answered), (0, None));
 }
