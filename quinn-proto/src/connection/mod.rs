@@ -3225,9 +3225,23 @@ impl Connection {
         let mut close = None;
         let payload_len = payload.len();
         let mut ack_eliciting = false;
+        let mut challenged = false;
         self.streams.received_at = Some(now); // XRAY-PATCH 47
-        for result in frame::Iter::new(payload)? {
+        let mut frames = frame::Iter::new(payload)?;
+        while let Some(result) = frames.next() {
             let frame = result?;
+            if self.side.is_client()
+                && challenged
+                && frames.is_empty()
+                && matches!(&frame, Frame::Stream(f) if f.data.last() == Some(&0))
+            {
+                trace!("stream data may end in padding, left for a retransmission");
+                self.spaces[SpaceId::Data]
+                    .pending_acks
+                    .leave_unacknowledged(number);
+                return Ok(());
+            }
+            challenged |= matches!(frame, Frame::PathChallenge(_));
             let span = match frame {
                 Frame::Padding => continue,
                 _ => Some(trace_span!("frame", ty = %frame.ty())),

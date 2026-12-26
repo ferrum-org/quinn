@@ -7223,6 +7223,45 @@ fn an_idle_connection_does_not_watch_its_path() {
 }
 
 #[test]
+fn a_download_of_zeros_goes_on_after_a_move() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, _) = begin_connect_to_shape(ServerShape::Nginx, client_config(), 8);
+    pair.latency = Duration::from_millis(30);
+    pair.drive();
+    let server_ch = pair.server.assert_accept();
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    let whole = vec![0; 400_000];
+    let (mut written, mut read, mut moves) = (0, 0, 0);
+    let start = pair.time;
+    let mut steps = 0;
+    while read < whole.len() {
+        steps += 1;
+        assert!(steps < 20_000, "{read} bytes");
+        if read >= moves * 100_000 {
+            let port = CLIENT_PORTS.lock().unwrap().next().unwrap();
+            pair.client.addr.set_port(port);
+            pair.client_conn_mut(client_ch).local_address_changed();
+            moves += 1;
+        }
+        if written < whole.len() {
+            if let Ok(n) = pair.server_send(server_ch, s).write(&whole[written..]) {
+                written += n;
+            }
+        }
+        pair.step();
+        assert!(pair.time - start < Duration::from_secs(4), "{read} bytes");
+        let mut recv = pair.client_recv(client_ch, s);
+        let Ok(mut chunks) = recv.read(true) else {
+            continue;
+        };
+        while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+            read += chunk.bytes.len();
+        }
+        let _ = chunks.finalize();
+    }
+}
+
+#[test]
 fn a_client_that_only_downloads_notices_a_dead_path() {
     let _guard = subscribe();
     let (mut pair, client_ch, server_ch) = watched_pair(server_config());

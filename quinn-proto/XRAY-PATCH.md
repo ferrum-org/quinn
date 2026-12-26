@@ -1130,6 +1130,17 @@ Tests: `tests::a_dead_path_is_left_for_one_that_answers`,
 `tests::an_idle_connection_does_not_watch_its_path`,
 `tests::a_client_that_only_downloads_notices_a_dead_path`.
 
+## 62. A client that moved takes no padding for stream data
+
+`connection/mod.rs` (`process_payload`): a ferrum server up to 0.30.0 pads a
+datagram cut to the anti-amplification limit past the end of a STREAM frame
+without a length (§30), so after a client's move the zeros came out as data. A
+client does not take, nor acknowledge, a packet with a PATH_CHALLENGE that ends in a
+STREAM frame whose last byte is 0: the server sends its data again. That is at
+most what the server may send before the new path is validated. Test:
+`tests::a_download_of_zeros_goes_on_after_a_move` (that such data is not lost;
+the damage itself needs a 0.30.0 server).
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:

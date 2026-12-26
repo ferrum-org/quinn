@@ -819,6 +819,10 @@ impl PendingAcks {
         self.ranges.remove(0..(max + 1));
     }
 
+    pub(super) fn leave_unacknowledged(&mut self, packet: u64) {
+        self.ranges.remove(packet..packet + 1);
+    }
+
     /// Returns the set of currently pending ACK ranges
     pub(super) fn ranges(&self) -> &ArrayRangeSet {
         &self.ranges
