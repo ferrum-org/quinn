@@ -1099,6 +1099,15 @@ before. Header protection hides the length; a packet of the same content is a
 byte longer.
 Test: `tests::a_packet_that_140_overtook_is_read`.
 
+## 56. A controller hears which packet is the oldest unanswered
+
+`congestion.rs` (`Controller::on_packets_acked_and_lost`), `connection/mod.rs`,
+`connection/spaces.rs` (`PacketSpace::oldest_unanswered`): a controller that
+keeps a record per packet (§14) had to guess when to drop it. ferrum's BBR took
+all but two packets below the largest acknowledged one for done, as Go's does,
+and a packet that came late counted for nothing in the bandwidth. Test:
+`tests::a_controller_hears_which_packet_is_the_oldest_unanswered`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:

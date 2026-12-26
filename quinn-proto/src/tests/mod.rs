@@ -2,7 +2,10 @@ use std::{
     convert::TryInto,
     iter, mem,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
 };
 
 use assert_matches::assert_matches;
@@ -6661,11 +6664,27 @@ fn send_unevenly(
 }
 
 /// Never holds a packet back
-#[derive(Clone)]
-struct WideOpen;
+#[derive(Clone, Default)]
+struct WideOpen {
+    most_after_the_oldest: Arc<AtomicU64>,
+}
 
 impl congestion::Controller for WideOpen {
     fn on_congestion_event(&mut self, _: Instant, _: Instant, _: bool, _: u64) {}
+    fn on_packets_acked_and_lost(
+        &mut self,
+        _: Instant,
+        _: u64,
+        acked: &[(u64, u64)],
+        _: &[(u64, u64)],
+        _: Option<congestion::RttSample>,
+        oldest: Option<u64>,
+    ) {
+        if let (Some(&(last, _)), Some(oldest)) = (acked.last(), oldest) {
+            let after = last.saturating_sub(oldest);
+            self.most_after_the_oldest.fetch_max(after, Relaxed);
+        }
+    }
     fn on_mtu_update(&mut self, _: u16) {}
     fn window(&self) -> u64 {
         1 << 20
@@ -6688,9 +6707,13 @@ impl congestion::ControllerFactory for WideOpen {
 }
 
 fn connect_over_50_ms() -> (Pair, (ConnectionHandle, StreamId)) {
+    connect_over_50_ms_with(WideOpen::default())
+}
+
+fn connect_over_50_ms_with(congestion: WideOpen) -> (Pair, (ConnectionHandle, StreamId)) {
     let mut transport = TransportConfig::default();
     transport
-        .congestion_controller_factory(Arc::new(WideOpen))
+        .congestion_controller_factory(Arc::new(congestion))
         .mtu_discovery_config(None);
     let mut client = client_config();
     client.transport_config(Arc::new(transport));
@@ -6775,6 +6798,17 @@ fn a_packet_that_overtakes_others_measures_no_round_trip() {
     let shorter = Duration::from_millis(20)..Duration::from_millis(25);
     assert!(shorter.contains(&path.min_rtt), "{:?}", path.min_rtt);
     assert!(shorter.contains(&path.rtt), "{:?}", path.rtt);
+}
+
+#[test]
+fn a_controller_hears_which_packet_is_the_oldest_unanswered() {
+    let _guard = subscribe();
+    let congestion = WideOpen::default();
+    let (mut pair, client) = connect_over_50_ms_with(congestion.clone());
+    let late = |n| if n % 40 == 20 { 20 } else { 0 };
+    send_unevenly(&mut pair, client, 100, late);
+    let after = congestion.most_after_the_oldest.load(Relaxed);
+    assert!((15..=20).contains(&after), "{after}");
 }
 
 #[test]

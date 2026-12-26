@@ -110,6 +110,11 @@ impl PacketSpace {
         on_their_way.count() as u64 > (packet - oldest) / 2
     }
 
+    /// The first packet neither acknowledged nor lost
+    pub(super) fn oldest_unanswered(&self) -> Option<u64> {
+        self.sent_packets.first_key_value().map(|(&pn, _)| pn)
+    }
+
     /// Queue data for a tail loss probe (or anti-amplification deadlock prevention) packet
     ///
     /// Probes are sent similarly to normal packets when an expected ACK has not arrived. We never
