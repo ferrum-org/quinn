@@ -275,6 +275,8 @@ fn a_window_is_inherited_from_streams_read_to_their_end_and_streams_nobody_reads
     finish(&mut pair, s);
     let (_, largest) = upload(&mut pair, 1 << 20);
     assert!(largest > 900 << 10, "{largest}");
+    let left = [stop(&mut pair), stop(&mut pair)];
+    assert!(left[0] > 900 << 10 && left[1] < 128 << 10, "{left:?}");
 }
 
 #[test]
