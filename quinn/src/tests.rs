@@ -955,21 +955,26 @@ async fn a_client_is_heard_at_the_address_it_left() {
         async { server_end.accept().await.unwrap().await }
     );
     let (client, server) = (client.unwrap(), server.unwrap());
-    let hello = async || {
+    let hello = async |len: usize| {
         let mut stream = server.open_uni().await.unwrap();
-        stream.write_all(b"hello").await.unwrap();
-        stream.finish().unwrap();
-        let mut stream = client.accept_uni().await.unwrap();
-        assert_eq!(stream.read_to_end(5).await.unwrap(), b"hello");
+        let send = async {
+            stream.write_all(&vec![7; len]).await.unwrap();
+            stream.finish().unwrap();
+        };
+        let receive = async {
+            let mut stream = client.accept_uni().await.unwrap();
+            assert_eq!(stream.read_to_end(len).await.unwrap().len(), len);
+        };
+        tokio::join!(send, receive);
     };
-    hello().await;
+    hello(5).await;
     let left = client_end.local_addr().unwrap();
     client_end.rebind(local()).unwrap();
-    hello().await;
+    hello(5).await;
     *only.lock().unwrap() = Some(left);
     let hellos = async {
-        for _ in 0..300 {
-            hello().await;
+        for _ in 0..20 {
+            hello(1 << 20).await;
         }
     };
     tokio::time::timeout(Duration::from_secs(20), hellos)
