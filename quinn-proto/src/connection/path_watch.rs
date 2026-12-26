@@ -79,13 +79,13 @@ impl Connection {
     /// Ask the peer over a new local address with PATH_CHALLENGE, and over the current one
     ///
     /// The challenges come from [`Self::poll_new_path_transmit`]. The connection moves to the new
-    /// address with the first packet that comes there ([`Self::handle_event_over_new_path`]).
+    /// address with the first packet that comes there ([`Self::handle_event_over_new_path`]),
+    /// unless the current path has come back and the new one stayed silent for a whole pause.
     pub fn probe_new_path(&mut self, now: Instant) {
         if matches!(self.path_watch, PathWatch::Off | PathWatch::Probing(_)) {
             return;
         }
-        self.has_new_path = self.rem_cids.start_probe();
-        if self.has_new_path {
+        if self.rem_cids.start_probe() {
             self.ask_over_both(now, 0);
         }
     }
@@ -188,8 +188,9 @@ impl Connection {
     }
 
     pub(super) fn on_heard(&mut self, now: Instant) {
-        if self.over_new_path && self.has_new_path {
+        if self.over_new_path && self.rem_cids.probe().is_some() {
             trace!("the peer answers over the new path");
+            self.over_new_path = false;
             self.moves.count(now);
             let next = self.rem_cids.switch_to_probe();
             self.speak_from_new_address(next);
@@ -203,11 +204,9 @@ impl Connection {
     /// [`probe_new_path()`]: Self::probe_new_path
     #[must_use]
     pub fn handle_event_over_new_path(&mut self, event: ConnectionEvent) -> bool {
-        let could_move = self.has_new_path;
         self.over_new_path = true;
         self.handle_event(event);
-        self.over_new_path = false;
-        could_move && !self.has_new_path
+        !mem::take(&mut self.over_new_path)
     }
 
     /// Returns a datagram to send from the new local address, written to `buf`

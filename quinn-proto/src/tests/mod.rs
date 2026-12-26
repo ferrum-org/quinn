@@ -7338,10 +7338,47 @@ fn a_client_that_only_downloads_notices_a_dead_path() {
 }
 
 #[test]
-fn a_server_that_moves_at_once_is_followed_however_late_it_is_heard() {
+fn an_answer_moves_a_client_though_the_old_path_is_back() {
     let _guard = subscribe();
     let (mut pair, client_ch, server_ch) = watched_pair(server_config());
-    let mut new = pair.client.addr;
+    let (home, mut new) = (pair.client.addr, pair.client.addr);
+    new.set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
+    let now = pair.time;
+    let conn = pair.client_conn_mut(client_ch);
+    conn.probe_new_path(now);
+    let mut probe = Vec::new();
+    assert!(conn.poll_new_path_transmit(now, &mut probe).is_some());
+    let probe = (now, None, probe.as_slice().into());
+    pair.server.inbound.push_back(probe);
+    pair.client.addr = new;
+    pair.drive_server();
+    let answer = mem::take(&mut pair.client.inbound);
+    pair.client.addr = home;
+    pair.drive_client();
+    pair.time += pair.latency;
+    pair.drive_server();
+    pair.time += pair.latency;
+    pair.drive_client();
+    assert!(
+        !pair.client.moved,
+        "the old path has answered, the new one not yet"
+    );
+    pair.client.inbound = answer;
+    pair.client.over_new_path = true;
+    pair.client.drive_incoming(pair.time, pair.server.addr);
+    pair.client.over_new_path = false;
+    pair.client.addr = new;
+    pair.drive();
+    assert!(pair.client.moved);
+    assert_eq!(pair.server_conn_mut(server_ch).remote_address(), new);
+}
+
+#[test]
+fn a_server_that_followed_a_probe_is_heard_and_brought_back() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = watched_pair(server_config());
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    let (home, mut new) = (pair.client.addr, pair.client.addr);
     new.set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
     let now = pair.time;
     let conn = pair.client_conn_mut(client_ch);
@@ -7365,19 +7402,21 @@ fn a_server_that_moves_at_once_is_followed_however_late_it_is_heard() {
     pair.drive_server();
     assert_eq!(pair.server_conn_mut(server_ch).remote_address(), new);
     assert!(!pair.client.inbound.is_empty());
+    pair.server_send(server_ch, s).write(&[1; 5000]).unwrap();
+    pair.drive_server();
     pair.time += pair.latency;
-    let answered = pair.client_conn_mut(client_ch).stats().frame_tx;
+    let now = pair.time;
+    pair.client.addr = home;
     pair.client.over_new_path = true;
-    pair.client.drive_incoming(pair.time, pair.server.addr);
+    pair.client.drive_incoming(now, pair.server.addr);
     pair.client.over_new_path = false;
     pair.drive();
-    assert!(pair.client.moved);
-    let conn = pair.client_conn_mut(client_ch);
-    assert_eq!(
-        conn.stats().frame_tx.path_response,
-        answered.path_response + 1
-    );
-    assert_eq!(pair.server_conn_mut(server_ch).remote_address(), new);
+    assert!(!pair.client.moved, "the probe was called off");
+    assert_eq!(pair.server_conn_mut(server_ch).remote_address(), home);
+    let mut recv = pair.client_recv(client_ch, s);
+    let mut chunks = recv.read(true).unwrap();
+    assert!(chunks.next(usize::MAX).unwrap().is_some());
+    let _ = chunks.finalize();
 }
 
 #[test]

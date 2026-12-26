@@ -1114,20 +1114,20 @@ called.
   client's to the size its connections open with, whatever MTU it has found
   since, as Chrome's port migration and quic-go's `Path.Probe` do, and with a
   PING over the current path at the same time. It asks again after one probe timeout, twice that, and so on.
-- It moves once the server is heard on the new socket, whether or not the old
-  path came back meanwhile: Chrome does not call off a port migration either when
-  the old path makes progress. Any packet of the connection is an answer, and it
-  may come long after the question. Go's Hysteria and MASQUE servers
-  (`DisablePathManager`) send everything to wherever the last packet came from. A
-  probe that overtook the old path's packets, or came after them, took the server
-  to the new port, and a client that had gone back to the old one and only
-  downloaded sat in silence, up to the idle timeout.
-- So the new socket is heard until another one takes its place. The client stops
-  asking there once a whole pause went by in which the old path acknowledged
-  something and the new one was silent. After a move the socket it left is heard
-  until the next one: a late packet from there takes such a server back. Every
-  socket heard is read to its end: upstream leaves an old one half read when a
-  cycle's work is spent, and then nothing wakes the driver for the rest.
+- It moves once the server is heard on the new socket, also when the old path came
+  back meanwhile: Chrome does not call off a port migration either when the old
+  path makes progress. Any packet of the connection is an answer. The client stops
+  asking once a whole pause went by in which the old path acknowledged something
+  and the new one was silent, and then stays.
+- Go's Hysteria and MASQUE servers (`DisablePathManager`) send everything to
+  wherever the last packet came from. A probe that came after the old path's
+  packets took such a server to the new port, and a client that had gone back to
+  the old one and only downloaded sat in silence, up to the idle timeout. So both
+  sides of a probe are heard: the new socket until another one takes its place,
+  also when the client stays, and after a move the one it left. The client's ACK
+  then brings the server to where the client is. Every socket heard is read to its
+  end: upstream leaves an old one half read when a cycle's work is spent, and then
+  nothing wakes the driver for the rest.
 - Every new port gets a connection ID that no other port carried. The ID of the
   probes is kept apart from the active one and from the unused ones; the move
   takes it on, and a client that stops asking retires it, so that the server
@@ -1152,7 +1152,8 @@ called.
   forged address took 1200 to it.
 
 Tests: `tests::a_dead_path_is_left_for_one_that_answers`,
-`tests::a_server_that_moves_at_once_is_followed_however_late_it_is_heard`,
+`tests::an_answer_moves_a_client_though_the_old_path_is_back`,
+`tests::a_server_that_followed_a_probe_is_heard_and_brought_back`,
 `tests::a_client_and_its_server_agree_on_the_path_after_an_outage`,
 `tests::every_new_port_gets_a_connection_id_of_its_own`,
 `tests::a_server_that_forbids_migration_is_not_asked_elsewhere`,
@@ -1187,7 +1188,7 @@ Test: `connection::assembler::test::a_read_without_a_tail_allocates_nothing`.
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (434 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (435 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

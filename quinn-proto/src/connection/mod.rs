@@ -188,7 +188,6 @@ pub struct Connection {
     spin_zero: bool,
     probed_when_heard: bool,
     path_watch: PathWatch,
-    has_new_path: bool,
     over_new_path: bool,
     moves: Moves,
     lone_acks: u32,
@@ -361,7 +360,6 @@ impl Connection {
                 && config.client_shape == crate::ClientShape::Quinn,
             probed_when_heard: false,
             path_watch: PathWatch::Off,
-            has_new_path: false,
             over_new_path: false,
             moves: Moves::default(),
             lone_acks: 0,
@@ -3633,7 +3631,6 @@ impl Connection {
 
     fn speak_from_new_address(&mut self, cid: Option<(ResetToken, Range<u64>)>) {
         self.switch_rem_cid(cid);
-        self.has_new_path = false;
         self.ping();
         if self.highest_space == SpaceId::Data {
             self.pto_count = 0;

@@ -274,8 +274,9 @@ impl Endpoint {
     /// once it answers
     ///
     /// For an endpoint with one connection. Unlike [`rebind_abstract()`], nothing but probes goes
-    /// out on `socket` before the peer has answered there. An answer counts however late it comes:
-    /// a peer that follows every packet to its address may speak to `socket` alone from then on.
+    /// out on `socket` before the peer has answered there. It is heard until another socket takes
+    /// its place, also when the connection stays where it was: a peer that follows every packet to
+    /// its address may speak to `socket` alone until it hears from the current one.
     ///
     /// [`path_degraded()`]: Connection::path_degraded
     /// [`rebind_abstract()`]: Self::rebind_abstract
