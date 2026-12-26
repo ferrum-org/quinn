@@ -1889,6 +1889,7 @@ impl Connection {
                 &self.congestion_acked,
                 &self.congestion_lost,
                 self.path.rtt_sample(measured),
+                self.spaces[space].oldest_unanswered(),
             );
         }
 
@@ -2222,6 +2223,7 @@ impl Connection {
                     &[],
                     &self.congestion_lost,
                     self.path.rtt_sample(None),
+                    self.spaces[pn_space].oldest_unanswered(),
                 );
             }
         }
