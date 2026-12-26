@@ -103,6 +103,14 @@ impl PacketSpace {
         }
     }
 
+    /// XRAY-PATCH 53: whether `packet` came before most of those sent just before it
+    pub(super) fn overtook(&self, packet: u64) -> bool {
+        let before = self.sent_packets.range(packet.saturating_sub(32)..packet);
+        let mut on_their_way = before.map(|(&pn, _)| pn).peekable();
+        let oldest = on_their_way.peek().copied().unwrap_or(packet);
+        on_their_way.count() as u64 > (packet - oldest) / 2
+    }
+
     /// Queue data for a tail loss probe (or anti-amplification deadlock prevention) packet
     ///
     /// Probes are sent similarly to normal packets when an expected ACK has not arrived. We never

@@ -1,4 +1,4 @@
-use std::{cmp, net::SocketAddr};
+use std::{cmp, mem, net::SocketAddr};
 
 use tracing::trace;
 
@@ -176,7 +176,21 @@ impl PathData {
 
     /// XRAY-PATCH 52: what is answered now was overtaken
     pub(super) fn came_late(&mut self, now: Instant, late: Late) {
+        if !self.reordering.is_seen() {
+            // XRAY-PATCH 53: what overtook others may have set it
+            self.rtt.min = self.rtt.get();
+        }
         self.reordering.see(now, late);
+    }
+
+    /// XRAY-PATCH §14: the estimate for a controller, `None` before a sample
+    pub(super) fn rtt_sample(&self, measured: Option<Duration>) -> Option<congestion::RttSample> {
+        Some(congestion::RttSample {
+            smoothed: self.rtt.smoothed?,
+            min: self.rtt.min,
+            measured,
+            reorders: self.reordering.is_seen(),
+        })
     }
 
     /// Account for transmission of `packet` with number `pn` in `space`
@@ -307,6 +321,8 @@ pub(super) struct Reordering {
     /// The most in the present period and in the one before
     seen: [Option<Late>; 2],
     since: Option<Instant>,
+    /// XRAY-PATCH 53: the last round trip measured
+    last: Duration,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -351,6 +367,12 @@ impl Reordering {
             self.since = self.is_seen().then_some(now);
         }
     }
+
+    /// XRAY-PATCH 53: a packet that overtook others with none on their way before it cannot be told
+    /// from a path that has become shorter, but two in a row can
+    pub(super) fn confirmed(&mut self, rtt: Duration) -> Duration {
+        rtt.max(mem::replace(&mut self.last, rtt))
+    }
 }
 
 /// RTT estimation for a particular network path
@@ -392,14 +414,6 @@ impl RttEstimator {
     /// Minimum RTT registered so far for this estimator.
     pub fn min(&self) -> Duration {
         self.min
-    }
-
-    /// XRAY-PATCH §14: the estimate for a controller, `None` before a sample
-    pub(crate) fn sample(&self) -> Option<crate::congestion::RttSample> {
-        Some(crate::congestion::RttSample {
-            smoothed: self.smoothed?,
-            min: self.min,
-        })
     }
 
     // PTO computed as described in RFC9002#6.2.1; XRAY-PATCH §16: before an
