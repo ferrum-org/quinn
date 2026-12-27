@@ -282,7 +282,7 @@ impl<'a> SendStream<'a> {
             );
             if !stream.connection_blocked {
                 stream.connection_blocked = true;
-                self.state.connection_blocked.push(self.id);
+                self.state.connection_blocked.push_back(self.id);
             }
             // Only report blocking on the peer's limit, not on our own send window
             if self.state.data_sent == self.state.max_data

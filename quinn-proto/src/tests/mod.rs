@@ -6413,6 +6413,67 @@ fn a_blocked_writer_wakes_when_a_sixteenth_of_its_queue_is_sent() {
     );
 }
 
+#[test]
+fn a_connection_wants_stream_data_when_a_stream_waits_for_credit() {
+    let _guard = subscribe();
+    let mut server = server_config();
+    Arc::get_mut(&mut server.transport)
+        .unwrap()
+        .stream_receive_window(VarInt::from_u32(4000));
+    let mut pair = Pair::new(Default::default(), server);
+    let (client, _) = pair.connect();
+    assert!(pair.client_conn_mut(client).wants_stream_data());
+    let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+    let written = pair.client_send(client, s).write(&[7; 8000]);
+    assert_eq!(written, Ok(4000));
+    assert!(!pair.client_conn_mut(client).wants_stream_data());
+    pair.drive_client();
+    assert!(pair.client_conn_mut(client).wants_stream_data());
+    let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+    pair.client_send(client, s).write(&[7; 4000]).unwrap();
+    pair.drive_client();
+    assert!(!pair.client_conn_mut(client).wants_stream_data());
+}
+
+#[test]
+fn a_connection_out_of_the_peers_credit_wants_no_stream_data() {
+    let _guard = subscribe();
+    let mut server = server_config();
+    Arc::get_mut(&mut server.transport)
+        .unwrap()
+        .receive_window(VarInt::from_u32(4000));
+    let mut pair = Pair::new(Default::default(), server);
+    let (client, _) = pair.connect();
+    let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+    let written = pair.client_send(client, s).write(&[7; 8000]);
+    assert_eq!(written, Ok(4000));
+    pair.drive_client();
+    assert!(!pair.client_conn_mut(client).wants_stream_data());
+}
+
+#[test]
+fn writers_blocked_by_the_connection_wake_in_turn() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client, _) = pair.connect();
+    let streams: Vec<_> = (0..3)
+        .map(|_| pair.client_streams(client).open(Dir::Uni).unwrap())
+        .collect();
+    let fill = vec![7; 1 << 20];
+    for &s in &streams {
+        while pair.client_send(client, s).write(&fill).is_ok() {}
+    }
+    pair.drive();
+    let conn = pair.client_conn_mut(client);
+    let woken: Vec<_> = std::iter::from_fn(|| conn.poll())
+        .filter_map(|event| match event {
+            Event::Stream(StreamEvent::Writable { id }) => Some(id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(woken, streams);
+}
+
 /// XRAY-PATCH 27: the ECN codepoint of each datagram a client of `shape`
 /// sends to a server of `server` while connecting and uploading 64 KiB, in
 /// runs of (codepoint, datagrams, those starting with a long header).
