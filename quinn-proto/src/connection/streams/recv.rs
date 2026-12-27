@@ -191,9 +191,18 @@ impl Recv {
     }
 
     /// XRAY-PATCH 47: counts `read` bytes towards a larger window.
-    pub(super) fn earn(&mut self, read: u64, first: u64) {
+    pub(super) fn earn(&mut self, read: u64, first: u64, rtt: Duration) {
         let window = self.window(first).max(first);
-        self.earned.read(read, first, window);
+        self.earned.read(read, first, window, rtt);
+    }
+
+    pub(super) fn widen_past_gap(&mut self, lender: &Lender, first: u64, most: u64) -> Option<u64> {
+        let window = self.window(first).max(first);
+        if !self.earned.is_dry() || self.held() <= window / 2 {
+            return None;
+        }
+        self.earned.grow_past_gap(window);
+        self.borrow_window(lender, most).then(|| self.window(most))
     }
 
     /// XRAY-PATCH 47: a stream that had only its `first` window goes on with the
