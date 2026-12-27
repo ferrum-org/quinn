@@ -92,7 +92,7 @@ pub use streams::StreamsState;
 use streams::StreamsState;
 pub use streams::{
     Chunks, ClosedStream, FinishError, ReadError, ReadableError, ReceiveAccount, RecvStream,
-    SendStream, ShouldTransmit, StreamEvent, Streams, WriteError, Written,
+    SendStream, ShouldTransmit, StreamEvent, Streams, Unread, UnreadStream, WriteError, Written,
 };
 
 mod timer;
@@ -1737,6 +1737,13 @@ impl Connection {
         if raised || self.streams.add_read_credits(waiting).should_transmit() {
             self.spaces[SpaceId::Data].pending.max_data = true;
         }
+    }
+
+    /// XRAY-PATCH 64: what the connection holds unread, and of the streams nobody
+    /// has read for `unread_for` the one with the most of it; without one, the
+    /// first that will be. With a [`TransportConfig::receive_account`] only.
+    pub fn unread(&self, unread_for: Duration, now: Instant) -> Unread {
+        self.streams.unread(unread_for, now)
     }
 
     fn on_ack_received(

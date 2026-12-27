@@ -242,7 +242,7 @@ impl Recv {
             .max(self.sent_max_stream_data)
     }
 
-    fn held(&self) -> u64 {
+    pub(super) fn held(&self) -> u64 {
         match self.is_receiving() && !self.stopped {
             true => self.end - self.assembler.bytes_read(),
             false => 0,

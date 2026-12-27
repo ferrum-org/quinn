@@ -1,4 +1,5 @@
 use std::{
+    cmp::Reverse,
     collections::{VecDeque, hash_map},
     convert::TryFrom,
     mem,
@@ -9,7 +10,7 @@ use bytes::BufMut;
 use rustc_hash::FxHashMap;
 use tracing::{debug, error, trace};
 
-use super::budget::{Lender, ReceiveAccount};
+use super::budget::{Lender, ReceiveAccount, Unread, UnreadStream};
 use super::{
     PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit, StreamEvent,
     StreamHalf, ThinRetransmits, WindowTuning,
@@ -1234,6 +1235,31 @@ impl StreamsState {
             self.awaiting_room.pop();
         }
         covered
+    }
+
+    /// XRAY-PATCH 64: see [`crate::Connection::unread`].
+    pub(crate) fn unread(&self, unread_for: Duration, now: Instant) -> Unread {
+        let mut unread = Unread {
+            bytes: 0,
+            first: None,
+        };
+        for (&id, rs) in &self.recv {
+            let Some(rs) = rs.as_ref().and_then(|rs| rs.as_open_recv()) else {
+                continue;
+            };
+            let held = rs.held();
+            unread.bytes += held;
+            let Some(since) = rs.earned.unread_since().filter(|_| held > 0) else {
+                continue;
+            };
+            let stream = UnreadStream {
+                due_in: unread_for.saturating_sub(now.saturating_duration_since(since)),
+                held: Reverse(held),
+                id,
+            };
+            unread.first = Some(unread.first.map_or(stream, |first| first.min(stream)));
+        }
+        unread
     }
 
     /// XRAY-PATCH: auto-tunes `rs`'s window. quic-go's `EnsureMinimumWindowSize`

@@ -1071,10 +1071,27 @@ paid one allocation for every read of data and the empty read after it. Now none
 
 Test: `connection::assembler::test::a_read_without_a_tail_allocates_nothing`.
 
+## 64. What a connection holds unread, and who holds it
+
+`Connection::unread` (`streams/state.rs`, `streams/budget.rs`
+`Earned::unread_since`) and quinn's `Connection::stop_unread`, with a
+`receive_account` only. Nothing calls them by itself.
+
+What a browser's transport parameters promise a stream (Chrome's 6 MiB) cannot
+be taken back, so three downloads nobody reads fill the 15 MiB of their
+connection, and every other stream in it stands for as long as they do. A budget
+that gives their credit back only moves that limit. An application that cannot
+hold more (an iOS extension has 50 MB for everything) asks what is unread and, if
+that is too much, stops the stream named first: of those whose reader has taken
+nothing for the given time the one with the most unread. A reader that waits for
+data, past a lost packet too, is never one of them.
+
+Test: `tests::receive_budget::a_stream_nobody_reads_makes_room_for_the_one_read`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (407 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (418 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

@@ -15,7 +15,7 @@ use crate::{
 };
 
 mod budget;
-pub use budget::ReceiveAccount;
+pub use budget::{ReceiveAccount, Unread, UnreadStream};
 
 mod recv;
 pub use recv::{Chunks, ReadError, ReadableError};

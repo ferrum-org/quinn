@@ -1,7 +1,9 @@
+use std::cmp::Reverse;
 use std::fmt::Debug;
+use std::mem;
 use std::sync::Arc;
 
-use crate::{Duration, Instant};
+use crate::{Duration, Instant, StreamId};
 
 const START: u64 = 64 << 10;
 const WINDOW_PART: u64 = 512;
@@ -23,6 +25,28 @@ pub trait ReceiveAccount: Debug + Send + Sync {
     fn take_unread(&self, most: u64) -> u64;
     /// Gives `bytes` taken before back.
     fn give(&self, bytes: u64);
+}
+
+/// XRAY-PATCH 64: what a connection holds unread ([`Connection::unread`]).
+///
+/// [`Connection::unread`]: crate::Connection::unread
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unread {
+    /// All of it.
+    pub bytes: u64,
+    /// The stream to stop first for room.
+    pub first: Option<UnreadStream>,
+}
+
+/// XRAY-PATCH 64: a stream whose reader takes nothing. The least is the first to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UnreadStream {
+    /// How long until its reader has taken nothing for as long as was asked.
+    pub due_in: Duration,
+    /// Its unread bytes.
+    pub held: Reverse<u64>,
+    /// The stream.
+    pub id: StreamId,
 }
 
 /// The account of a connection and what each of its streams has without it.
@@ -58,6 +82,7 @@ pub(super) struct Earned {
     is_dry: bool,
     dry_since: Option<Instant>,
     waited: Duration,
+    unread_since: Option<Instant>,
 }
 
 impl Earned {
@@ -88,7 +113,9 @@ impl Earned {
 
     /// The socket gave the stream's next data at `at`.
     pub(super) fn arrived(&mut self, at: Option<Instant>) {
-        self.is_dry = false;
+        if mem::take(&mut self.is_dry) || self.unread_since.is_none() {
+            self.unread_since = at;
+        }
         if let (Some(dry_since), Some(at)) = (self.dry_since.take(), at) {
             self.waited += at.saturating_duration_since(dry_since);
         }
@@ -96,6 +123,12 @@ impl Earned {
 
     pub(super) fn is_dry(&self) -> bool {
         self.is_dry
+    }
+
+    /// XRAY-PATCH 64: since when the reader has left what there was, `None`
+    /// while it waits for more.
+    pub(super) fn unread_since(&self) -> Option<Instant> {
+        self.unread_since.filter(|_| !self.is_dry)
     }
 
     pub(super) fn grow_past_gap(&mut self, window: u64) {
@@ -107,6 +140,9 @@ impl Earned {
     pub(super) fn read(&mut self, read: u64, first: u64, window: u64, rtt: Duration) {
         let now = Instant::now();
         let took = now.saturating_duration_since(*self.since.get_or_insert(now));
+        if read > 0 {
+            self.unread_since = Some(now);
+        }
         self.first = first;
         self.window = self.window.max(first);
         self.read += read;

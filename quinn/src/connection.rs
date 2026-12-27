@@ -29,7 +29,7 @@ use crate::{
 };
 use proto::{
     ConnectionError, ConnectionHandle, ConnectionStats, Dir, EndpointEvent, Side, StreamEvent,
-    StreamId, congestion::Controller,
+    StreamId, Unread, UnreadStream, congestion::Controller,
 };
 
 /// In-progress connection attempt future
@@ -673,6 +673,22 @@ impl Connection {
         let mut conn = self.0.state.lock("set_receive_window");
         conn.inner.set_receive_window(receive_window);
         conn.wake();
+    }
+
+    /// XRAY-PATCH 64: see [`proto::Connection::unread()`]
+    pub fn unread(&self, unread_for: Duration) -> Unread {
+        let conn = self.0.state.lock("unread");
+        conn.inner.unread(unread_for, Instant::now())
+    }
+
+    /// XRAY-PATCH 64: [`RecvStream::stop`] for one who does not have the stream; its
+    /// reader is told it is closed.
+    pub fn stop_unread(&self, stream: UnreadStream, error_code: VarInt) {
+        let mut conn = self.0.state.lock("stop_unread");
+        if conn.inner.recv_stream(stream.id).stop(error_code).is_ok() {
+            wake_stream(stream.id, &mut conn.blocked_readers);
+            conn.wake();
+        }
     }
 
     /// Modify the number of remotely initiated bidirectional streams that may be concurrently open
