@@ -980,6 +980,15 @@ HTTP/3 connections take from the one its HTTP/2 connections do.
   one that is read less than that, and it would wait for ever.
 - A stream is charged its growth or its unread bytes, whichever is more. All of
   it goes back when the stream is read, stopped, reset or dropped.
+- What came past a lost piece of a stream stays counted until the piece comes. A
+  peer that never sends it again held its part of the budget for as long as the
+  connection lived, so the application may ask which streams wait
+  (`Connection::held_past_gaps`): those whose next byte is missing and that were
+  last read, or began to hold data, that long ago, with what the account answers
+  for of each. A stream with data nobody reads is not among them. quinn's
+  `Connection::give_up` ends one from outside: STOP_SENDING, RESET_STREAM and
+  both halves find themselves closed. No window depends on this. Test:
+  `a_stream_is_told_past_a_gap_only_while_its_next_byte_is_missing`.
 - An ordered read after an unordered one fails and leaves the stream. It took the
   stream away before, and what it held was never given back.
 - Not bounded by the budget: what the transport parameters promise. A client may

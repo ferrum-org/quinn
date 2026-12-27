@@ -540,6 +540,15 @@ impl Connection {
         }
     }
 
+    /// The bidirectional streams whose next byte has not come for `at_least`,
+    /// and what of [`TransportConfig::receive_account`] each holds past it.
+    pub fn held_past_gaps(&self, at_least: Duration) -> Vec<(StreamId, u64)> {
+        let then = Instant::now().checked_sub(at_least);
+        then.map_or_else(Vec::new, |then| {
+            self.streams.held_past_gaps_since(then).collect()
+        })
+    }
+
     /// Provide control over streams
     #[must_use]
     pub fn send_stream(&mut self, id: StreamId) -> SendStream<'_> {

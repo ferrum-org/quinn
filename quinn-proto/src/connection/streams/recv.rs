@@ -166,8 +166,11 @@ impl Recv {
 
     /// XRAY-PATCH 47: the unread bytes the connection's window still answers for
     /// drop by the returned number once the account does.
-    pub(super) fn hold(&mut self, lender: &Lender, new_bytes: u64) -> u64 {
+    pub(super) fn hold(&mut self, lender: &Lender, new_bytes: u64, at: Option<Instant>) -> u64 {
         let held = self.held();
+        if new_bytes > 0 && held == new_bytes {
+            self.earned.holds_from(at);
+        }
         let covered = self.loan.covered(held - new_bytes);
         self.loan.hold(lender, held);
         if !self.final_offset_unknown() {
@@ -240,6 +243,11 @@ impl Recv {
     pub(super) fn announced_max(&self, stream_receive_window: u64) -> u64 {
         (self.assembler.bytes_read() + self.window(stream_receive_window))
             .max(self.sent_max_stream_data)
+    }
+
+    pub(super) fn held_past_gap_since(&self, then: Instant) -> Option<u64> {
+        let waits = self.earned.has_not_moved_since(then) && !self.assembler.has_next();
+        Some(self.covered()).filter(|&held| waits && held > 0)
     }
 
     fn held(&self) -> u64 {

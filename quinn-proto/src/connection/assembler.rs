@@ -86,6 +86,12 @@ impl Assembler {
         Ok(())
     }
 
+    pub(super) fn has_next(&self) -> bool {
+        let tail = (!self.tail.bytes.is_empty()).then_some(self.tail.offset);
+        let first = self.data.peek().map(|chunk| chunk.offset);
+        (first.into_iter().chain(tail)).any(|offset| offset <= self.bytes_read)
+    }
+
     /// Get the the next chunk
     pub(super) fn read(&mut self, max_length: usize, ordered: bool) -> Option<Chunk> {
         self.push_tail();

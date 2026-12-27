@@ -55,6 +55,7 @@ pub(super) struct Earned {
     window: u64,
     read: u64,
     since: Option<Instant>,
+    moved: Option<Instant>,
     is_dry: bool,
     dry_since: Option<Instant>,
     waited: Duration,
@@ -94,6 +95,14 @@ impl Earned {
         }
     }
 
+    pub(super) fn holds_from(&mut self, at: Option<Instant>) {
+        self.moved = at;
+    }
+
+    pub(super) fn has_not_moved_since(&self, then: Instant) -> bool {
+        self.moved.is_some_and(|moved| moved <= then)
+    }
+
     pub(super) fn is_dry(&self) -> bool {
         self.is_dry
     }
@@ -107,6 +116,9 @@ impl Earned {
     pub(super) fn read(&mut self, read: u64, first: u64, window: u64, rtt: Duration) {
         let now = Instant::now();
         let took = now.saturating_duration_since(*self.since.get_or_insert(now));
+        if read > 0 {
+            self.moved = Some(now);
+        }
         self.first = first;
         self.window = self.window.max(first);
         self.read += read;

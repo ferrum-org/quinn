@@ -375,7 +375,7 @@ impl StreamsState {
                 if is_next {
                     rs.earned.arrived(self.received_at);
                 }
-                let covered = rs.hold(lender, new_bytes);
+                let covered = rs.hold(lender, new_bytes, self.received_at);
                 if rs.is_short() && !mem::replace(&mut rs.awaits_room, true) {
                     self.awaiting_room.push(id);
                 }
@@ -1225,7 +1225,7 @@ impl StreamsState {
         while let Some(id) = self.awaiting_room.last() {
             let waiting = self.recv.get_mut(id).and_then(|rs| rs.as_mut());
             if let Some(rs) = waiting.and_then(|rs| rs.as_open_recv_mut()) {
-                covered += rs.hold(lender, 0);
+                covered += rs.hold(lender, 0, None);
                 if rs.is_short() {
                     break;
                 }
@@ -1234,6 +1234,18 @@ impl StreamsState {
             self.awaiting_room.pop();
         }
         covered
+    }
+
+    pub(crate) fn held_past_gaps_since(
+        &self,
+        then: Instant,
+    ) -> impl Iterator<Item = (StreamId, u64)> + '_ {
+        (self.recv.iter())
+            .filter(|(id, _)| id.dir() == Dir::Bi)
+            .filter_map(move |(&id, rs)| {
+                let rs = rs.as_ref()?.as_open_recv()?;
+                Some((id, rs.held_past_gap_since(then)?))
+            })
     }
 
     /// XRAY-PATCH: auto-tunes `rs`'s window. quic-go's `EnsureMinimumWindowSize`

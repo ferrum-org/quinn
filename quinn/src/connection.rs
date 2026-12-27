@@ -716,6 +716,23 @@ impl Connection {
         conn.wake();
     }
 
+    /// See [`proto::Connection::held_past_gaps()`]
+    pub fn held_past_gaps(&self, at_least: Duration) -> Vec<(StreamId, u64)> {
+        let conn = self.0.state.lock("held_past_gaps");
+        conn.inner.held_past_gaps(at_least)
+    }
+
+    /// Stops reading the bidirectional stream `id` with `stop` and resets its answer
+    /// with `reset`: whoever holds its halves finds them closed.
+    pub fn give_up(&self, id: StreamId, stop: VarInt, reset: VarInt) {
+        let mut conn = self.0.state.lock("give_up");
+        let _ = conn.inner.recv_stream(id).stop(stop);
+        let _ = conn.inner.send_stream(id).reset(reset);
+        wake_stream(id, &mut conn.blocked_readers);
+        wake_stream(id, &mut conn.blocked_writers);
+        conn.wake();
+    }
+
     /// Modify the number of remotely initiated bidirectional streams that may be concurrently open
     ///
     /// No streams may be opened by the peer unless fewer than `count` are already open. Large

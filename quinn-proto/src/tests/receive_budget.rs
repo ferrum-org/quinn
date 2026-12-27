@@ -400,3 +400,37 @@ fn a_stream_opened_beside_one_that_grew_past_a_lost_packet_inherits_its_window()
     let beside = open(&mut pair);
     assert_eq!(write(&mut pair, client, beside, 4 << 20), 6 * FIRST);
 }
+
+#[test]
+fn a_stream_is_told_past_a_gap_only_while_its_next_byte_is_missing() {
+    let _guard = subscribe();
+    const FIRST: usize = 64 << 10;
+    let stands = Duration::from_millis(200);
+    let (mut pair, client, server) = raised_pair(Duration::ZERO);
+    let gaps = |pair: &mut Pair| pair.server_conn_mut(server).held_past_gaps(stands);
+    let wait = |pair: &mut Pair| {
+        std::thread::sleep(2 * stands);
+        pair.time = Instant::now();
+    };
+    let [unread, lossy] = [0; 2].map(|_| pair.client_streams(client).open(Dir::Bi).unwrap());
+    for s in [unread, lossy] {
+        for part in [FIRST, 2 << 10] {
+            write(&mut pair, client, s, part);
+            read(&mut pair, server, s, usize::MAX);
+        }
+    }
+    assert!(write(&mut pair, client, unread, 2 * FIRST) > FIRST);
+    wait(&mut pair);
+    let data = vec![7; 100 << 10];
+    assert_eq!(pair.client_send(client, lossy).write(&data), Ok(data.len()));
+    pair.drive_client();
+    let lost = pair.server.inbound.pop_front().unwrap();
+    pair.drive_server();
+    assert_eq!(gaps(&mut pair), [], "the gap has just opened");
+    wait(&mut pair);
+    assert_eq!(gaps(&mut pair), [(lossy, (data.len() - FIRST) as u64)]);
+    pair.server.inbound.push_front(lost);
+    pair.drive_server();
+    assert_eq!(gaps(&mut pair), [], "nothing is missing");
+    assert_eq!(read(&mut pair, server, lossy, usize::MAX), data.len());
+}
