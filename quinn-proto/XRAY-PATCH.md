@@ -1370,12 +1370,13 @@ all with a `receive_account` only. Nothing calls them by itself.
 
 What a browser's transport parameters promise a stream (Chrome's 6 MiB) cannot
 be taken back. An application that cannot hold that for all its streams (an iOS
-extension has 50 MB for everything) needs two things:
+extension has 50 MB for everything) needs three things:
 
 - Not to promise it again. If `ReceiveAccount::promise` answers, a stream's window
   past the first one follows its reader: it asks for what the reader took in a
   second, twice, no more than the first, and gets what the account says. The
   account knows what all streams were promised that way, so it can part its room.
+- To see that the connection is out of credit: `credit_left`.
 - To choose what to stop when that is not enough. `unread` tells what each stream
   holds, how long its reader has taken nothing and how much it takes a second. A
   reader that waits for data, past a lost packet too, is not listed.

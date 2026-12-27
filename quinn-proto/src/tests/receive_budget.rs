@@ -436,6 +436,8 @@ fn what_is_unread_is_told_by_stream_and_the_window_follows_the_reader() {
     let (bytes, mut streams) = pair.server_conn_mut(server).unread(now);
     streams.sort_by_key(|stream| stream.per_second);
     assert_eq!(bytes as usize, FIRST + 4 * PART);
+    let left = pair.server_conn_mut(server).credit_left();
+    assert_eq!(left, (1 << 20) - bytes);
     let told = streams
         .iter()
         .map(|stream| (stream.id, stream.held as usize));

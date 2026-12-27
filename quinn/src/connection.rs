@@ -716,6 +716,12 @@ impl Connection {
         conn.wake();
     }
 
+    /// XRAY-PATCH 64: see [`proto::Connection::credit_left()`]
+    pub fn credit_left(&self) -> u64 {
+        let conn = self.0.state.lock("credit_left");
+        conn.inner.credit_left()
+    }
+
     /// XRAY-PATCH 64: see [`proto::Connection::unread()`]
     pub fn unread(&self) -> (u64, Vec<UnreadStream>) {
         let conn = self.0.state.lock("unread");

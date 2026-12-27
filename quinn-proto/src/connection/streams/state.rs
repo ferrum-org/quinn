@@ -1240,6 +1240,11 @@ impl StreamsState {
         covered
     }
 
+    /// XRAY-PATCH 64: see [`crate::Connection::credit_left`].
+    pub(crate) fn credit_left(&self) -> u64 {
+        self.local_max_data.saturating_sub(self.data_recvd)
+    }
+
     /// XRAY-PATCH 64: see [`crate::Connection::unread`].
     pub(crate) fn unread(&self, now: Instant) -> (u64, Vec<UnreadStream>) {
         let mut bytes = 0;

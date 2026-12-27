@@ -1766,6 +1766,11 @@ impl Connection {
         }
     }
 
+    /// XRAY-PATCH 64: how much more the peer may send on all streams together.
+    pub fn credit_left(&self) -> u64 {
+        self.streams.credit_left()
+    }
+
     /// XRAY-PATCH 64: how much the connection holds unread, and the streams whose
     /// readers leave some. With a [`TransportConfig::receive_account`] only.
     pub fn unread(&self, now: Instant) -> (u64, Vec<UnreadStream>) {
