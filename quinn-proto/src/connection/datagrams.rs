@@ -261,6 +261,10 @@ fn queued_size(data: &Bytes) -> usize {
     data.len() + size_of::<Datagram>()
 }
 
+fn is_past(since: Option<Instant>, limit: Duration, now: Instant) -> bool {
+    since.is_some_and(|since| now.saturating_duration_since(since) > limit)
+}
+
 struct Queued {
     data: Bytes,
     starts_message: bool,
@@ -293,16 +297,10 @@ impl Flow {
     }
 
     fn drop_late(&mut self, now: Instant) {
-        let longer = |since: Option<Instant>, than| {
-            since.is_some_and(|since| now.saturating_duration_since(since) > than)
-        };
-        if !longer(self.waits_since, STANDING) {
-            return;
-        }
         while self
             .queue
             .front()
-            .is_some_and(|x| x.starts_message && longer(x.queued_at, LATE))
+            .is_some_and(|x| x.starts_message && is_past(x.queued_at, LATE, now))
             && self.queue.iter().skip(1).any(|x| x.starts_message)
         {
             self.drop_message();
@@ -434,7 +432,9 @@ impl FairQueue {
     }
 
     fn drop_late(&mut self, now: Instant) {
-        self.change(self.first.id, |flow| flow.drop_late(now));
+        if is_past(self.first.waits_since, STANDING, now) {
+            self.change(self.first.id, |flow| flow.drop_late(now));
+        }
     }
 
     fn pop(&mut self) -> Option<Bytes> {

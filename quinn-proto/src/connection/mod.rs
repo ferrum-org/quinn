@@ -4018,7 +4018,10 @@ impl Connection {
 
         // DATAGRAM
         let mut sent_datagrams = false;
-        while buf.len() + Datagram::SIZE_BOUND < max_size && space_id == SpaceId::Data {
+        while !self.datagrams.outgoing.is_empty()
+            && buf.len() + Datagram::SIZE_BOUND < max_size
+            && space_id == SpaceId::Data
+        {
             match self.datagrams.write(now, buf, max_size) {
                 true => {
                     sent_datagrams = true;
