@@ -23,6 +23,15 @@ pub trait ReceiveAccount: Debug + Send + Sync {
     fn take_unread(&self, most: u64) -> u64;
     /// Gives `bytes` taken before back.
     fn give(&self, bytes: u64);
+    /// The memory of the unread data changed by `by`, whether taken before or promised
+    /// by the transport parameters. Called with the connection locked.
+    fn holds(&self, by: i64) {
+        let _ = by;
+    }
+    /// Whether data nobody can read yet is to be left to the peer for now.
+    fn is_overfull(&self) -> bool {
+        false
+    }
 }
 
 /// The account of a connection and what each of its streams has without it.
@@ -40,6 +49,10 @@ impl Lender {
         }
     }
 
+    pub(super) fn is_overfull(&self) -> bool {
+        self.account.is_overfull()
+    }
+
     pub(super) fn set_receive_window(&mut self, receive_window: u64) {
         self.start = Self::start(receive_window);
     }
@@ -49,13 +62,20 @@ impl Lender {
     }
 }
 
+/// What had come of a stream when its reader found a piece missing.
+#[derive(Debug, Clone, Copy)]
+struct Gap {
+    end: u64,
+    at: Instant,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Earned {
     first: u64,
     window: u64,
     read: u64,
     since: Option<Instant>,
-    moved: Option<Instant>,
+    gap: Option<Gap>,
     is_dry: bool,
     dry_since: Option<Instant>,
     waited: Duration,
@@ -95,12 +115,18 @@ impl Earned {
         }
     }
 
-    pub(super) fn holds_from(&mut self, at: Option<Instant>) {
-        self.moved = at;
+    /// The reader waits at `read` for a piece, the data past it ends at `end`. Its age
+    /// goes on until all that had come by then is read: a peer that sends a few bytes
+    /// of it now and then gains nothing.
+    pub(super) fn misses_a_piece(&mut self, read: u64, end: u64, at: Option<Instant>) {
+        if self.gap.is_none_or(|gap| gap.end <= read) {
+            let at = at.unwrap_or_else(Instant::now);
+            self.gap = (end > read).then_some(Gap { end, at });
+        }
     }
 
-    pub(super) fn has_not_moved_since(&self, then: Instant) -> bool {
-        self.moved.is_some_and(|moved| moved <= then)
+    pub(super) fn misses_a_piece_since(&self, read: u64, then: Instant) -> bool {
+        self.gap.is_some_and(|gap| gap.end > read && gap.at <= then)
     }
 
     pub(super) fn is_dry(&self) -> bool {
@@ -116,9 +142,6 @@ impl Earned {
     pub(super) fn read(&mut self, read: u64, first: u64, window: u64, rtt: Duration) {
         let now = Instant::now();
         let took = now.saturating_duration_since(*self.since.get_or_insert(now));
-        if read > 0 {
-            self.moved = Some(now);
-        }
         self.first = first;
         self.window = self.window.max(first);
         self.read += read;
@@ -139,6 +162,21 @@ impl Earned {
     }
 }
 
+#[derive(Debug)]
+struct Memory {
+    account: Arc<dyn ReceiveAccount>,
+    bytes: u64,
+}
+
+impl Memory {
+    fn change(&mut self, bytes: u64) {
+        if bytes != self.bytes {
+            self.account.holds(bytes as i64 - self.bytes as i64);
+            self.bytes = bytes;
+        }
+    }
+}
+
 /// What a stream has of its connection's account: the growth of its window past
 /// the start, or its unread bytes past it, whichever is more.
 #[derive(Debug, Default)]
@@ -146,6 +184,7 @@ pub(super) struct Loan {
     lender: Option<Lender>,
     counted: u64,
     growth: u64,
+    memory: Option<Memory>,
 }
 
 impl Loan {
@@ -159,6 +198,12 @@ impl Loan {
     /// The part of `held` unread bytes the account answers for.
     pub(super) fn covered(&self, held: u64) -> u64 {
         self.counted.min(self.past_start(held))
+    }
+
+    /// What the end of the stream gives back.
+    pub(super) fn taken(&self) -> u64 {
+        let memory = self.memory.as_ref().map_or(0, |memory| memory.bytes);
+        self.counted.max(memory)
     }
 
     pub(super) fn hold(&mut self, lender: &Lender, held: u64) {
@@ -193,6 +238,15 @@ impl Loan {
         }
     }
 
+    /// The stream holds `bytes` of memory.
+    pub(super) fn weigh(&mut self, lender: &Lender, bytes: u64) {
+        let memory = self.memory.get_or_insert_with(|| Memory {
+            account: lender.account.clone(),
+            bytes: 0,
+        });
+        memory.change(bytes);
+    }
+
     pub(super) fn settle(&mut self, held: u64) {
         let counted = self.counted.min(self.growth.max(self.past_start(held)));
         if let Some(lender) = self.lender.as_ref().filter(|_| counted < self.counted) {
@@ -207,6 +261,13 @@ impl Loan {
         self.settle(held);
     }
 
+    pub(super) fn release(&mut self) {
+        self.close(0);
+        if let Some(memory) = &mut self.memory {
+            memory.change(0);
+        }
+    }
+
     fn past_start(&self, held: u64) -> u64 {
         match &self.lender {
             Some(lender) => held.saturating_sub(lender.start),
@@ -217,6 +278,6 @@ impl Loan {
 
 impl Drop for Loan {
     fn drop(&mut self) {
-        self.close(0);
+        self.release();
     }
 }

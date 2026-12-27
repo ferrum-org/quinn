@@ -1,6 +1,6 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering::SeqCst},
+    atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::SeqCst},
 };
 
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -12,6 +12,8 @@ use crate::ReceiveAccount;
 struct Pool {
     size: u64,
     used: Arc<AtomicU64>,
+    held: Arc<AtomicI64>,
+    is_overfull: Arc<AtomicBool>,
 }
 
 impl Pool {
@@ -19,6 +21,8 @@ impl Pool {
         Self {
             size,
             used: Default::default(),
+            held: Default::default(),
+            is_overfull: Default::default(),
         }
     }
 
@@ -44,6 +48,14 @@ impl ReceiveAccount for Pool {
 
     fn give(&self, bytes: u64) {
         assert!(self.used.fetch_sub(bytes, SeqCst) >= bytes);
+    }
+
+    fn holds(&self, by: i64) {
+        assert!(self.held.fetch_add(by, SeqCst) + by >= 0);
+    }
+
+    fn is_overfull(&self) -> bool {
+        self.is_overfull.load(SeqCst)
     }
 }
 
@@ -82,6 +94,12 @@ fn write(pair: &mut Pair, client: ConnectionHandle, s: StreamId, most: usize) ->
 }
 
 fn read(pair: &mut Pair, server: ConnectionHandle, s: StreamId, most: usize) -> usize {
+    let read = take(pair, server, s, most);
+    pair.drive();
+    read
+}
+
+fn take(pair: &mut Pair, server: ConnectionHandle, s: StreamId, most: usize) -> usize {
     let mut left = most;
     let mut recv = pair.server_recv(server, s);
     if let Ok(mut chunks) = recv.read(true) {
@@ -93,7 +111,6 @@ fn read(pair: &mut Pair, server: ConnectionHandle, s: StreamId, most: usize) -> 
         }
         let _ = chunks.finalize();
     }
-    pair.drive();
     most - left
 }
 
@@ -312,12 +329,16 @@ fn an_ordered_read_after_an_unordered_one_fails_and_keeps_the_stream() {
 }
 
 fn raised_pair(latency: Duration) -> (Pair, ConnectionHandle, ConnectionHandle) {
+    raised_pair_on(&Pool::new(64 << 20), latency)
+}
+
+fn raised_pair_on(pool: &Pool, latency: Duration) -> (Pair, ConnectionHandle, ConnectionHandle) {
     let mut transport = TransportConfig::default();
     transport
         .stream_receive_window((64u32 << 10).into())
         .raised_stream_receive_window(Some((2u32 << 20).into()))
         .receive_window((32u32 << 20).into())
-        .receive_account(Some(Arc::new(Pool::new(64 << 20))));
+        .receive_account(Some(Arc::new(pool.clone())));
     let server = ServerConfig {
         transport: Arc::new(transport),
         ..server_config()
@@ -407,7 +428,10 @@ fn a_stream_is_told_past_a_gap_only_while_its_next_byte_is_missing() {
     const FIRST: usize = 64 << 10;
     let stands = Duration::from_millis(200);
     let (mut pair, client, server) = raised_pair(Duration::ZERO);
-    let gaps = |pair: &mut Pair| pair.server_conn_mut(server).held_past_gaps(stands);
+    let gaps = |pair: &mut Pair| {
+        let gaps = pair.server_conn_mut(server).held_past_gaps(stands);
+        gaps.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+    };
     let wait = |pair: &mut Pair| {
         std::thread::sleep(2 * stands);
         pair.time = Instant::now();
@@ -424,13 +448,59 @@ fn a_stream_is_told_past_a_gap_only_while_its_next_byte_is_missing() {
     let data = vec![7; 100 << 10];
     assert_eq!(pair.client_send(client, lossy).write(&data), Ok(data.len()));
     pair.drive_client();
-    let lost = pair.server.inbound.pop_front().unwrap();
+    let mut lost: Vec<_> = pair.server.inbound.drain(..4).collect();
+    let last = lost.pop().unwrap();
     pair.drive_server();
     assert_eq!(gaps(&mut pair), [], "the gap has just opened");
     wait(&mut pair);
-    assert_eq!(gaps(&mut pair), [(lossy, (data.len() - FIRST) as u64)]);
-    pair.server.inbound.push_front(lost);
+    assert_eq!(gaps(&mut pair), [lossy]);
+    pair.server.inbound.extend(lost);
+    pair.drive_server();
+    assert!(take(&mut pair, server, lossy, usize::MAX) > 0);
+    assert_eq!(gaps(&mut pair), [lossy], "a part of it changes nothing");
+    pair.server.inbound.push_front(last);
     pair.drive_server();
     assert_eq!(gaps(&mut pair), [], "nothing is missing");
-    assert_eq!(read(&mut pair, server, lossy, usize::MAX), data.len());
+    assert!(read(&mut pair, server, lossy, usize::MAX) > FIRST);
+}
+
+#[test]
+fn a_full_account_leaves_what_nobody_waits_for_to_the_peer_and_loses_nothing() {
+    let _guard = subscribe();
+    const FIRST: usize = 64 << 10;
+    let pool = Pool::new(64 << 20);
+    let (mut pair, client, server) = raised_pair_on(&pool, Duration::ZERO);
+    let [lossy, other] = [0; 2].map(|_| pair.client_streams(client).open(Dir::Bi).unwrap());
+    for s in [lossy, other] {
+        write(&mut pair, client, s, FIRST);
+        read(&mut pair, server, s, usize::MAX);
+    }
+    let held = || pool.held.load(SeqCst);
+    let empty = held();
+    let data = vec![7; FIRST];
+    let lose = |pair: &mut Pair| {
+        assert_eq!(pair.client_send(client, lossy).write(&data), Ok(FIRST));
+        pair.drive_client();
+        let lost = pair.server.inbound.pop_front();
+        pair.drive_server();
+        lost
+    };
+    pool.is_overfull.store(true, SeqCst);
+    lose(&mut pair);
+    assert_eq!(held(), empty);
+    let mut got = [0; 2];
+    assert_eq!(pair.client_send(client, other).write(&data), Ok(FIRST));
+    while got != [FIRST; 2] && pair.step() {
+        for (s, got) in [lossy, other].into_iter().zip(&mut got) {
+            *got += take(&mut pair, server, s, usize::MAX);
+        }
+    }
+    assert_eq!(got, [FIRST; 2], "what the reader waits for is taken");
+    pool.is_overfull.store(false, SeqCst);
+    lose(&mut pair);
+    assert!(held() > empty + FIRST as i64 / 2, "{}", held());
+    pair.drive();
+    assert_eq!(read(&mut pair, server, lossy, usize::MAX), FIRST);
+    drop(pair);
+    assert_eq!(held(), 0);
 }

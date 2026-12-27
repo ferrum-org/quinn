@@ -1236,6 +1236,18 @@ impl StreamsState {
         covered
     }
 
+    /// XRAY-PATCH 47: whether the memory of the application has no room for `frame`,
+    /// which would only be held.
+    pub(crate) fn has_no_room_for(&self, frame: &frame::Stream) -> bool {
+        let is_overfull = self.lender.as_ref().is_some_and(Lender::is_overfull);
+        is_overfull
+            && match self.recv.get(&frame.id) {
+                Some(Some(rs)) => rs.as_open_recv().is_some_and(|rs| !rs.is_wanted(frame)),
+                Some(None) => frame.offset > 0,
+                None => false,
+            }
+    }
+
     pub(crate) fn held_past_gaps_since(
         &self,
         then: Instant,

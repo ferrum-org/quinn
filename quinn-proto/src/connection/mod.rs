@@ -3343,6 +3343,7 @@ impl Connection {
         let mut close = None;
         let payload_len = payload.len();
         let mut ack_eliciting = false;
+        let mut is_lost = false;
         let mut challenged = false;
         self.streams.received_at = Some(now); // XRAY-PATCH 47
         if self.over_new_path {
@@ -3411,6 +3412,8 @@ impl Connection {
                 Frame::Crypto(frame) => {
                     self.read_crypto(SpaceId::Data, &frame, payload_len)?;
                 }
+                // XRAY-PATCH 47
+                Frame::Stream(frame) if self.streams.has_no_room_for(&frame) => is_lost = true,
                 Frame::Stream(frame) => {
                     if self.streams.received(frame, payload_len)?.should_transmit() {
                         self.spaces[SpaceId::Data].pending.max_data = true;
@@ -3668,6 +3671,10 @@ impl Connection {
             self.timers
                 .set(Timer::MaxAckDelay, now + self.ack_frequency.max_ack_delay);
             self.next_bundled_ack_time = Some(now);
+        }
+
+        if is_lost {
+            space.pending_acks.leave_unacknowledged(number);
         }
 
         // Issue stream ID credit due to ACKs of outgoing finish/resets and incoming finish/resets
