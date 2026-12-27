@@ -250,7 +250,7 @@ impl DatagramBuffer {
 }
 
 const TURN: usize = 1200;
-const LITTLE: usize = 8 * 1024;
+const LITTLE: usize = 11 * 1024;
 const LATELY: Duration = Duration::from_millis(500);
 const KEY_FRAME: Duration = Duration::from_millis(100);
 const KEPT_CAPACITY: usize = 64;
@@ -329,6 +329,10 @@ impl Message {
 
     fn is_larger_than(&self, max: usize) -> bool {
         self.first.len() > max || self.rest.iter().any(|x| x.len() > max)
+    }
+
+    fn payload(&self) -> usize {
+        self.first.len() + self.rest.iter().map(Bytes::len).sum::<usize>()
     }
 
     fn leaves_flow(&self) {
@@ -433,7 +437,7 @@ impl DatagramQueue {
     ) {
         let size = message.size();
         let was_ahead = !flow.waits_with_others;
-        let is_ahead = flow.goes_ahead(now, size);
+        let is_ahead = flow.goes_ahead(now, message.payload());
         let held = flow.held.clone();
         let is_own = |x: &Message| {
             let of = x.held_by_flow.as_ref();
@@ -607,13 +611,15 @@ mod tests {
     #[test]
     fn a_call_goes_ahead_however_long_it_lasts() {
         let start = Instant::now();
-        let mut queue = DatagramQueue::default();
-        let mut call = Sender::new(1, start);
-        for n in 0..500 {
-            let now = start + n * Duration::from_millis(20);
-            call.send(&mut queue, now, &[200]);
-            assert_eq!(queue.others.used, 0, "after {:?}", now - start);
-            queue.pop();
+        for (size, a_second) in [(200, 50), (350, 50), (190, 100)] {
+            let mut queue = DatagramQueue::default();
+            let mut call = Sender::new(1, start);
+            for n in 0..10 * a_second {
+                let now = start + n * Duration::from_secs(1) / a_second;
+                call.send(&mut queue, now, &[size]);
+                assert_eq!(queue.others.used, 0, "{size} after {:?}", now - start);
+                queue.pop();
+            }
         }
     }
 
