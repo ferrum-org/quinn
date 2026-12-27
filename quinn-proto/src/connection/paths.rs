@@ -52,6 +52,8 @@ pub(super) struct PathData {
     pub(super) told_early: BTreeMap<u64, ToldEarly>,
     /// XRAY-PATCH 53: the last packet that brought such an ACK
     pub(super) last_early_ack: u64,
+    /// XRAY-PATCH 55: the congestion window as of the last ACK or loss
+    window_in_packets: u64,
     /// Number of the first packet sent on this path
     ///
     /// Used to determine whether a packet was sent on an earlier path. Insufficient to determine if
@@ -79,6 +81,7 @@ impl PathData {
             .congestion_controller_factory
             .clone()
             .build(now, config.get_initial_mtu());
+        let window_in_packets = congestion.window() / u64::from(config.get_initial_mtu());
         Self {
             remote,
             rtt: RttEstimator::new(config.initial_rtt),
@@ -116,6 +119,7 @@ impl PathData {
             reordering: Reordering::default(),
             told_early: BTreeMap::new(),
             last_early_ack: 0,
+            window_in_packets,
             first_packet: None,
             #[cfg(feature = "qlog")]
             recovery_metrics: RecoveryMetrics::default(),
@@ -131,6 +135,7 @@ impl PathData {
     ) -> Self {
         let congestion = prev.congestion.clone_box();
         let smoothed_rtt = prev.rtt.get();
+        let window_in_packets = congestion.window() / u64::from(prev.current_mtu());
         Self {
             remote,
             rtt: prev.rtt,
@@ -149,6 +154,7 @@ impl PathData {
             reordering: prev.reordering,
             told_early: BTreeMap::new(),
             last_early_ack: 0,
+            window_in_packets,
             first_packet: None,
             #[cfg(feature = "qlog")]
             recovery_metrics: prev.recovery_metrics.clone(),
@@ -168,6 +174,7 @@ impl PathData {
             .clone()
             .build(now, config.get_initial_mtu());
         self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
+        self.update_window_in_packets();
         self.pacing = Pacer::new(
             self.rtt.get(),
             self.congestion.initial_window(),
@@ -233,15 +240,18 @@ impl PathData {
         space: &PacketSpace,
         like_chrome: bool,
     ) -> PacketNumber {
-        let next_acked = space.largest_acked_packet.map_or(0, |largest| largest + 1);
-        let awaited = space
-            .oldest_unanswered()
-            .map_or(next_acked, |oldest| oldest.min(next_acked));
-        if like_chrome {
-            let window = self.congestion.window() / u64::from(self.current_mtu());
-            return PacketNumber::like_chrome(n, n.saturating_sub(awaited).max(window));
+        match like_chrome {
+            true => {
+                let unanswered = n.saturating_sub(space.awaited);
+                PacketNumber::like_chrome(n, unanswered.max(self.window_in_packets))
+            }
+            false => PacketNumber::new(n, space.awaited.saturating_sub(1)),
         }
-        PacketNumber::new(n, awaited.saturating_sub(1))
+    }
+
+    /// XRAY-PATCH 55: to call once an ACK or a loss is dealt with
+    pub(super) fn update_window_in_packets(&mut self) {
+        self.window_in_packets = self.congestion.window() / u64::from(self.current_mtu());
     }
 
     /// XRAY-PATCH §14: the estimate for a controller, `None` before a sample

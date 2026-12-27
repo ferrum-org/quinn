@@ -1962,6 +1962,7 @@ impl Connection {
             }
         }
 
+        self.update_packet_numbers(space);
         self.set_loss_detection_timer(now);
         Ok(())
     }
@@ -2041,6 +2042,7 @@ impl Connection {
         if let Some((_, pn_space)) = self.loss_time_and_space() {
             // Time threshold loss Detection
             self.detect_lost_packets(now, pn_space, false);
+            self.update_packet_numbers(pn_space);
             self.set_loss_detection_timer(now);
             return;
         }
@@ -2118,7 +2120,7 @@ impl Connection {
         let mut rtt = self.path.rtt.conservative();
         // XRAY-PATCH 52: a path that reorders is given the time its late packets take
         let mut overtaken_by = Duration::ZERO;
-        if pn_space == SpaceId::Data {
+        if pn_space == SpaceId::Data && self.path.reordering.is_seen() {
             let late = self.path.reordering.most();
             rtt = rtt.max(late.took.min(3 * rtt));
             overtaken_by = late.overtaken_by.mul_f32(self.config.time_threshold);
@@ -4446,6 +4448,15 @@ impl Connection {
 
         // 1 byte for flags
         1 + self.rem_cids.active().len() + pn_len + self.tag_len_1rtt()
+    }
+
+    /// XRAY-PATCH 55: what the length of the next packet numbers depends on changes with an ACK or a
+    /// loss only
+    fn update_packet_numbers(&mut self, space: SpaceId) {
+        self.spaces[space].update_awaited();
+        if self.is_like_chrome() {
+            self.path.update_window_in_packets();
+        }
     }
 
     fn is_like_chrome(&self) -> bool {

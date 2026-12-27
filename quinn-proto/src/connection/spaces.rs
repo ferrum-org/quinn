@@ -32,6 +32,9 @@ pub(super) struct PacketSpace {
     /// The largest packet number the remote peer acknowledged in an ACK frame.
     pub(super) largest_acked_packet: Option<u64>,
     pub(super) largest_acked_packet_sent: Instant,
+    /// XRAY-PATCH 55: the first packet not answered as of the last ACK or loss, which packet numbers
+    /// count from
+    pub(super) awaited: u64,
     /// The highest-numbered ACK-eliciting packet we've sent
     pub(super) largest_ack_eliciting_sent: u64,
     /// Number of packets in `sent_packets` with numbers above `largest_ack_eliciting_sent`
@@ -83,6 +86,7 @@ impl PacketSpace {
             next_packet_number: 0,
             largest_acked_packet: None,
             largest_acked_packet_sent: now,
+            awaited: 0,
             largest_ack_eliciting_sent: 0,
             unacked_non_ack_eliciting_tail: 0,
             sent_packets: BTreeMap::new(),
@@ -104,6 +108,12 @@ impl PacketSpace {
 
     /// XRAY-PATCH 53: whether `packet` overtook others
     pub(super) fn overtook(&self, packet: u64) -> bool {
+        if self
+            .oldest_unanswered()
+            .is_none_or(|oldest| oldest > packet)
+        {
+            return false;
+        }
         let unanswered = self.sent_packets.range(..packet).rev();
         came_before_most(packet, unanswered.map(|(&pn, _)| pn))
     }
@@ -111,6 +121,14 @@ impl PacketSpace {
     /// The first packet neither acknowledged nor lost
     pub(super) fn oldest_unanswered(&self) -> Option<u64> {
         self.sent_packets.first_key_value().map(|(&pn, _)| pn)
+    }
+
+    /// XRAY-PATCH 55: to call once an ACK or a loss is dealt with
+    pub(super) fn update_awaited(&mut self) {
+        let next_acked = self.largest_acked_packet.map_or(0, |largest| largest + 1);
+        self.awaited = self
+            .oldest_unanswered()
+            .map_or(next_acked, |oldest| oldest.min(next_acked));
     }
 
     /// Queue data for a tail loss probe (or anti-amplification deadlock prevention) packet

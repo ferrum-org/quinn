@@ -7033,10 +7033,12 @@ fn a_packet_number_is_as_long_as_nginx_s_after_reordering() {
 
     let (mut pair, client) = connect_over_50_ms();
     send_unevenly(&mut pair, client, 200, |_| 0);
-    let before = size(&mut pair, client);
+    let (flags, cid, number, ack, stream, tag) = (1, 8, 1, 13, 8, 16);
+    let by_nginx = flags + cid + number + ack + stream + 100 + tag;
+    assert_eq!(size(&mut pair, client), Some(by_nginx));
     send_unevenly(&mut pair, client, 400, late(100));
     send_unevenly(&mut pair, client, 400, late(140));
-    assert_eq!(size(&mut pair, client), before);
+    assert_eq!(size(&mut pair, client), Some(by_nginx));
 
     let (mut pair, client) = connect_over_50_ms_as(ClientShape::Chrome, WideOpen::default());
     send_unevenly(&mut pair, client, 400, late(140));

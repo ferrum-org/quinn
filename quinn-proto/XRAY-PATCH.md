@@ -1156,7 +1156,8 @@ received, so no packet is ever taken twice. Tests:
 
 ## 55. A Chrome-shaped client writes packet numbers as Chrome does
 
-`connection/paths.rs` (`PathData::packet_number`), `packet.rs`
+`connection/paths.rs` (`PathData::packet_number`, `window_in_packets`),
+`connection/spaces.rs` (`PacketSpace::awaited`), `packet.rs`
 (`PacketNumber::like_chrome`), `connection/packet_builder.rs`,
 `connection/mod.rs` (`predict_1rtt_overhead`). The bytes that 0-RTT and 1-RTT
 packet numbers take:
@@ -1174,6 +1175,11 @@ nginx's own rule an ACK of a packet that overtook others makes the next numbers
 one byte long, the 128 and more on their way before them notwithstanding, and
 when a later one overtakes these they cannot be read: with 1% reordered at
 200 Mbit/s and 100 ms XHTTP/3 had 108-128 Mbit/s and not 188.
+
+What a number counts from and the window change with an ACK or a loss only, so
+they are found then (`Connection::update_packet_numbers`) and not for each packet:
+a length is asked for three to five times per datagram sent, and looking for the
+oldest unanswered packet each time was 0.9% of a Hysteria download.
 
 Nothing is remembered: a length that kept the depth of the reordering seen told
 of it for 10 to 20 s, as a byte more in a packet that is not full (header
@@ -1205,7 +1211,7 @@ Test: `connection::assembler::test::a_read_without_a_tail_allocates_nothing`.
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (427 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (430 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),
