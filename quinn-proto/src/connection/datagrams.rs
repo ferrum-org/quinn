@@ -1,4 +1,11 @@
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+    vec,
+};
 
 use bytes::Bytes;
 use thiserror::Error;
@@ -6,7 +13,7 @@ use tracing::{debug, trace};
 
 use super::{Connection, Event};
 use crate::{
-    TransportError,
+    Duration, Instant, TransportError,
     frame::{Datagram, FrameStruct},
 };
 
@@ -26,33 +33,53 @@ impl Datagrams<'_> {
     ///
     /// Returns `Err` iff a `len`-byte datagram cannot currently be sent.
     pub fn send(&mut self, data: Bytes, drop: bool) -> Result<(), SendDatagramError> {
+        let (max, capacity) = self.limits()?;
+        let message = Message::from(data);
+        if message.first.len() > max || message.size() > capacity {
+            return Err(SendDatagramError::TooLarge);
+        }
+        let datagrams = &mut self.conn.datagrams;
+        if !drop && datagrams.outgoing.used() + message.size() > capacity {
+            datagrams.send_blocked = true;
+            return Err(SendDatagramError::Blocked(message.first));
+        }
+        datagrams.outgoing.push(message, false, capacity);
+        Ok(())
+    }
+
+    /// Queue the `fragments` of one message of `flow` for immediate transmission
+    ///
+    /// A flow that lately sent little goes ahead of the others. A full queue discards its oldest
+    /// message, whole, or the oldest of `flow` if that has long held most of it.
+    pub fn send_message(
+        &mut self,
+        now: Instant,
+        flow: &mut DatagramFlow,
+        fragments: impl IntoIterator<Item = Bytes>,
+    ) -> Result<(), SendDatagramError> {
+        let (max, capacity) = self.limits()?;
+        let mut fragments = fragments.into_iter();
+        let Some(first) = fragments.next() else {
+            return Ok(());
+        };
+        let mut message = Message::from(first);
+        message.rest = fragments.collect();
+        if message.is_larger_than(max) || message.size() > capacity {
+            return Err(SendDatagramError::TooLarge);
+        }
+        let outgoing = &mut self.conn.datagrams.outgoing;
+        outgoing.push_of(flow, now, message, capacity);
+        Ok(())
+    }
+
+    fn limits(&self) -> Result<(usize, usize), SendDatagramError> {
         if self.conn.config.datagram_receive_buffer_size.is_none() {
             return Err(SendDatagramError::Disabled);
         }
         let max = self
             .max_size()
             .ok_or(SendDatagramError::UnsupportedByPeer)?;
-        let send_buffer_size = self.conn.config.datagram_send_buffer_size;
-        let Some(max_buffer_payload) = send_buffer_size.checked_sub(size_of::<Datagram>()) else {
-            return Err(SendDatagramError::TooLarge);
-        };
-        if data.len() > Ord::min(max, max_buffer_payload) {
-            return Err(SendDatagramError::TooLarge);
-        }
-        if drop {
-            self.conn
-                .datagrams
-                .make_space_for(data.len(), send_buffer_size);
-        } else if !self
-            .conn
-            .datagrams
-            .has_send_buffer_space(data.len(), send_buffer_size)
-        {
-            self.conn.datagrams.send_blocked = true;
-            return Err(SendDatagramError::Blocked(data));
-        }
-        self.conn.datagrams.outgoing.push_back(Datagram { data });
-        Ok(())
+        Ok((max, self.conn.config.datagram_send_buffer_size))
     }
 
     /// Discard queued datagrams that no longer fit the active path, waking blocked senders.
@@ -107,7 +134,7 @@ impl Datagrams<'_> {
         self.conn
             .config
             .datagram_send_buffer_size
-            .saturating_sub(self.conn.datagrams.outgoing.memory_used())
+            .saturating_sub(self.conn.datagrams.outgoing.used())
             .saturating_sub(size_of::<Datagram>())
     }
 }
@@ -115,7 +142,7 @@ impl Datagrams<'_> {
 #[derive(Default)]
 pub(super) struct DatagramState {
     pub(super) incoming: DatagramBuffer,
-    pub(super) outgoing: DatagramBuffer,
+    pub(super) outgoing: DatagramQueue,
     pub(super) send_blocked: bool,
 }
 
@@ -154,28 +181,6 @@ impl DatagramState {
         Ok(was_empty)
     }
 
-    fn make_space_for(&mut self, datagram_len: usize, send_buffer_size: usize) {
-        while !self.has_send_buffer_space(datagram_len, send_buffer_size) {
-            let Some(prev) = self.outgoing.pop_front() else {
-                break;
-            };
-            trace!(len = prev.data.len(), "dropping outgoing datagram");
-        }
-    }
-
-    fn has_send_buffer_space(&self, datagram_len: usize, send_buffer_size: usize) -> bool {
-        let Some(total) = self
-            .outgoing
-            .memory_used()
-            .checked_add(datagram_len)
-            .and_then(|total| total.checked_add(size_of::<Datagram>()))
-        else {
-            return false;
-        };
-
-        total <= send_buffer_size
-    }
-
     /// Discard outgoing datagrams with a payload larger than `max_payload` bytes
     ///
     /// Returns whether any datagrams were dropped.
@@ -183,21 +188,10 @@ impl DatagramState {
     /// Used to ensure that reductions in MTU don't get us stuck in a state where we have a datagram
     /// queued but can't send it.
     pub(super) fn drop_oversized(&mut self, max_payload: usize) -> bool {
-        let mut dropped_any = false;
-        self.outgoing.queue.retain(|datagram| {
-            let result = datagram.data.len() <= max_payload;
-            if !result {
-                trace!(
-                    "dropping {} byte datagram violating {} byte limit",
-                    datagram.data.len(),
-                    max_payload
-                );
-                self.outgoing.payload_bytes -= datagram.data.len();
-                dropped_any = true;
-            }
-            result
-        });
-        dropped_any
+        let before = self.outgoing.used();
+        self.outgoing.ahead.drop_oversized(max_payload);
+        self.outgoing.others.drop_oversized(max_payload);
+        self.outgoing.used() != before
     }
 
     /// Attempt to write a datagram frame into `buf`, consuming it from `self.outgoing`
@@ -205,20 +199,19 @@ impl DatagramState {
     /// Returns whether a frame was written. At most `max_size` bytes will be written, including
     /// framing.
     pub(super) fn write(&mut self, buf: &mut Vec<u8>, max_size: usize) -> bool {
-        let datagram = match self.outgoing.pop_front() {
-            Some(x) => x,
-            None => return false,
-        };
-
-        if buf.len() + datagram.size(true) > max_size {
+        if !self
+            .outgoing
+            .can_send_1rtt(max_size.saturating_sub(buf.len()))
+        {
             // Future work: we could be more clever about cramming small datagrams into
             // mostly-full packets when a larger one is queued first
-            self.outgoing.push_front(datagram);
             return false;
         }
-
-        trace!(len = datagram.data.len(), "DATAGRAM");
-        datagram.encode(true, buf);
+        let Some(data) = self.outgoing.pop() else {
+            return false;
+        };
+        trace!(len = data.len(), "DATAGRAM");
+        Datagram { data }.encode(true, buf);
         true
     }
 
@@ -246,22 +239,269 @@ impl DatagramBuffer {
         Some(datagram)
     }
 
-    fn push_front(&mut self, datagram: Datagram) {
-        self.payload_bytes += datagram.data.len();
-        self.queue.push_front(datagram);
-    }
-
     fn memory_used(&self) -> usize {
         self.payload_bytes
             .saturating_add(self.queue.len() * size_of::<Datagram>())
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+}
+
+const TURN: usize = 1200;
+const LITTLE: usize = 8 * 1024;
+const LATELY: Duration = Duration::from_millis(500);
+const KEY_FRAME: Duration = Duration::from_millis(100);
+const KEPT_CAPACITY: usize = 64;
+
+fn queued_size(data: &Bytes) -> usize {
+    data.len() + size_of::<Datagram>()
+}
+
+/// What tells the messages of one sender from those of others: see
+/// [`Datagrams::send_message`]
+#[derive(Debug)]
+pub struct DatagramFlow {
+    held: Arc<AtomicUsize>,
+    sent: usize,
+    since: Instant,
+    sends_much: bool,
+    waits_with_others: bool,
+    fills_queue_since: Option<Instant>,
+}
+
+impl DatagramFlow {
+    /// A flow that has sent nothing yet
+    pub fn new(now: Instant) -> Self {
+        Self {
+            held: Arc::default(),
+            sent: 0,
+            since: now,
+            sends_much: false,
+            waits_with_others: false,
+            fills_queue_since: None,
+        }
+    }
+
+    fn goes_ahead(&mut self, now: Instant, size: usize) -> bool {
+        self.sent += size;
+        if self.sent > LITTLE {
+            self.sends_much = now.saturating_duration_since(self.since) < LATELY;
+            self.since = now;
+            self.sent = 0;
+        }
+        self.waits_with_others =
+            self.sends_much || self.waits_with_others && self.held.load(Relaxed) > 0;
+        !self.waits_with_others
+    }
+
+    fn floods(&mut self, now: Instant, capacity: usize) -> bool {
+        if self.held.load(Relaxed) <= capacity / 4 * 3 {
+            self.fills_queue_since = None;
+            return false;
+        }
+        let since = *self.fills_queue_since.get_or_insert(now);
+        now.saturating_duration_since(since) >= KEY_FRAME
+    }
+}
+
+struct Message {
+    first: Bytes,
+    rest: Vec<Bytes>,
+    held_by_flow: Option<Arc<AtomicUsize>>,
+}
+
+impl From<Bytes> for Message {
+    fn from(first: Bytes) -> Self {
+        Self {
+            first,
+            rest: Vec::new(),
+            held_by_flow: None,
+        }
+    }
+}
+
+impl Message {
+    fn size(&self) -> usize {
+        queued_size(&self.first) + self.rest.iter().map(queued_size).sum::<usize>()
+    }
+
+    fn is_larger_than(&self, max: usize) -> bool {
+        self.first.len() > max || self.rest.iter().any(|x| x.len() > max)
+    }
+
+    fn leaves_flow(&self) {
+        if let Some(held) = &self.held_by_flow {
+            held.store(held.load(Relaxed) - self.size(), Relaxed);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Lane {
+    rest_of_message: vec::IntoIter<Bytes>,
+    messages: VecDeque<Message>,
+    used: usize,
+}
+
+impl Lane {
+    fn next(&self) -> Option<&Bytes> {
+        let rest = self.rest_of_message.as_slice().first();
+        rest.or_else(|| self.messages.front().map(|x| &x.first))
+    }
+
+    fn pop(&mut self) -> Option<Bytes> {
+        let data = match self.rest_of_message.next() {
+            Some(data) => data,
+            None => {
+                let message = self.messages.pop_front()?;
+                message.leaves_flow();
+                if !message.rest.is_empty() {
+                    self.rest_of_message = message.rest.into_iter();
+                }
+                message.first
+            }
+        };
+        self.used -= queued_size(&data);
+        if self.used == 0 && self.messages.capacity() > KEPT_CAPACITY {
+            self.messages = VecDeque::new();
+        }
+        Some(data)
+    }
+
+    fn drop_message(&mut self, index: usize) -> bool {
+        let Some(message) = self.messages.remove(index) else {
+            return false;
+        };
+        trace!(size = message.size(), "dropping an outgoing message");
+        message.leaves_flow();
+        self.used -= message.size();
+        true
+    }
+
+    fn move_messages(&mut self, which: impl Fn(&Message) -> bool, to: &mut Self) {
+        let (moved, kept): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.messages)
+            .into_iter()
+            .partition(which);
+        self.messages = kept;
+        let size = moved.iter().map(Message::size).sum::<usize>();
+        self.used -= size;
+        to.used += size;
+        to.messages.extend(moved);
+    }
+
+    fn drop_oversized(&mut self, max: usize) {
+        if self
+            .rest_of_message
+            .as_slice()
+            .iter()
+            .any(|x| x.len() > max)
+        {
+            let rest = std::mem::take(&mut self.rest_of_message);
+            self.used -= rest.map(|x| queued_size(&x)).sum::<usize>();
+        }
+        self.messages.retain(|message| {
+            let fits = !message.is_larger_than(max);
+            if !fits {
+                message.leaves_flow();
+                self.used -= message.size();
+            }
+            fits
+        });
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DatagramQueue {
+    ahead: Lane,
+    others: Lane,
+    sent_ahead: usize,
+}
+
+impl DatagramQueue {
+    fn used(&self) -> usize {
+        self.ahead.used + self.others.used
+    }
+
+    fn push_of(
+        &mut self,
+        flow: &mut DatagramFlow,
+        now: Instant,
+        mut message: Message,
+        capacity: usize,
+    ) {
+        let size = message.size();
+        let was_ahead = !flow.waits_with_others;
+        let is_ahead = flow.goes_ahead(now, size);
+        let held = flow.held.clone();
+        let is_own = |x: &Message| {
+            let of = x.held_by_flow.as_ref();
+            of.is_some_and(|of| Arc::ptr_eq(of, &held))
+        };
+        if was_ahead && !is_ahead && held.load(Relaxed) > 0 {
+            self.ahead.move_messages(is_own, &mut self.others);
+        }
+        while flow.floods(now, capacity) && self.used() + size > capacity {
+            let Some(oldest) = self.others.messages.iter().position(is_own) else {
+                break;
+            };
+            self.others.drop_message(oldest);
+        }
+        held.store(held.load(Relaxed) + size, Relaxed);
+        message.held_by_flow = Some(held);
+        self.push(message, is_ahead, capacity);
+    }
+
+    fn push(&mut self, message: Message, is_ahead: bool, capacity: usize) {
+        let size = message.size();
+        while self.used() + size > capacity {
+            let longer = if self.ahead.used > self.others.used {
+                &mut self.ahead
+            } else {
+                &mut self.others
+            };
+            if !longer.drop_message(0) {
+                message.leaves_flow();
+                return;
+            }
+        }
+        let lane = if is_ahead {
+            &mut self.ahead
+        } else {
+            &mut self.others
+        };
+        lane.used += size;
+        lane.messages.push_back(message);
+    }
+
+    fn sends_ahead(&self) -> bool {
+        self.ahead.used > 0 && (self.sent_ahead < TURN || self.others.used == 0)
+    }
+
+    fn pop(&mut self) -> Option<Bytes> {
+        if self.sends_ahead() {
+            let data = self.ahead.pop()?;
+            self.sent_ahead += queued_size(&data);
+            Some(data)
+        } else {
+            self.sent_ahead = 0;
+            self.others.pop()
+        }
+    }
+
     pub(super) fn can_send_1rtt(&self, max_size: usize) -> bool {
-        self.queue.front().is_some_and(|x| x.size(true) <= max_size)
+        let lane = if self.sends_ahead() {
+            &self.ahead
+        } else {
+            &self.others
+        };
+        lane.next()
+            .is_some_and(|data| Datagram::framed_size(data) <= max_size)
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.queue.is_empty()
+        self.used() == 0
     }
 }
 
@@ -290,72 +530,205 @@ mod tests {
         assert_eq!(state.recv().unwrap(), Bytes::from_static(&[7]));
     }
 
-    #[test]
-    fn make_space_for_accounts_for_new_datagram() {
-        let mut state = DatagramState::default();
-        state.outgoing.push_back(Datagram {
-            data: Bytes::from_static(&[0; 7]),
-        });
-        state.outgoing.push_back(Datagram {
-            data: Bytes::from_static(&[0; 2]),
-        });
-        state.make_space_for(4, 10 + 2 * size_of::<Datagram>());
+    const CAPACITY: usize = 100_000;
 
-        assert_eq!(state.outgoing.queue.len(), 1);
-        assert_eq!(state.outgoing.queue[0].data.len(), 2);
-        assert_eq!(state.outgoing.payload_bytes, 2);
+    struct Sender {
+        flow: DatagramFlow,
+        name: u8,
     }
 
-    #[test]
-    fn make_space_for_handles_overflowing_capacity_check() {
-        let mut state = DatagramState::default();
-        state.outgoing.queue.push_back(Datagram {
-            data: Bytes::from_static(&[0]),
-        });
-        state.outgoing.payload_bytes = usize::MAX - 1;
-
-        state.make_space_for(2, usize::MAX);
-
-        assert!(state.outgoing.is_empty());
-        assert_eq!(state.outgoing.payload_bytes, usize::MAX - 2);
-    }
-
-    #[test]
-    fn make_space_for_accounts_for_empty_datagram_metadata() {
-        let mut state = DatagramState::default();
-        for _ in 0..2 {
-            state.outgoing.push_back(Datagram { data: Bytes::new() });
+    impl Sender {
+        fn new(name: u8, now: Instant) -> Self {
+            let flow = DatagramFlow::new(now);
+            Self { flow, name }
         }
-        let window = 2 * size_of::<Datagram>();
 
-        assert!(!state.has_send_buffer_space(0, window));
-        state.make_space_for(0, window);
-        assert_eq!(state.outgoing.queue.len(), 1);
-        assert!(state.has_send_buffer_space(0, window));
-        state.outgoing.push_back(Datagram { data: Bytes::new() });
-        assert_eq!(state.outgoing.memory_used(), window);
+        fn send(&mut self, queue: &mut DatagramQueue, now: Instant, fragments: &[usize]) {
+            let mut fragments = fragments.iter().map(|x| Bytes::from(vec![self.name; *x]));
+            let mut message = Message::from(fragments.next().unwrap());
+            message.rest = fragments.collect();
+            queue.push_of(&mut self.flow, now, message, CAPACITY);
+        }
+    }
+
+    fn sent(queue: &mut DatagramQueue) -> Vec<u8> {
+        std::iter::from_fn(|| queue.pop()).map(|x| x[0]).collect()
     }
 
     #[test]
-    fn send_buffer_space_handles_metadata_overflow() {
-        assert!(!DatagramState::default().has_send_buffer_space(usize::MAX, usize::MAX));
+    fn flows_that_send_little_go_ahead_a_packet_at_a_time() {
+        let now = Instant::now();
+        let mut queue = DatagramQueue::default();
+        let (mut call, mut bulk) = (Sender::new(1, now), Sender::new(2, now));
+        for _ in 0..30 {
+            bulk.send(&mut queue, now, &[1000]);
+        }
+        while queue.ahead.used > 0 {
+            queue.pop();
+        }
+        assert_eq!(queue.pop().unwrap()[0], 2);
+        for _ in 0..16 {
+            call.send(&mut queue, now, &[TURN / 8]);
+        }
+        let sent = sent(&mut queue);
+        let turns: Vec<_> = sent
+            .chunk_by(|a, b| a == b)
+            .map(|x| (x[0], x.len()))
+            .collect();
+        assert_eq!(turns[..4], [(1, 7), (2, 1), (1, 7), (2, 1)]);
+    }
+
+    #[test]
+    fn a_flow_is_judged_by_what_it_lately_sent_and_stays_in_order() {
+        let start = Instant::now();
+        let mut queue = DatagramQueue::default();
+        let mut flow = Sender::new(1, start);
+        for size in 1000..1020 {
+            flow.send(&mut queue, start, &[size]);
+        }
+        assert!(queue.ahead.used == 0 && queue.others.used > 0);
+        assert_eq!(queue.pop().unwrap().len(), 1000);
+        let sizes = std::iter::from_fn(|| queue.pop()).map(|x| x.len());
+        assert!(sizes.eq(1001..1020));
+        flow.send(&mut queue, start, &[1000]);
+        let later = start + 4 * LATELY;
+        for _ in 0..8 {
+            flow.send(&mut queue, later, &[1000]);
+        }
+        assert!(!flow.flow.sends_much);
+        let before = queue.ahead.used;
+        flow.send(&mut queue, later, &[1000]);
+        assert_eq!(queue.ahead.used, before, "overtakes what it sent before");
+        sent(&mut queue);
+        flow.send(&mut queue, later, &[1000]);
+        assert!(queue.ahead.used > 0);
+    }
+
+    #[test]
+    fn a_call_goes_ahead_however_long_it_lasts() {
+        let start = Instant::now();
+        let mut queue = DatagramQueue::default();
+        let mut call = Sender::new(1, start);
+        for n in 0..500 {
+            let now = start + n * Duration::from_millis(20);
+            call.send(&mut queue, now, &[200]);
+            assert_eq!(queue.others.used, 0, "after {:?}", now - start);
+            queue.pop();
+        }
+    }
+
+    #[test]
+    fn a_full_queue_drops_its_oldest_messages_whole() {
+        let now = Instant::now();
+        let mut queue = DatagramQueue::default();
+        let mut flows: Vec<_> = (0..10).map(|name| Sender::new(name, now)).collect();
+        for flow in &mut flows {
+            flow.flow.sends_much = true;
+        }
+        let mut fill = |queue: &mut DatagramQueue, range: std::ops::Range<usize>| {
+            for flow in &mut flows[range] {
+                for _ in 0..5 {
+                    flow.send(queue, now, &[1000; 4]);
+                }
+            }
+        };
+        fill(&mut queue, 0..5);
+        assert_eq!(queue.pop().unwrap()[0], 0);
+        fill(&mut queue, 5..10);
+        assert!(queue.used() <= CAPACITY);
+        let sent = sent(&mut queue);
+        assert_eq!(sent[..3], [0; 3], "the message being sent is cut");
+        assert!(sent[3..].chunks(4).all(|x| x.len() == 4 && x[0] == x[3]));
+        assert!(sent.len() > 90 && sent[3] >= 5, "{sent:?}");
+        assert_eq!(flows[0].flow.held.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn a_flood_that_fills_the_queue_loses_its_own_oldest() {
+        let start = Instant::now();
+        let mut queue = DatagramQueue::default();
+        let (mut bulk, mut video) = (Sender::new(1, start), Sender::new(2, start));
+        let mut arrived = 0;
+        for n in 0..5000 {
+            let now = start + n * Duration::from_micros(200);
+            if n % 250 == 0 {
+                video.send(&mut queue, now, &[1000]);
+            }
+            bulk.send(&mut queue, now, &[1000]);
+            if n % 10 == 0 {
+                arrived += usize::from(queue.pop().unwrap()[0] == 2);
+            }
+        }
+        bulk.send(&mut queue, start + LATELY * 2, &[1001]);
+        let left: Vec<_> = std::iter::from_fn(|| queue.pop()).collect();
+        assert_eq!(left.last().unwrap().len(), 1001, "the newest is dropped");
+        arrived += left.iter().filter(|x| x[0] == 2).count();
+        assert!(arrived >= 18, "{arrived} of 20");
+    }
+
+    #[test]
+    fn a_key_frame_of_a_video_is_no_flood() {
+        let start = Instant::now();
+        let mut queue = DatagramQueue::default();
+        let (mut others, mut video) = (Sender::new(1, start), Sender::new(2, start));
+        for second in 0..3 {
+            let now = start + Duration::from_secs(second);
+            for _ in 0..60 {
+                others.send(&mut queue, now, &[1000]);
+            }
+            for _ in 0..90 {
+                video.send(&mut queue, now, &[1000]);
+            }
+            let sent = sent(&mut queue);
+            assert_eq!(sent.iter().filter(|x| **x == 2).count(), 90, "{second}");
+            video.send(&mut queue, now + LATELY, &[1000]);
+            queue.pop();
+        }
+    }
+
+    #[test]
+    fn many_flows_that_send_little_push_out_none_that_sends_much() {
+        let now = Instant::now();
+        let mut queue = DatagramQueue::default();
+        let mut video = Sender::new(0, now);
+        video.flow.sends_much = true;
+        for _ in 0..20 {
+            video.send(&mut queue, now, &[1000]);
+        }
+        for _ in 0..200 {
+            Sender::new(1, now).send(&mut queue, now, &[TURN]);
+        }
+        let sent = sent(&mut queue);
+        assert_eq!(sent.iter().filter(|x| **x == 0).count(), 20);
+        assert_eq!(sent[..40].iter().filter(|x| **x == 0).count(), 20);
+    }
+
+    #[test]
+    fn an_emptied_queue_keeps_no_memory_of_a_burst() {
+        let mut queue = DatagramQueue::default();
+        for _ in 0..1000 {
+            queue.push(Bytes::from_static(&[0]).into(), false, CAPACITY);
+        }
+        sent(&mut queue);
+        assert!(queue.others.messages.capacity() <= 64);
     }
 
     #[test]
     fn drop_oversized_keeps_datagrams_at_limit() {
+        let now = Instant::now();
         let mut state = DatagramState::default();
-        state.outgoing.push_back(Datagram {
-            data: Bytes::from_static(&[0; 10]),
-        });
-        state.outgoing.push_back(Datagram {
-            data: Bytes::from_static(&[0; 11]),
-        });
+        let mut flow = Sender::new(1, now);
+        for fragments in [&[11, 10, 11][..], &[10, 10], &[10, 11]] {
+            flow.send(&mut state.outgoing, now, fragments);
+        }
+        state.outgoing.pop();
 
         assert!(state.drop_oversized(10));
-
-        assert_eq!(state.outgoing.queue.len(), 1);
-        assert_eq!(state.outgoing.queue[0].data.len(), 10);
-        assert_eq!(state.outgoing.payload_bytes, 10);
+        assert!(!state.drop_oversized(10));
+        assert_eq!(state.outgoing.used(), 2 * (10 + size_of::<Datagram>()));
+        assert_eq!(flow.flow.held.load(Relaxed), state.outgoing.used());
+        assert_eq!(sent(&mut state.outgoing).len(), 2);
+        assert!(state.outgoing.is_empty());
     }
 }
 
