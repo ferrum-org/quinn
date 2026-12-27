@@ -1,4 +1,4 @@
-use std::{cmp, net::SocketAddr};
+use std::{cmp, collections::BTreeMap, mem, net::SocketAddr};
 
 use tracing::trace;
 
@@ -8,7 +8,10 @@ use super::{
     pacing::Pacer,
     spaces::{PacketSpace, SentPacket},
 };
-use crate::{Duration, Instant, TIMER_GRANULARITY, TransportConfig, congestion, packet::SpaceId};
+use crate::{
+    Duration, Instant, TIMER_GRANULARITY, TransportConfig, congestion, frame,
+    packet::{PacketNumber, SpaceId},
+};
 
 #[cfg(feature = "qlog")]
 use qlog::events::quic::MetricsUpdated;
@@ -43,6 +46,13 @@ pub(super) struct PathData {
     /// Used in persistent congestion determination.
     pub(super) first_packet_after_rtt_sample: Option<(SpaceId, u64)>,
     pub(super) in_flight: InFlight,
+    pub(super) reordering: Reordering,
+    /// XRAY-PATCH 53: the packets acknowledged by ACKs that overtook others, until the ACKs in order
+    /// tell of them too
+    pub(super) told_early: BTreeMap<u64, ToldEarly>,
+    /// XRAY-PATCH 53: the last packet that brought such an ACK
+    pub(super) last_early_ack: u64,
+    window_in_packets: Option<u64>,
     /// Number of the first packet sent on this path
     ///
     /// Used to determine whether a packet was sent on an earlier path. Insufficient to determine if
@@ -104,6 +114,10 @@ impl PathData {
                 ),
             first_packet_after_rtt_sample: None,
             in_flight: InFlight::new(),
+            reordering: Reordering::default(),
+            told_early: BTreeMap::new(),
+            last_early_ack: 0,
+            window_in_packets: None,
             first_packet: None,
             #[cfg(feature = "qlog")]
             recovery_metrics: RecoveryMetrics::default(),
@@ -134,6 +148,10 @@ impl PathData {
             mtud: prev.mtud.clone(),
             first_packet_after_rtt_sample: prev.first_packet_after_rtt_sample,
             in_flight: InFlight::new(),
+            reordering: prev.reordering,
+            told_early: BTreeMap::new(),
+            last_early_ack: 0,
+            window_in_packets: prev.window_in_packets,
             first_packet: None,
             #[cfg(feature = "qlog")]
             recovery_metrics: prev.recovery_metrics.clone(),
@@ -146,11 +164,16 @@ impl PathData {
     /// This is useful when it is known the underlying path has changed.
     pub(super) fn reset(&mut self, now: Instant, config: &TransportConfig) {
         self.rtt = RttEstimator::new(config.initial_rtt);
+        self.reordering = Reordering::default();
+        self.told_early.clear();
         self.congestion = config
             .congestion_controller_factory
             .clone()
             .build(now, config.get_initial_mtu());
         self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
+        if self.window_in_packets.is_some() {
+            self.update_window_in_packets();
+        }
         self.pacing = Pacer::new(
             self.rtt.get(),
             self.congestion.initial_window(),
@@ -168,6 +191,70 @@ impl PathData {
     /// Returns the path's current MTU
     pub(super) fn current_mtu(&self) -> u16 {
         self.mtud.current_mtu()
+    }
+
+    /// XRAY-PATCH 52: what is answered now was overtaken
+    pub(super) fn came_late(&mut self, now: Instant, late: Late) {
+        self.reordering.see(now, late);
+        // XRAY-PATCH 53: what overtook others may have set it
+        if let Some(least) = self.reordering.least_in_order {
+            self.rtt.min = self.rtt.min.max(least);
+        }
+    }
+
+    /// XRAY-PATCH 53: moves to `told` what the ACK in the packet `number`, which overtook no other,
+    /// tells of after one that did. Returns the number of the oldest, and when it was sent unless it
+    /// overtook others.
+    pub(super) fn tell_in_order(
+        &mut self,
+        number: u64,
+        ack: &frame::Ack,
+        told: &mut Vec<(u64, u64)>,
+    ) -> Option<(u64, Option<Instant>)> {
+        let everything = (number > self.last_early_ack).then_some(0..=u64::MAX);
+        let mut oldest = None;
+        for range in everything.into_iter().chain(ack.iter()) {
+            while let Some((&number, &packet)) = self.told_early.range(range.clone()).next() {
+                self.told_early.remove(&number);
+                told.push((number, packet.size));
+                oldest = oldest
+                    .into_iter()
+                    .chain([(number, packet.sent_in_order)])
+                    .min();
+            }
+        }
+        oldest
+    }
+
+    /// XRAY-PATCH 56: the first packet neither lost nor known to a controller as acknowledged
+    pub(super) fn oldest_untold(&self, space: &PacketSpace) -> Option<u64> {
+        let early = self.told_early.first_key_value().map(|(&pn, _)| pn);
+        space.oldest_unanswered().into_iter().chain(early).min()
+    }
+
+    /// XRAY-PATCH 55: the number of a 0-RTT or 1-RTT packet, as long as Chrome or nginx makes it
+    pub(super) fn packet_number(&self, n: u64, space: &PacketSpace) -> PacketNumber {
+        match self.window_in_packets {
+            Some(window) => {
+                PacketNumber::like_chrome(n, n.saturating_sub(space.awaited).max(window))
+            }
+            None => PacketNumber::new(n, space.awaited.saturating_sub(1)),
+        }
+    }
+
+    pub(super) fn update_window_in_packets(&mut self) {
+        let window = self.congestion.window() / u64::from(self.current_mtu());
+        self.window_in_packets = Some(window);
+    }
+
+    /// XRAY-PATCH §14: the estimate for a controller, `None` before a sample
+    pub(super) fn rtt_sample(&self, in_order: Option<Duration>) -> Option<congestion::RttSample> {
+        Some(congestion::RttSample {
+            smoothed: self.rtt.smoothed?,
+            min: self.rtt.min,
+            in_order,
+            reorders: self.reordering.is_seen(),
+        })
     }
 
     /// Account for transmission of `packet` with number `pn` in `space`
@@ -291,6 +378,83 @@ impl RecoveryMetrics {
     }
 }
 
+/// XRAY-PATCH 52: how late the packets came that at least [`TransportConfig::packet_threshold`]
+/// later ones overtook, forgotten 10 to 20 s after the last of them
+#[derive(Copy, Clone, Default)]
+pub(super) struct Reordering {
+    /// The most in the present period and in the one before
+    seen: [Option<Late>; 2],
+    since: Option<Instant>,
+    /// XRAY-PATCH 53: the last round trip measured
+    last: Duration,
+    /// XRAY-PATCH 53: the least round trip of the packets that overtook no other
+    least_in_order: Option<Duration>,
+}
+
+/// XRAY-PATCH 53: how many of them are kept from a controller at most: a peer that skips packet
+/// numbers makes every ACK look like one that overtook others
+pub(super) const MAX_TOLD_EARLY: usize = 2048;
+
+/// XRAY-PATCH 53: a packet acknowledged by an ACK that overtook others
+#[derive(Copy, Clone)]
+pub(super) struct ToldEarly {
+    /// When it was sent, unless it overtook others itself
+    pub(super) sent_in_order: Option<Instant>,
+    pub(super) size: u64,
+}
+
+#[derive(Copy, Clone, Default)]
+pub(super) struct Late {
+    /// How long the packet took to be answered
+    pub(super) took: Duration,
+    /// How much later the packet was sent that overtook it
+    pub(super) overtaken_by: Duration,
+}
+
+impl Late {
+    fn max(self, other: Self) -> Self {
+        Self {
+            took: self.took.max(other.took),
+            overtaken_by: self.overtaken_by.max(other.overtaken_by),
+        }
+    }
+}
+
+impl Reordering {
+    const PERIOD: Duration = Duration::from_secs(10);
+
+    pub(super) fn is_seen(&self) -> bool {
+        self.seen.iter().any(Option::is_some)
+    }
+
+    pub(super) fn most(&self) -> Late {
+        let [present, before] = self.seen.map(Option::unwrap_or_default);
+        present.max(before)
+    }
+
+    fn see(&mut self, now: Instant, late: Late) {
+        self.since.get_or_insert(now);
+        self.seen[0] = Some(late.max(self.seen[0].unwrap_or_default()));
+    }
+
+    pub(super) fn forget(&mut self, now: Instant) {
+        let Some(since) = self.since else { return };
+        let periods = now.saturating_duration_since(since).as_secs() / Self::PERIOD.as_secs();
+        if periods > 0 {
+            self.seen = [None, self.seen[0].filter(|_| periods == 1)];
+            self.since = self.is_seen().then_some(now);
+        }
+    }
+
+    /// XRAY-PATCH 53: a packet that overtook others with none on their way before it cannot be told
+    /// from a path that has become shorter, but two in a row can
+    pub(super) fn confirmed(&mut self, rtt: Duration) -> Duration {
+        let rtt = rtt.max(mem::replace(&mut self.last, rtt));
+        self.least_in_order = Some(self.least_in_order.map_or(rtt, |least| least.min(rtt)));
+        rtt
+    }
+}
+
 /// RTT estimation for a particular network path
 #[derive(Copy, Clone)]
 pub struct RttEstimator {
@@ -330,14 +494,6 @@ impl RttEstimator {
     /// Minimum RTT registered so far for this estimator.
     pub fn min(&self) -> Duration {
         self.min
-    }
-
-    /// XRAY-PATCH §14: the estimate for a controller, `None` before a sample
-    pub(crate) fn sample(&self) -> Option<crate::congestion::RttSample> {
-        Some(crate::congestion::RttSample {
-            smoothed: self.smoothed?,
-            min: self.min,
-        })
     }
 
     // PTO computed as described in RFC9002#6.2.1; XRAY-PATCH §16: before an
