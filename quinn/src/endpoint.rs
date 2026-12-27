@@ -18,6 +18,7 @@ use std::{
 #[cfg(all(not(wasm_browser), any(feature = "aws-lc-rs", feature = "ring")))]
 use crate::runtime::default_runtime;
 use crate::{
+    Connection,
     runtime::{AsyncUdpSocket, Runtime},
     udp_transmit,
 };
@@ -25,7 +26,7 @@ use bytes::{Bytes, BytesMut};
 use pin_project_lite::pin_project;
 use proto::{
     self as proto, ClientConfig, ConnectError, ConnectionError, ConnectionHandle, DatagramEvent,
-    EndpointEvent, ServerConfig,
+    ServerConfig,
 };
 use rustc_hash::FxHashMap;
 #[cfg(all(not(wasm_browser), any(feature = "aws-lc-rs", feature = "ring"),))]
@@ -35,7 +36,7 @@ use tracing::{Instrument, Span};
 use udp::{BATCH_SIZE, RecvMeta};
 
 use crate::{
-    ConnectionEvent, EndpointConfig, IO_LOOP_BOUND, RECV_TIME_BOUND, VarInt,
+    ConnectionEvent, EndpointConfig, IO_LOOP_BOUND, RECV_TIME_BOUND, ToEndpoint, VarInt,
     connection::Connecting, incoming::Incoming, work_limiter::WorkLimiter,
 };
 
@@ -252,6 +253,7 @@ impl Endpoint {
     pub fn rebind_abstract(&self, socket: Arc<dyn AsyncUdpSocket>) -> io::Result<()> {
         let addr = socket.local_addr()?;
         let mut inner = self.inner.state.lock().unwrap();
+        inner.new_socket = None;
         inner.prev_socket = Some(mem::replace(&mut inner.socket, socket));
         inner.ipv6 = addr.is_ipv6();
 
@@ -266,6 +268,27 @@ impl Endpoint {
         }
 
         Ok(())
+    }
+
+    /// Asks the peer of `connection`, whose [`path_degraded()`], over `socket` too, and moves there
+    /// if it answers there alone
+    ///
+    /// For an endpoint with one connection. Unlike [`rebind_abstract()`], nothing but probes goes
+    /// out on `socket` before the peer has answered there. It is heard until another socket takes
+    /// its place, also when the connection stays where it was: a peer that follows every packet to
+    /// its address may speak to `socket` alone until it hears from the current one.
+    ///
+    /// [`path_degraded()`]: Connection::path_degraded
+    /// [`rebind_abstract()`]: Self::rebind_abstract
+    pub fn probe_new_path(&self, connection: &Connection, socket: Arc<dyn AsyncUdpSocket>) {
+        {
+            let mut inner = self.inner.state.lock().unwrap();
+            inner.new_socket = Some(socket.clone());
+            if let Some(driver) = inner.driver.take() {
+                driver.wake();
+            }
+        }
+        connection.probe_new_path(socket);
     }
 
     /// Replace the server configuration, affecting new incoming connections only
@@ -474,14 +497,15 @@ impl EndpointInner {
 #[derive(Debug)]
 pub(crate) struct State {
     socket: Arc<dyn AsyncUdpSocket>,
-    /// During an active migration, abandoned_socket receives traffic
-    /// until the first packet arrives on the new socket.
+    /// The socket before the last migration. A peer that follows every packet to its address goes
+    /// back there after a late one, so it is heard until the next migration.
     prev_socket: Option<Arc<dyn AsyncUdpSocket>>,
+    new_socket: Option<Arc<dyn AsyncUdpSocket>>,
     inner: proto::Endpoint,
     recv_state: RecvState,
     driver: Option<Waker>,
     ipv6: bool,
-    events: mpsc::UnboundedReceiver<(ConnectionHandle, EndpointEvent)>,
+    events: mpsc::UnboundedReceiver<ToEndpoint>,
     driver_lost: bool,
     runtime: Arc<dyn Runtime>,
     stats: EndpointStats,
@@ -499,32 +523,41 @@ impl State {
     fn drive_recv(&mut self, cx: &mut Context) -> Result<bool, io::Error> {
         let get_time = || self.runtime.now();
         self.recv_state.recv_limiter.start_cycle(get_time);
-        if let Some(socket) = &self.prev_socket {
-            // We don't care about the `PollProgress` from old sockets.
-            let poll_res =
-                self.recv_state
-                    .poll_socket(cx, &mut self.inner, &**socket, &*self.runtime);
-            if poll_res.is_err() {
-                self.prev_socket = None;
+        let mut keep_going = false;
+        for (socket, is_new_path) in [(&mut self.prev_socket, false), (&mut self.new_socket, true)]
+        {
+            let Some(open) = socket else {
+                continue;
+            };
+            let poll_res = self.recv_state.poll_socket(
+                cx,
+                &mut self.inner,
+                &**open,
+                &*self.runtime,
+                is_new_path,
+            );
+            match poll_res {
+                Ok(more) => keep_going |= more,
+                Err(_) => *socket = None,
             }
-        };
+        }
         let poll_res =
             self.recv_state
-                .poll_socket(cx, &mut self.inner, &*self.socket, &*self.runtime);
+                .poll_socket(cx, &mut self.inner, &*self.socket, &*self.runtime, false);
         self.recv_state.recv_limiter.finish_cycle(get_time);
-        let poll_res = poll_res?;
-        if poll_res.received_connection_packet {
-            // Traffic has arrived on self.socket, therefore there is no need for the abandoned
-            // one anymore. TODO: Account for multiple outgoing connections.
-            self.prev_socket = None;
-        }
-        Ok(poll_res.keep_going)
+        Ok(poll_res? | keep_going)
     }
 
     fn handle_events(&mut self, cx: &mut Context, shared: &Shared) -> bool {
         for _ in 0..IO_LOOP_BOUND {
             let (ch, event) = match self.events.poll_recv(cx) {
-                Poll::Ready(Some(x)) => x,
+                Poll::Ready(Some(ToEndpoint::Proto(ch, event))) => (ch, event),
+                Poll::Ready(Some(ToEndpoint::Moved(socket))) => {
+                    if (self.new_socket.take_if(|new| Arc::ptr_eq(new, &socket))).is_some() {
+                        self.prev_socket = Some(mem::replace(&mut self.socket, socket));
+                    }
+                    continue;
+                }
                 Poll::Ready(None) => unreachable!("EndpointInner owns one sender"),
                 Poll::Pending => {
                     return false;
@@ -600,7 +633,7 @@ struct ConnectionSet {
     /// Senders for communicating with the endpoint's connections
     senders: FxHashMap<ConnectionHandle, mpsc::UnboundedSender<ConnectionEvent>>,
     /// Stored to give out clones to new ConnectionInners
-    sender: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
+    sender: mpsc::UnboundedSender<ToEndpoint>,
     /// Set if the endpoint has been manually closed
     close: Option<(VarInt, Bytes)>,
 }
@@ -697,6 +730,7 @@ impl EndpointRef {
             state: Mutex::new(State {
                 socket,
                 prev_socket: None,
+                new_socket: None,
                 inner,
                 ipv6,
                 events,
@@ -749,7 +783,7 @@ struct RecvState {
 
 impl RecvState {
     fn new(
-        sender: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
+        sender: mpsc::UnboundedSender<ToEndpoint>,
         max_receive_segments: usize,
         endpoint: &proto::Endpoint,
     ) -> Self {
@@ -777,8 +811,8 @@ impl RecvState {
         endpoint: &mut proto::Endpoint,
         socket: &dyn AsyncUdpSocket,
         runtime: &dyn Runtime,
-    ) -> Result<PollProgress, io::Error> {
-        let mut received_connection_packet = false;
+        is_new_path: bool,
+    ) -> Result<bool, io::Error> {
         let mut metas = [RecvMeta::default(); BATCH_SIZE];
         let mut iovs: [IoSliceMut; BATCH_SIZE] = {
             let mut bufs = self
@@ -821,13 +855,13 @@ impl RecvState {
                                 }
                                 Some(DatagramEvent::ConnectionEvent(handle, event)) => {
                                     // Ignoring errors from dropped connections that haven't yet been cleaned up
-                                    received_connection_packet = true;
-                                    let _ = self
-                                        .connections
-                                        .senders
-                                        .get_mut(&handle)
-                                        .unwrap()
-                                        .send(ConnectionEvent::Proto(event));
+                                    let _ =
+                                        self.connections.senders.get_mut(&handle).unwrap().send(
+                                            match is_new_path {
+                                                true => ConnectionEvent::OverNewPath(event),
+                                                false => ConnectionEvent::Proto(event),
+                                            },
+                                        );
                                 }
                                 Some(DatagramEvent::Response(transmit)) => {
                                     respond(transmit, &response_buffer, socket);
@@ -838,10 +872,7 @@ impl RecvState {
                     }
                 }
                 Poll::Pending => {
-                    return Ok(PollProgress {
-                        received_connection_packet,
-                        keep_going: false,
-                    });
+                    return Ok(false);
                 }
                 // Ignore ECONNRESET as it's undefined in QUIC and may be injected by an
                 // attacker
@@ -853,10 +884,7 @@ impl RecvState {
                 }
             }
             if !self.recv_limiter.allow_work(|| runtime.now()) {
-                return Ok(PollProgress {
-                    received_connection_packet,
-                    keep_going: true,
-                });
+                return Ok(true);
             }
         }
     }
@@ -871,12 +899,4 @@ impl fmt::Debug for RecvState {
             .field("recv_limiter", &self.recv_limiter)
             .finish_non_exhaustive()
     }
-}
-
-#[derive(Default)]
-struct PollProgress {
-    /// Whether a datagram was routed to an existing connection
-    received_connection_packet: bool,
-    /// Whether datagram handling was interrupted early by the work limiter for fairness
-    keep_going: bool,
 }

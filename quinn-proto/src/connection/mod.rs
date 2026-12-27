@@ -4,6 +4,7 @@ use std::{
     convert::TryFrom,
     fmt, io, mem,
     net::{IpAddr, SocketAddr},
+    ops::Range,
     sync::Arc,
 };
 
@@ -64,6 +65,9 @@ use packet_builder::PacketBuilder;
 
 mod packet_crypto;
 use packet_crypto::{PrevCrypto, ZeroRttCrypto};
+
+mod path_watch;
+use path_watch::{Moves, PathWatch};
 
 mod paths;
 pub use paths::RttEstimator;
@@ -182,6 +186,12 @@ pub struct Connection {
     spin_enabled: bool,
     /// XRAY-PATCH 28: the spin bit is always 0 when not in use (nginx, quic-go)
     spin_zero: bool,
+    probed_when_heard: bool,
+    path_watch: PathWatch,
+    over_new_path: bool,
+    moved: bool,
+    moves: Moves,
+    lone_acks: u32,
     /// Outgoing spin bit state
     spin: bool,
     /// Packet number spaces: initial, handshake, 1-RTT
@@ -349,6 +359,12 @@ impl Connection {
                 && rng.random_ratio(7, 8)
                 && side.is_client()
                 && config.client_shape == crate::ClientShape::Quinn,
+            probed_when_heard: false,
+            path_watch: PathWatch::Off,
+            over_new_path: false,
+            moved: false,
+            moves: Moves::default(),
+            lone_acks: 0,
             spin_zero: side.is_server()
                 || matches!(
                     config.client_shape,
@@ -575,6 +591,8 @@ impl Connection {
         if let Some(challenge) = self.send_path_challenge(now, buf) {
             return Some(challenge);
         }
+
+        self.ask_for_an_ack();
 
         // If we need to send a probe, make sure we have something to send.
         let bare_probes = self.shakes_hands_as_nginx();
@@ -1034,15 +1052,17 @@ impl Connection {
             // Send an off-path PATH_RESPONSE. Prioritized over on-path data to ensure that path
             // validation can occur while the link is saturated.
             if space_id == SpaceId::Data && num_datagrams == 1 {
-                if let Some((token, remote)) = self.path_responses.pop_off_path(self.path.remote) {
+                if let Some(response) = self.path_responses.pop_off_path(self.path.remote) {
                     // `unwrap` guaranteed to succeed because `builder_storage` was populated just
                     // above.
                     let mut builder = builder_storage.take().unwrap();
-                    trace!("PATH_RESPONSE {:08x} (off-path)", token);
+                    trace!("PATH_RESPONSE {:08x} (off-path)", response.token);
                     buf.write(frame::FrameType::PATH_RESPONSE);
-                    buf.write(token);
+                    buf.write(response.token);
                     self.stats.frame_tx.path_response += 1;
-                    builder.pad_to(MIN_INITIAL_SIZE);
+                    if response.may_be_expanded_to(MIN_INITIAL_SIZE) {
+                        builder.pad_to(MIN_INITIAL_SIZE);
+                    }
                     builder.finish_and_track(
                         now,
                         self,
@@ -1054,7 +1074,7 @@ impl Connection {
                     );
                     self.stats.udp_tx.on_sent(1, buf.len());
                     return Some(Transmit {
-                        destination: remote,
+                        destination: response.remote,
                         size: buf.len(),
                         ecn: None,
                         segment_size: None,
@@ -1478,12 +1498,14 @@ impl Connection {
                     debug!("path validation failed");
                     if let Some((_, prev)) = self.prev_path.take() {
                         self.path = prev;
+                        self.set_loss_detection_timer(now);
                     }
                     self.path.challenge = None;
                     self.path.challenge_pending = false;
                 }
                 Timer::Pacing => trace!("pacing timer expired"),
                 Timer::MtuProbe => trace!("MTU probe due"),
+                Timer::PathWatch => self.on_path_watch_timeout(now),
                 Timer::PushNewCid => {
                     // Update `retire_prior_to` field in NEW_CONNECTION_ID frame
                     let num_new_cid = self.local_cid_state.on_cid_timeout().into();
@@ -1749,6 +1771,7 @@ impl Connection {
         now: Instant,
         space: SpaceId,
         number: u64,
+        came_over_path: bool,
         ack: frame::Ack,
     ) -> Result<(), TransportError> {
         if ack.largest >= self.spaces[space].next_packet_number {
@@ -1883,6 +1906,8 @@ impl Connection {
             self.path.came_late(now, late);
         }
 
+        // XRAY-PATCH 61: what was sent or answered over another path measures nothing on this one
+        let measured_from = self.path.measured_from;
         // XRAY-PATCH 53: where packets overtake each other the largest one is the one that did
         let oldest_acked = oldest_acked.map(|(packet, sent)| {
             let overtook = self.spaces[space].overtook(packet);
@@ -1890,15 +1915,18 @@ impl Connection {
         });
         let in_order = (oldest_told.into_iter().chain(oldest_acked))
             .min()
-            .filter(|_| space == SpaceId::Data && !ack_overtook)
+            .filter(|_| space == SpaceId::Data && !ack_overtook && came_over_path)
+            .filter(|&(packet, _)| packet >= measured_from)
             .and_then(|(_, sent)| sent)
             .map(|sent| now.saturating_duration_since(sent))
             .map(|rtt| self.path.reordering.confirmed(rtt));
         let measured = match self.path.reordering.is_seen() && space == SpaceId::Data {
             true => in_order,
-            false => (new_largest && ack_eliciting_acked).then(|| {
-                now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent)
-            }),
+            false => (new_largest
+                && ack_eliciting_acked
+                && came_over_path
+                && newly_acked.max() == Some(ack.largest))
+            .then(|| now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent)),
         };
         if let Some(rtt) = measured {
             let ack_delay = if space != SpaceId::Data || !new_largest {
@@ -1935,6 +1963,8 @@ impl Connection {
         if self.peer_completed_address_validation() {
             self.pto_count = 0;
         }
+        self.probed_when_heard = false;
+        self.watch_acked(now);
 
         // Explicit congestion notification
         if let (Some(neqo), Some(largest)) = (&mut self.path.neqo_ecn, newly_acked.max()) {
@@ -3265,7 +3295,7 @@ impl Connection {
                     self.read_crypto(packet.header.space(), &frame, payload_len)?;
                 }
                 Frame::Ack(ack) => {
-                    self.on_ack_received(now, packet.header.space(), 0, ack)?;
+                    self.on_ack_received(now, packet.header.space(), 0, true, ack)?;
                 }
                 Frame::Close(reason) => {
                     self.error = Some(reason.into());
@@ -3304,9 +3334,24 @@ impl Connection {
         let mut close = None;
         let payload_len = payload.len();
         let mut ack_eliciting = false;
+        let mut challenged = false;
         self.streams.received_at = Some(now); // XRAY-PATCH 47
-        for result in frame::Iter::new(payload)? {
+        if self.over_new_path {
+            self.on_heard_over_new_path(now);
+        }
+        let mut frames = frame::Iter::new(payload)?;
+        while let Some(result) = frames.next() {
             let frame = result?;
+            if challenged
+                && frames.is_empty()
+                && matches!(&frame, Frame::Stream(f) if f.data.last() == Some(&0))
+            {
+                trace!("stream data may end in padding, left for a retransmission");
+                self.spaces[SpaceId::Data]
+                    .pending_acks
+                    .leave_unacknowledged(number);
+                return Ok(());
+            }
             let span = match frame {
                 Frame::Padding => continue,
                 _ => Some(trace_span!("frame", ty = %frame.ty())),
@@ -3369,14 +3414,19 @@ impl Connection {
                     }
                 }
                 Frame::Ack(ack) => {
-                    self.on_ack_received(now, SpaceId::Data, number, ack)?;
+                    let came_over_path = !self.over_new_path && remote == self.path.remote;
+                    self.on_ack_received(now, SpaceId::Data, number, came_over_path, ack)?;
                 }
                 Frame::Padding | Frame::Ping => {}
                 Frame::Close(reason) => {
                     close = Some(reason);
                 }
+                Frame::PathChallenge(token) if self.answer_over_new_path(token) => {
+                    challenged = true;
+                }
                 Frame::PathChallenge(token) => {
-                    self.path_responses.push(number, token, remote);
+                    challenged = self.side.is_client();
+                    self.path_responses.push(number, token, remote, payload_len);
                     if remote == self.path.remote {
                         // PATH_CHALLENGE on active path, possible off-path packet forwarding
                         // attack. Send a non-probing packet to recover the active path.
@@ -3384,7 +3434,12 @@ impl Connection {
                             true => self.immediate_ack(),
                             false => self.ping(),
                         }
+                    } else {
+                        self.allow_probe();
                     }
+                }
+                Frame::PathResponse(token) if self.over_new_path => {
+                    self.measure_new_path(now, token);
                 }
                 Frame::PathResponse(token) => {
                     if self.path.challenge == Some(token) && remote == self.path.remote {
@@ -3588,6 +3643,14 @@ impl Connection {
             }
         }
 
+        if self.highest_space == SpaceId::Data
+            && !self.state.is_handshake()
+            && self.pto_count > 1
+            && !self.probed_when_heard
+        {
+            self.probed_when_heard = true;
+            self.allow_probe();
+        }
         let space = &mut self.spaces[SpaceId::Data];
         if space
             .pending_acks
@@ -3674,19 +3737,40 @@ impl Connection {
             Timer::PathValidation,
             now + 3 * cmp::max(self.pto(SpaceId::Data), prev_pto),
         );
+        self.set_loss_detection_timer(now);
     }
 
     /// Handle a change in the local address, i.e. an active migration
     pub fn local_address_changed(&mut self) {
-        self.update_rem_cid();
+        let next = self.rem_cids.next();
+        self.speak_from_new_address(next);
+    }
+
+    fn speak_from_new_address(&mut self, cid: Option<(ResetToken, Range<u64>)>) {
+        self.switch_rem_cid(cid);
+        self.path.measured_from = self.spaces[SpaceId::Data].next_packet_number;
         self.ping();
+        if self.highest_space == SpaceId::Data {
+            self.pto_count = 0;
+            self.allow_probe();
+        }
+        self.restart_path_watch();
+    }
+
+    fn allow_probe(&mut self) {
+        let space = &mut self.spaces[SpaceId::Data];
+        space.loss_probes = space.loss_probes.max(1);
     }
 
     /// Switch to a previously unused remote connection ID, if possible
     fn update_rem_cid(&mut self) {
-        let (reset_token, retired) = match self.rem_cids.next() {
-            Some(x) => x,
-            None => return,
+        let next = self.rem_cids.next();
+        self.switch_rem_cid(next);
+    }
+
+    fn switch_rem_cid(&mut self, next: Option<(ResetToken, Range<u64>)>) {
+        let Some((reset_token, retired)) = next else {
+            return;
         };
 
         // Retire the current remote CID and any CIDs we had to skip.
@@ -4753,6 +4837,8 @@ pub enum Event {
     DatagramReceived,
     /// One or more application datagrams have been sent after blocking
     DatagramsUnblocked,
+    /// [`Connection::take_path_degraded`] changed
+    PathWatched,
 }
 
 /// neqo `CryptoStates::init`'s first Initial packet number for the random
