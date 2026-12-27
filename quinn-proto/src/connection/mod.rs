@@ -1707,6 +1707,13 @@ impl Connection {
         self.max_pto = max_pto;
     }
 
+    /// XRAY-PATCH §64: whether the congestion window and the peer's
+    /// connection credit have room that no stream has data for.
+    pub fn wants_stream_data(&self) -> bool {
+        let next = self.path.in_flight.bytes + u64::from(self.path.current_mtu());
+        next < self.path.congestion.window() / 2 && self.streams.wants_data()
+    }
+
     /// See [`TransportConfig::send_window()`]
     pub fn set_send_window(&mut self, send_window: u64) {
         self.streams.set_send_window(send_window);
