@@ -495,11 +495,14 @@ impl ThinRetransmits {
     }
 }
 
+/// How many packets before one tell whether it overtook others
+const JUST_BEFORE: u64 = 32;
+
 /// XRAY-PATCH 53: whether most of the packets sent just before `packet`, of the last 32 at most, are
 /// among those still `on_their_way`, the latest first
 fn came_before_most(packet: u64, on_their_way: impl Iterator<Item = u64>) -> bool {
     on_their_way
-        .take_while(|&pn| packet - pn <= 32)
+        .take_while(|&pn| packet - pn <= JUST_BEFORE)
         .zip(1..)
         .any(|(pn, count)| 2 * count > packet - pn)
 }
@@ -551,6 +554,13 @@ impl Dedup {
 
     /// XRAY-PATCH 53: whether `packet` overtook others
     pub(super) fn overtook(&self, packet: u64) -> bool {
+        if self
+            .missing
+            .max()
+            .is_none_or(|last| last + JUST_BEFORE < packet)
+        {
+            return false;
+        }
         let missing = self.missing.iter().rev();
         let before = missing.flat_map(|range| (range.start..range.end.min(packet)).rev());
         came_before_most(packet, before)

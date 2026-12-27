@@ -6994,7 +6994,7 @@ fn a_controller_hears_of_packets_whatever_numbers_the_peer_skips() {
         }
         pair.drive_server();
         let unheard = (n + before).saturating_sub(heard());
-        assert!(unheard < 8192 + 200, "{unheard}");
+        assert!(unheard < 2048 + 200, "{unheard}");
     }
     let unheard = sent + 400 + before - heard();
     assert!(unheard <= 102, "{unheard}");

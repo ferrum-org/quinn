@@ -1126,9 +1126,12 @@ controller hears of them when the ACKs in order tell of them too (`told_early`).
 An ACK in order sent after the last early one tells of all of them, whatever it
 still lists. There may be no ACK in order at all: a peer that skips a packet
 number per packet makes every ACK look early, and the server kept a record of
-every packet it ever sent. So once 8192 packets wait (`MAX_TOLD_EARLY`, about
-half a megabyte), the next ACK counts as one in order and the controller hears of
-them. Packets that come 50 ms early at 200 Mbit/s ask for about 900.
+every packet it ever sent. So once 2048 packets wait (`MAX_TOLD_EARLY`), the next ACK counts as one in order
+and the controller hears of them. Such a peer costs a Hysteria server about 1 MB
+per connection, most of it BBR's record of the packets it has not heard of (100
+connections that skip numbers: 205 MB, honest ones: 110). Packets that come 50 ms early at
+200 Mbit/s ask for about 900. With 1% and 5% reordered at 400 Mbit/s, 1% at
+1 Gbit/s, all at 100 ms, 2048 is as fast as 8192, and 1024 is 15-20% slower at 400.
 
 Whether such a packet overtook others itself is judged when its ACK comes: later
 those before it may have been deemed lost. Leaving them out instead starved the
@@ -1178,7 +1181,7 @@ when a later one overtakes these they cannot be read: with 1% reordered at
 
 What a number counts from and the window change with an ACK or a loss only, so
 they are found then (`Connection::update_packet_numbers`) and not for each packet:
-a length is asked for three to five times per datagram sent, and looking for the
+a length is asked for more than twice per packet sent, and looking for the
 oldest unanswered packet each time was 0.9% of a Hysteria download.
 
 Nothing is remembered: a length that kept the depth of the reordering seen told

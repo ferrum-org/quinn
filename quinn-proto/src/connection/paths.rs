@@ -52,8 +52,8 @@ pub(super) struct PathData {
     pub(super) told_early: BTreeMap<u64, ToldEarly>,
     /// XRAY-PATCH 53: the last packet that brought such an ACK
     pub(super) last_early_ack: u64,
-    /// XRAY-PATCH 55: the congestion window as of the last ACK or loss
-    window_in_packets: u64,
+    /// XRAY-PATCH 55: of a client in Chrome's shape, the congestion window as of the last ACK or loss
+    window_in_packets: Option<u64>,
     /// Number of the first packet sent on this path
     ///
     /// Used to determine whether a packet was sent on an earlier path. Insufficient to determine if
@@ -81,7 +81,6 @@ impl PathData {
             .congestion_controller_factory
             .clone()
             .build(now, config.get_initial_mtu());
-        let window_in_packets = congestion.window() / u64::from(config.get_initial_mtu());
         Self {
             remote,
             rtt: RttEstimator::new(config.initial_rtt),
@@ -119,7 +118,7 @@ impl PathData {
             reordering: Reordering::default(),
             told_early: BTreeMap::new(),
             last_early_ack: 0,
-            window_in_packets,
+            window_in_packets: None,
             first_packet: None,
             #[cfg(feature = "qlog")]
             recovery_metrics: RecoveryMetrics::default(),
@@ -135,7 +134,6 @@ impl PathData {
     ) -> Self {
         let congestion = prev.congestion.clone_box();
         let smoothed_rtt = prev.rtt.get();
-        let window_in_packets = congestion.window() / u64::from(prev.current_mtu());
         Self {
             remote,
             rtt: prev.rtt,
@@ -154,7 +152,7 @@ impl PathData {
             reordering: prev.reordering,
             told_early: BTreeMap::new(),
             last_early_ack: 0,
-            window_in_packets,
+            window_in_packets: prev.window_in_packets,
             first_packet: None,
             #[cfg(feature = "qlog")]
             recovery_metrics: prev.recovery_metrics.clone(),
@@ -174,7 +172,9 @@ impl PathData {
             .clone()
             .build(now, config.get_initial_mtu());
         self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
-        self.update_window_in_packets();
+        if self.window_in_packets.is_some() {
+            self.update_window_in_packets();
+        }
         self.pacing = Pacer::new(
             self.rtt.get(),
             self.congestion.initial_window(),
@@ -234,24 +234,19 @@ impl PathData {
     }
 
     /// XRAY-PATCH 55: the number of a 0-RTT or 1-RTT packet, as long as Chrome or nginx makes it
-    pub(super) fn packet_number(
-        &self,
-        n: u64,
-        space: &PacketSpace,
-        like_chrome: bool,
-    ) -> PacketNumber {
-        match like_chrome {
-            true => {
-                let unanswered = n.saturating_sub(space.awaited);
-                PacketNumber::like_chrome(n, unanswered.max(self.window_in_packets))
+    pub(super) fn packet_number(&self, n: u64, space: &PacketSpace) -> PacketNumber {
+        match self.window_in_packets {
+            Some(window) => {
+                PacketNumber::like_chrome(n, n.saturating_sub(space.awaited).max(window))
             }
-            false => PacketNumber::new(n, space.awaited.saturating_sub(1)),
+            None => PacketNumber::new(n, space.awaited.saturating_sub(1)),
         }
     }
 
-    /// XRAY-PATCH 55: to call once an ACK or a loss is dealt with
+    /// XRAY-PATCH 55: to call for a client in Chrome's shape once an ACK or a loss is dealt with
     pub(super) fn update_window_in_packets(&mut self) {
-        self.window_in_packets = self.congestion.window() / u64::from(self.current_mtu());
+        let window = self.congestion.window() / u64::from(self.current_mtu());
+        self.window_in_packets = Some(window);
     }
 
     /// XRAY-PATCH §14: the estimate for a controller, `None` before a sample
@@ -400,7 +395,7 @@ pub(super) struct Reordering {
 
 /// XRAY-PATCH 53: how many of them are kept from a controller at most: a peer that skips packet
 /// numbers makes every ACK look like one that overtook others
-pub(super) const MAX_TOLD_EARLY: usize = 8192;
+pub(super) const MAX_TOLD_EARLY: usize = 2048;
 
 /// XRAY-PATCH 53: a packet acknowledged by an ACK that overtook others
 #[derive(Copy, Clone)]

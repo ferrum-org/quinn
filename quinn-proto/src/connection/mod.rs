@@ -448,6 +448,9 @@ impl Connection {
             // Its ECN marks (patch 27).
             this.path.neqo_ecn = Some(NeqoEcn::new());
         }
+        if this.is_like_chrome() {
+            this.path.update_window_in_packets();
+        }
         if path_validated {
             this.on_path_validated();
         }
@@ -643,8 +646,10 @@ impl Connection {
             // don't account for coalesced packets potentially occupying space because frames can
             // always spill into the next datagram.
             let pn = self.packet_number_filter.peek(&self.spaces[SpaceId::Data]);
-            let frame_space_1rtt =
-                segment_size.saturating_sub(self.predict_1rtt_overhead(Some(pn)));
+            let frame_space_1rtt = match space_id {
+                SpaceId::Data => segment_size.saturating_sub(self.predict_1rtt_overhead(Some(pn))),
+                _ => 0,
+            };
 
             // Is there data or a close message to send in this space?
             let can_send = self.space_can_send(space_id, frame_space_1rtt);
@@ -1817,14 +1822,12 @@ impl Connection {
         let mut oldest_acked = None;
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
-                if info.ack_eliciting && info.path_generation == self.path.generation() {
-                    oldest_acked.get_or_insert((packet, info.time_sent));
-                }
                 ect0_acked += usize::from(info.ect0);
                 if space == SpaceId::Data
                     && info.ack_eliciting
                     && info.path_generation == self.path.generation()
                 {
+                    oldest_acked.get_or_insert((packet, info.time_sent));
                     let size = u64::from(info.size);
                     match is_early {
                         true => {
@@ -4440,7 +4443,7 @@ impl Connection {
         let pn_len = match pn {
             Some(pn) => self
                 .path
-                .packet_number(pn, &self.spaces[SpaceId::Data], self.is_like_chrome())
+                .packet_number(pn, &self.spaces[SpaceId::Data])
                 .len(),
             // Upper bound
             None => 4,
