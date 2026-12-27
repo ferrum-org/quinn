@@ -102,11 +102,10 @@ impl CidQueue {
         Some(self.switch_to(next))
     }
 
-    /// Take a CID that was never used for the probes from another address, return whether there is one
-    pub(crate) fn start_probe(&mut self) -> bool {
+    /// Take a CID that was never used for the probes from another address, if there is one
+    pub(crate) fn start_probe(&mut self) {
         debug_assert!(self.probe.is_none());
         self.probe = self.take_unused();
-        self.probe.is_some()
     }
 
     /// Give up the CID of the probes, return its sequence number to retire
@@ -140,10 +139,6 @@ impl CidQueue {
         })
     }
 
-    pub(crate) fn has_unused(&self) -> bool {
-        self.iter_unused().next().is_some()
-    }
-
     /// Replace the initial CID
     pub(crate) fn update_initial_cid(&mut self, cid: ConnectionId) {
         debug_assert_eq!(self.active.0, 0);
@@ -155,9 +150,9 @@ impl CidQueue {
         self.active.1.0
     }
 
-    /// Return the CID of the probes from another address
-    pub(crate) fn probe(&self) -> Option<ConnectionId> {
-        self.probe.map(|(_, (cid, _))| cid)
+    /// Return the CID of the probes from another address, the active one if the peer gave no other
+    pub(crate) fn probe(&self) -> ConnectionId {
+        self.probe.unwrap_or(self.active).1.0
     }
 
     /// Return the sequence number of active remote CID

@@ -11,30 +11,22 @@ const DEGRADED_AFTER_PTOS: u32 = 4;
 const MAX_BACKOFF_EXPONENT: u32 = 8;
 const MAX_LONE_ACKS: u32 = 4;
 const MOVES_IN_A_ROW: u32 = 4;
-const MOVES_ARE_FORGOTTEN_AFTER: Duration = Duration::from_secs(60);
+const PAUSE_PER_MOVE: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Default)]
 pub(super) struct Moves {
-    in_a_row: u32,
-    last: Option<Instant>,
+    forgotten_at: Option<Instant>,
 }
 
 impl Moves {
-    fn are_old(&self, now: Instant) -> bool {
-        self.last
-            .is_none_or(|last| now >= last + MOVES_ARE_FORGOTTEN_AFTER)
-    }
-
     fn allow_another(&self, now: Instant) -> bool {
-        self.in_a_row < MOVES_IN_A_ROW || self.are_old(now)
+        self.forgotten_at
+            .is_none_or(|at| at <= now + PAUSE_PER_MOVE * (MOVES_IN_A_ROW - 1))
     }
 
     fn count(&mut self, now: Instant) {
-        if self.are_old(now) {
-            self.in_a_row = 0;
-        }
-        self.in_a_row += 1;
-        self.last = Some(now);
+        let earlier = self.forgotten_at.map_or(now, |at| at.max(now));
+        self.forgotten_at = Some(earlier + PAUSE_PER_MOVE);
     }
 }
 
@@ -86,9 +78,8 @@ impl Connection {
         if matches!(self.path_watch, PathWatch::Off | PathWatch::Probing(_)) {
             return;
         }
-        if self.rem_cids.start_probe() {
-            self.ask_over_both(now, 0);
-        }
+        self.rem_cids.start_probe();
+        self.ask_over_both(now, 0);
     }
 
     fn ask_over_both(&mut self, now: Instant, round: u32) {
@@ -108,13 +99,9 @@ impl Connection {
     }
 
     fn may_leave_path(&self, now: Instant) -> bool {
-        self.side.is_client()
-            && self.knows_its_peer()
+        self.knows_its_peer()
             && self.moves.allow_another(now)
-            && self.state.is_established()
-            && self.spaces[SpaceId::Handshake].crypto.is_none()
             && !self.peer_params.disable_active_migration
-            && self.rem_cids.has_unused()
     }
 
     pub(super) fn on_path_watch_timeout(&mut self, now: Instant) {
@@ -233,14 +220,11 @@ impl Connection {
         let PathWatch::Probing(probe) = &mut self.path_watch else {
             return None;
         };
-        if !self.state.is_established() {
-            return None;
-        }
         let (frame, token) = match mem::take(&mut probe.queued) {
             true => (frame::FrameType::PATH_CHALLENGE, self.rng.random()),
             false => (frame::FrameType::PATH_RESPONSE, probe.response.take()?),
         };
-        let cid = self.rem_cids.probe()?;
+        let cid = self.rem_cids.probe();
         let size = match self.config.client_shape.is_chrome() {
             true => self.config.get_initial_mtu(),
             false => MIN_INITIAL_SIZE,
@@ -265,6 +249,14 @@ impl Connection {
             segment_size: None,
             src_ip: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lose_spare_cids(&mut self) {
+        self.rem_cids.start_probe();
+        while self.rem_cids.drop_probe().is_some() {
+            self.rem_cids.start_probe();
+        }
     }
 
     #[cfg(test)]

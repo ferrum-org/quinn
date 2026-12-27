@@ -1144,13 +1144,18 @@ called.
   probes is kept apart from the active one and from the unused ones; the move
   takes it on, and a client that stops asking retires it, so that the server
   gives another. A Chrome-shaped client may hold two at a time.
+- Without a spare ID it asks and moves under the one it has, as after
+  `local_address_changed`: on the wire a NAT that gave the flow another port.
+  quic-go gives none for the ID with sequence number 0, so with a Go server a
+  Chrome-shaped client has no spare left after its first move, and used to stay on
+  the next path that died.
 - It moves four times in a row at most, as Chrome does in a session's whole life
-  (`kMaxReadersPerQuicSession`), and again once the last move is a minute old. Who
-  drops every flow would otherwise get a new port from it each time.
+  (`kMaxReadersPerQuicSession`), and gets one move back every 15 s, so four a
+  minute. Who drops every flow would otherwise get a new port from it each time;
+  a NAT that forgets the flow every 15 s or more rarely is left every time.
 - It neither watches nor asks before `set_max_pto` (§50) told that the server has
   authenticated: a stranger's server gets no other packets than a browser's.
-- It does not ask before the handshake is confirmed, with
-  `disable_active_migration`, or without a spare connection ID.
+- It does not ask with `disable_active_migration`.
 - A client that only downloads sends nothing that is acknowledged. Every fifth
   packet with an ACK alone takes a PING if nothing else is in flight. quic-go
   (`MaxNonAckElicitingAcks`) and QUICHE do so every 20th, too seldom here: with
@@ -1172,7 +1177,10 @@ Tests: `tests::a_dead_path_is_left_for_one_that_answers`,
 `tests::a_server_that_did_not_authenticate_is_not_asked_elsewhere`,
 `tests::an_idle_connection_does_not_watch_its_path`,
 `tests::a_client_that_only_downloads_notices_a_dead_path`,
-`tests::who_kills_every_path_gets_no_more_than_four_moves_a_minute`,
+`tests::who_kills_every_path_gets_four_moves_in_a_row_and_four_a_minute`,
+`tests::a_nat_that_forgets_again_and_again_is_left_each_time_without_a_spare_connection_id`,
+`tests::a_server_that_followed_a_probe_is_answered_where_it_asks`,
+`tests::a_server_heard_at_the_new_address_alone_says_nothing_for_the_old_path`,
 `tests::a_full_window_holds_no_answer_to_a_challenge_back`,
 `tests::an_answer_to_a_challenge_is_no_amplification`, and quinn's
 `tests::a_client_is_heard_at_the_address_it_left`.
@@ -1200,7 +1208,7 @@ Test: `connection::assembler::test::a_read_without_a_tail_allocates_nothing`.
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (435 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (441 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),
