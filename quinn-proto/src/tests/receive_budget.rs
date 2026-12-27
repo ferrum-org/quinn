@@ -470,3 +470,68 @@ fn what_is_unread_is_told_by_stream_and_the_window_follows_the_reader() {
     }
     assert_eq!(pool.promised.load(SeqCst), 0);
 }
+
+#[test]
+fn data_past_what_is_allowed_is_not_acknowledged_and_comes_again() {
+    let _guard = subscribe();
+    const ALLOWED: usize = 64 << 10;
+    const PACKET: usize = 1500;
+    let (mut pair, client, server) = pair_on(&Pool::new(0), 1 << 20, 4 << 20);
+    let [bulk, asks] = std::array::from_fn(|_| pair.client_streams(client).open(Dir::Uni).unwrap());
+    write(&mut pair, client, bulk, 1);
+    assert_eq!(read(&mut pair, server, bulk, usize::MAX), 1);
+
+    pair.server_conn_mut(server).allow_receiving(ALLOWED as u64);
+    let mut sent = 0;
+    for _ in 0..32 {
+        sent += (pair.client_send(client, bulk).write(&[7; 32 << 10])).unwrap_or(0);
+        pair.drive_bounded();
+    }
+    assert!(sent > ALLOWED + 4 * PACKET);
+    let now = pair.time;
+    let (held, _) = pair.server_conn_mut(server).unread(now);
+    assert!(
+        (ALLOWED..ALLOWED + PACKET).contains(&(held as usize)),
+        "{held}"
+    );
+    assert!(!pair.client_conn_mut(client).is_closed());
+
+    pair.client_send(client, asks).reset(VarInt(3)).unwrap();
+    let back = pair.server_streams(server).open(Dir::Uni).unwrap();
+    pair.server_send(server, back).write(b"up").unwrap();
+    pair.drive_bounded();
+    let mut up = pair.client_recv(client, back);
+    let mut chunks = up.read(true).unwrap();
+    assert_eq!(chunks.next(8).unwrap().unwrap().bytes[..], b"up"[..]);
+    let _ = chunks.finalize();
+
+    pair.server_conn_mut(server).allow_receiving(u64::MAX);
+    pair.drive();
+    let whole = read(&mut pair, server, bulk, usize::MAX);
+    assert_eq!(whole, sent);
+}
+
+#[test]
+fn a_connections_window_shrinks_and_comes_back_no_larger_than_the_first() {
+    let _guard = subscribe();
+    const FIRST: usize = 1 << 20;
+    const LIMIT: usize = 256 << 10;
+    let (mut pair, client, server) = pair_on(&Pool::new(0), FIRST as u32, FIRST as u32);
+    let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+    let full = |pair: &mut Pair| {
+        let wrote = write(pair, client, s, 4 * FIRST);
+        assert_eq!(read(pair, server, s, usize::MAX), wrote);
+        wrote
+    };
+    pair.server_conn_mut(server)
+        .limit_receive_window(LIMIT as u64);
+    assert_eq!(full(&mut pair), FIRST);
+    for _ in 0..3 {
+        assert_eq!(full(&mut pair), LIMIT);
+    }
+    pair.server_conn_mut(server).limit_receive_window(u64::MAX);
+    pair.drive();
+    for _ in 0..3 {
+        assert_eq!(full(&mut pair), FIRST);
+    }
+}

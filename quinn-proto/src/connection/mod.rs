@@ -1773,6 +1773,23 @@ impl Connection {
         }
     }
 
+    /// XRAY-PATCH 65: the connection's window from now on, the first one at the most. Credit
+    /// the peer has past it stays and is not renewed. Returns whether there is more to announce.
+    pub fn limit_receive_window(&mut self, limit: u64) -> bool {
+        let raised = self.streams.limit_receive_window(limit);
+        if raised {
+            self.spaces[SpaceId::Data].pending.max_data = true;
+        }
+        raised
+    }
+
+    /// XRAY-PATCH 65: takes `bytes` more of stream data, then none until the next call; at first
+    /// there is no limit. A packet with stream data past them is not acknowledged, as if it were
+    /// lost, so the peer slows down and sends it again. Its other frames count.
+    pub fn allow_receiving(&mut self, bytes: u64) {
+        self.streams.may_receive = bytes;
+    }
+
     /// XRAY-PATCH 65: how much more the peer may send on all streams together.
     pub fn credit_left(&self) -> u64 {
         self.streams.credit_left()
@@ -3357,6 +3374,7 @@ impl Connection {
         if self.over_new_path {
             self.on_heard_over_new_path(now);
         }
+        let mut is_refused = false;
         let mut frames = frame::Iter::new(payload)?;
         while let Some(result) = frames.next() {
             let frame = result?;
@@ -3419,6 +3437,9 @@ impl Connection {
             match frame {
                 Frame::Crypto(frame) => {
                     self.read_crypto(SpaceId::Data, &frame, payload_len)?;
+                }
+                Frame::Stream(frame) if self.streams.refuses(&frame) => {
+                    is_refused = true;
                 }
                 Frame::Stream(frame) => {
                     if self.streams.received(frame, payload_len)?.should_transmit() {
@@ -3670,7 +3691,9 @@ impl Connection {
             self.allow_probe();
         }
         let space = &mut self.spaces[SpaceId::Data];
-        if space
+        if is_refused {
+            space.pending_acks.leave_unacknowledged(number);
+        } else if space
             .pending_acks
             .packet_received(now, number, ack_eliciting, &space.dedup)
         {

@@ -1403,12 +1403,29 @@ extension has 50 MB for everything) needs three things:
   holds, how long its reader has taken nothing and how much it takes a second. A
   reader that waits for data, past a lost packet too, is not listed.
 
-Test: `tests::receive_budget::what_is_unread_is_told_by_stream_and_the_window_follows_the_reader`.
+Several connections promise more together than one does (Chrome's Initial gives
+each 15 MiB), so two more calls let the application keep them all within one sum:
+
+- `limit_receive_window` lowers the connection's window. Credit already given
+  stays, and is not renewed until the reader is back under the new window. The
+  first window is the most it can be raised to again.
+- `allow_receiving` says how much more stream data the connection takes at all,
+  given credit or not. A packet with stream data past it is processed but for
+  that data and is not acknowledged. The peer sees a loss: it slows down and
+  sends the data again. ACKs, resets and flow control go on, so uploads and the
+  path are not affected, which they are if the socket is not read. The price is
+  what the peer sends in vain, so it is a last resort, for credit that cannot be
+  taken back.
+
+Tests, in `tests::receive_budget`:
+`what_is_unread_is_told_by_stream_and_the_window_follows_the_reader`,
+`a_connections_window_shrinks_and_comes_back_no_larger_than_the_first`,
+`data_past_what_is_allowed_is_not_acknowledged_and_comes_again`.
 
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (461 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (463 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

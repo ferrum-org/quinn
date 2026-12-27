@@ -265,6 +265,13 @@ impl Assembler {
         self.compact(1, 5)
     }
 
+    /// XRAY-PATCH 65: what comes next leaves a gap, so the last buffer needs no room.
+    pub(super) fn expect_gap(&mut self) {
+        if self.tail.room() > self.tail.bytes.len() / 8 {
+            self.tail.bytes = BytesMut::from(&self.tail.bytes[..]);
+        }
+    }
+
     fn push_tail(&mut self) {
         if self.tail.bytes.is_empty() {
             return;

@@ -117,6 +117,8 @@ pub struct StreamsState {
     pub(super) max_data: u64,
     /// The initial receive window
     receive_window: u64,
+    first_receive_window: u64,
+    pub(crate) may_receive: u64,
     /// Limit on incoming data, which is transmitted through `MAX_DATA` frames
     local_max_data: u64,
     /// The last value of `MAX_DATA` which had been queued for transmission in
@@ -217,6 +219,8 @@ impl StreamsState {
             connection_blocked: VecDeque::new(),
             max_data: 0,
             receive_window: receive_window.into(),
+            first_receive_window: receive_window.into(),
+            may_receive: u64::MAX,
             local_max_data: receive_window.into(),
             sent_max_data: receive_window,
             data_sent: 0,
@@ -360,6 +364,9 @@ impl StreamsState {
             return Ok(ShouldTransmit(false));
         }
 
+        if self.may_receive < u64::MAX {
+            self.may_receive = self.may_receive.saturating_sub(frame.data.len() as u64);
+        }
         let is_next = frame.offset <= rs.assembler.bytes_read();
         let (new_bytes, closed) = rs.ingest(
             frame,
@@ -1099,6 +1106,22 @@ impl StreamsState {
         expanded
     }
 
+    /// XRAY-PATCH 65: see [`crate::Connection::limit_receive_window`].
+    pub(crate) fn limit_receive_window(&mut self, limit: u64) -> bool {
+        let window = limit.min(self.first_receive_window);
+        let owed = self.receive_window_shrink_debt;
+        let had = self.local_max_data;
+        if window < self.receive_window {
+            self.receive_window_shrink_debt = owed + self.receive_window - window;
+        } else {
+            let more = window - self.receive_window;
+            self.receive_window_shrink_debt = owed.saturating_sub(more);
+            self.local_max_data += more.saturating_sub(owed);
+        }
+        self.receive_window = window;
+        self.local_max_data > had
+    }
+
     pub(super) fn insert(&mut self, remote: bool, id: StreamId) {
         let bi = id.dir() == Dir::Bi;
         // bidirectional OR (unidirectional AND NOT remote)
@@ -1242,6 +1265,18 @@ impl StreamsState {
             self.awaiting_room.pop();
         }
         covered
+    }
+
+    /// XRAY-PATCH 65: see [`crate::Connection::allow_receiving`].
+    pub(crate) fn refuses(&mut self, frame: &frame::Stream) -> bool {
+        if self.may_receive > 0 || frame.data.is_empty() {
+            return false;
+        }
+        let stream = self.recv.get_mut(&frame.id).and_then(|rs| rs.as_mut());
+        if let Some(rs) = stream.and_then(|rs| rs.as_open_recv_mut()) {
+            rs.assembler.expect_gap();
+        }
+        true
     }
 
     /// XRAY-PATCH 65: see [`crate::Connection::credit_left`].
