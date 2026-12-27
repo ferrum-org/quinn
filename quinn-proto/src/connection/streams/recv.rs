@@ -174,12 +174,11 @@ impl Recv {
         if !self.final_offset_unknown() {
             self.loan.close(held);
         }
-        self.weigh(lender);
         self.loan.covered(held) - covered
     }
 
-    pub(super) fn weigh(&mut self, lender: &Lender) {
-        self.loan.weigh(lender, self.assembler.memory() as u64);
+    pub(super) fn weigh(&mut self, lender: &Lender) -> bool {
+        self.loan.weigh(lender, self.assembler.memory() as u64)
     }
 
     /// XRAY-PATCH 47: whether the reader waits for `frame`, so that it is not held.

@@ -371,11 +371,14 @@ impl StreamsState {
         self.data_recvd = self.data_recvd.saturating_add(new_bytes);
 
         if !rs.stopped {
-            let covered = self.lender.as_ref().map(|lender| {
+            let covered = self.lender.as_mut().map(|lender| {
                 if is_next {
                     rs.earned.arrived(self.received_at);
                 }
                 let covered = rs.hold(lender, new_bytes, self.received_at);
+                if rs.weigh(lender) {
+                    lender.ask_patience();
+                }
                 if rs.is_short() && !mem::replace(&mut rs.awaits_room, true) {
                     self.awaiting_room.push(id);
                 }
@@ -1242,8 +1245,8 @@ impl StreamsState {
 
     /// XRAY-PATCH 47: whether the memory of the application has no room for `frame`,
     /// which would only be held.
-    pub(crate) fn has_no_room_for(&self, frame: &frame::Stream) -> bool {
-        let Some(patience) = self.lender.as_ref().and_then(Lender::patience) else {
+    pub(crate) fn has_no_room_for(&mut self, frame: &frame::Stream) -> bool {
+        let Some(patience) = self.lender.as_mut().and_then(Lender::patience) else {
             return false;
         };
         let stands = |rs: &Recv| {

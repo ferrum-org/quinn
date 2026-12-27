@@ -995,13 +995,16 @@ HTTP/3 connections take from the one its HTTP/2 connections do.
   buffers, their unused ends, what a small piece keeps of a larger buffer, and the
   records of the pieces (`Assembler::memory`), promised windows and the first 64 KiB of
   a stream included. Within 2% of what the allocator was asked for. A piece of
-  2 bytes weighs about 170. Test: `memory_is_what_the_buffers_take`.
+  2 bytes weighs about 170. Told in steps of 4 KiB for each stream, 4 to 12 KiB too much
+  and never too little: told for every packet it cost an upload 1.7% of its CPU.
+  Test: `memory_is_what_the_buffers_take`.
 - What the transport parameters promise cannot be refused by credit: a client may fill
   `initial_max_data` on every connection whatever the budget has left. So a STREAM
   frame its reader does not wait for is dropped once what the stream holds has stood
   for `ReceiveAccount::patience` (zero: from any stream), and its packet is not
   acknowledged: the peer sends it again, no stream breaks and no
-  byte is lost. The next byte of a stream that is being read, what was read before and
+  byte is lost. The account is asked when a stream tells more, and at every frame only
+  after it has named a patience. The next byte of a stream that is being read, what was read before and
   the rest of the packet are taken as ever. The peer takes it for loss and slows down,
   so who only repairs a loss must not meet it: with a patience of zero for all who held
   2 MiB an upload at 600 ms and 3% loss fell from 4.9 to 0.3 Mbit/s and broke; its

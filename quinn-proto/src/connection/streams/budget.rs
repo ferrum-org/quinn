@@ -9,6 +9,7 @@ const READ_WITHIN: Duration = Duration::from_secs(1);
 const READ_WITHIN_RTTS: u32 = 4;
 const FREELY: u64 = 1 << 20;
 const WAITED_PART: u32 = 4;
+const TOLD_EVERY: u64 = 4 << 10;
 
 /// XRAY-PATCH 47: a connection's use of the application's memory for what peers
 /// send and it has not read ([`TransportConfig::receive_account`]).
@@ -24,7 +25,8 @@ pub trait ReceiveAccount: Debug + Send + Sync {
     /// Gives `bytes` taken before back.
     fn give(&self, bytes: u64);
     /// The memory of the unread data changed by `by`, whether taken before or promised
-    /// by the transport parameters. Called with the connection locked.
+    /// by the transport parameters. Told in steps of some KiB for each stream, never too
+    /// little, with the connection locked.
     fn holds(&self, by: i64) {
         let _ = by;
     }
@@ -40,6 +42,7 @@ pub trait ReceiveAccount: Debug + Send + Sync {
 pub(super) struct Lender {
     account: Arc<dyn ReceiveAccount>,
     start: u64,
+    patience: Option<Duration>,
 }
 
 impl Lender {
@@ -47,11 +50,20 @@ impl Lender {
         Self {
             account,
             start: Self::start(receive_window),
+            patience: None,
         }
     }
 
-    pub(super) fn patience(&self) -> Option<Duration> {
-        self.account.patience()
+    /// Asks the account for its patience, which matters to who holds more than before.
+    pub(super) fn ask_patience(&mut self) {
+        self.patience = self.account.patience();
+    }
+
+    pub(super) fn patience(&mut self) -> Option<Duration> {
+        if self.patience.is_some() {
+            self.ask_patience();
+        }
+        self.patience
     }
 
     pub(super) fn set_receive_window(&mut self, receive_window: u64) {
@@ -168,15 +180,21 @@ impl Earned {
 #[derive(Debug)]
 struct Memory {
     account: Arc<dyn ReceiveAccount>,
-    bytes: u64,
+    told: u64,
 }
 
 impl Memory {
-    fn change(&mut self, bytes: u64) {
-        if bytes != self.bytes {
-            self.account.holds(bytes as i64 - self.bytes as i64);
-            self.bytes = bytes;
+    fn change(&mut self, bytes: u64) -> bool {
+        let grows = bytes > self.told;
+        if grows || bytes + 2 * TOLD_EVERY < self.told {
+            self.tell(bytes + TOLD_EVERY);
         }
+        grows
+    }
+
+    fn tell(&mut self, bytes: u64) {
+        self.account.holds(bytes as i64 - self.told as i64);
+        self.told = bytes;
     }
 }
 
@@ -205,7 +223,7 @@ impl Loan {
 
     /// What the end of the stream gives back.
     pub(super) fn taken(&self) -> u64 {
-        let memory = self.memory.as_ref().map_or(0, |memory| memory.bytes);
+        let memory = self.memory.as_ref().map_or(0, |memory| memory.told);
         self.counted.max(memory)
     }
 
@@ -241,13 +259,13 @@ impl Loan {
         }
     }
 
-    /// The stream holds `bytes` of memory.
-    pub(super) fn weigh(&mut self, lender: &Lender, bytes: u64) {
+    /// The stream holds `bytes` of memory; whether that is more than was told.
+    pub(super) fn weigh(&mut self, lender: &Lender, bytes: u64) -> bool {
         let memory = self.memory.get_or_insert_with(|| Memory {
             account: lender.account.clone(),
-            bytes: 0,
+            told: 0,
         });
-        memory.change(bytes);
+        memory.change(bytes)
     }
 
     pub(super) fn settle(&mut self, held: u64) {
@@ -267,7 +285,7 @@ impl Loan {
     pub(super) fn release(&mut self) {
         self.close(0);
         if let Some(memory) = &mut self.memory {
-            memory.change(0);
+            memory.tell(0);
         }
     }
 
