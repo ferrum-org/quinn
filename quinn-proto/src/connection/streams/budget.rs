@@ -55,7 +55,7 @@ pub(super) struct Earned {
     window: u64,
     read: u64,
     since: Option<Instant>,
-    has_read_a_window: bool,
+    has_earned: bool,
     last: Option<Instant>,
     pause: Duration,
     is_dry: bool,
@@ -78,6 +78,7 @@ impl Earned {
     pub(super) fn inherit(&mut self, window: u64, most: u64) -> u64 {
         let growth = window.min(FREELY).saturating_sub(self.window).min(most);
         self.window += growth;
+        self.has_earned |= growth > 0;
         growth
     }
 
@@ -112,7 +113,7 @@ impl Earned {
         let since = *self.since.get_or_insert(now);
         if read > 0 {
             let last = self.last.replace(now).unwrap_or(now);
-            if self.has_read_a_window {
+            if self.has_earned {
                 self.pause = self.pause.max(now.saturating_duration_since(last));
             }
         }
@@ -126,7 +127,7 @@ impl Earned {
         } else if self.read < window {
             return;
         } else if took < within {
-            self.has_read_a_window = true;
+            self.has_earned = true;
             if window < FREELY || self.waited * WAITED_PART >= took {
                 self.window = self.window.max(window.saturating_mul(2));
             }
