@@ -1376,10 +1376,11 @@ behind its own.
   strict turns gave half of a window of four packets to the bulk.
 - A flow that starts to send much takes what it has ahead along to the others,
   or its new datagrams would overtake them, which QUIC inside takes for loss.
-- A full queue drops the oldest message of a flow that sends more while it holds
-  over three quarters of it, else the oldest of the longer side. The quarter is
-  what a frame of a video fits in. A message goes whole, unless its first
-  fragment has left already; then the rest follows it.
+- A full queue drops the oldest message of the flow that sends, if that has held
+  over three quarters of it for 100 ms, else the oldest of the longer side. The
+  quarter is what a frame of a video fits in, the 100 ms what its key frame
+  needs to pass. A message goes whole, unless its first fragment has left
+  already; then the rest follows it.
 
 The sender keeps the state of a flow (`DatagramFlow`), so the queue has no
 table of them to search, bound or empty. Shares are not equal on purpose: a

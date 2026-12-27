@@ -50,7 +50,7 @@ impl Datagrams<'_> {
     /// Queue the `fragments` of one message of `flow` for immediate transmission
     ///
     /// A flow that lately sent little goes ahead of the others. A full queue discards its oldest
-    /// message, whole, or the oldest of `flow` if that holds more than three quarters of it.
+    /// message, whole, or the oldest of `flow` if that has long held most of it.
     pub fn send_message(
         &mut self,
         now: Instant,
@@ -252,6 +252,7 @@ impl DatagramBuffer {
 const TURN: usize = 1200;
 const LITTLE: usize = 8 * 1024;
 const LATELY: Duration = Duration::from_millis(500);
+const KEY_FRAME: Duration = Duration::from_millis(100);
 const KEPT_CAPACITY: usize = 64;
 
 fn queued_size(data: &Bytes) -> usize {
@@ -267,6 +268,7 @@ pub struct DatagramFlow {
     since: Instant,
     sends_much: bool,
     waits_with_others: bool,
+    fills_queue_since: Option<Instant>,
 }
 
 impl DatagramFlow {
@@ -278,6 +280,7 @@ impl DatagramFlow {
             since: now,
             sends_much: false,
             waits_with_others: false,
+            fills_queue_since: None,
         }
     }
 
@@ -291,6 +294,15 @@ impl DatagramFlow {
         self.waits_with_others =
             self.sends_much || self.waits_with_others && self.held.load(Relaxed) > 0;
         !self.waits_with_others
+    }
+
+    fn floods(&mut self, now: Instant, capacity: usize) -> bool {
+        if self.held.load(Relaxed) <= capacity / 4 * 3 {
+            self.fills_queue_since = None;
+            return false;
+        }
+        let since = *self.fills_queue_since.get_or_insert(now);
+        now.saturating_duration_since(since) >= KEY_FRAME
     }
 }
 
@@ -422,22 +434,22 @@ impl DatagramQueue {
         let size = message.size();
         let was_ahead = !flow.waits_with_others;
         let is_ahead = flow.goes_ahead(now, size);
+        let held = flow.held.clone();
         let is_own = |x: &Message| {
-            let held = x.held_by_flow.as_ref();
-            held.is_some_and(|held| Arc::ptr_eq(held, &flow.held))
+            let of = x.held_by_flow.as_ref();
+            of.is_some_and(|of| Arc::ptr_eq(of, &held))
         };
-        let held = || flow.held.load(Relaxed);
-        if was_ahead && !is_ahead && held() > 0 {
+        if was_ahead && !is_ahead && held.load(Relaxed) > 0 {
             self.ahead.move_messages(is_own, &mut self.others);
         }
-        while self.used() + size > capacity && held() > capacity / 4 * 3 {
+        while flow.floods(now, capacity) && self.used() + size > capacity {
             let Some(oldest) = self.others.messages.iter().position(is_own) else {
                 break;
             };
             self.others.drop_message(oldest);
         }
-        flow.held.store(held() + size, Relaxed);
-        message.held_by_flow = Some(flow.held.clone());
+        held.store(held.load(Relaxed) + size, Relaxed);
+        message.held_by_flow = Some(held);
         self.push(message, is_ahead, capacity);
     }
 
@@ -633,11 +645,12 @@ mod tests {
 
     #[test]
     fn a_flood_that_fills_the_queue_loses_its_own_oldest() {
-        let now = Instant::now();
+        let start = Instant::now();
         let mut queue = DatagramQueue::default();
-        let (mut bulk, mut video) = (Sender::new(1, now), Sender::new(2, now));
+        let (mut bulk, mut video) = (Sender::new(1, start), Sender::new(2, start));
         let mut arrived = 0;
         for n in 0..5000 {
+            let now = start + n * Duration::from_micros(200);
             if n % 250 == 0 {
                 video.send(&mut queue, now, &[1000]);
             }
@@ -646,7 +659,7 @@ mod tests {
                 arrived += usize::from(queue.pop().unwrap()[0] == 2);
             }
         }
-        bulk.send(&mut queue, now, &[1001]);
+        bulk.send(&mut queue, start + LATELY * 2, &[1001]);
         let left: Vec<_> = std::iter::from_fn(|| queue.pop()).collect();
         assert_eq!(left.last().unwrap().len(), 1001, "the newest is dropped");
         arrived += left.iter().filter(|x| x[0] == 2).count();
@@ -654,14 +667,23 @@ mod tests {
     }
 
     #[test]
-    fn a_lone_flow_has_the_whole_queue() {
-        let now = Instant::now();
+    fn a_key_frame_of_a_video_is_no_flood() {
+        let start = Instant::now();
         let mut queue = DatagramQueue::default();
-        let mut video = Sender::new(1, now);
-        for _ in 0..90 {
-            video.send(&mut queue, now, &[1000]);
+        let (mut others, mut video) = (Sender::new(1, start), Sender::new(2, start));
+        for second in 0..3 {
+            let now = start + Duration::from_secs(second);
+            for _ in 0..60 {
+                others.send(&mut queue, now, &[1000]);
+            }
+            for _ in 0..90 {
+                video.send(&mut queue, now, &[1000]);
+            }
+            let sent = sent(&mut queue);
+            assert_eq!(sent.iter().filter(|x| **x == 2).count(), 90, "{second}");
+            video.send(&mut queue, now + LATELY, &[1000]);
+            queue.pop();
         }
-        assert_eq!(sent(&mut queue).len(), 90);
     }
 
     #[test]
