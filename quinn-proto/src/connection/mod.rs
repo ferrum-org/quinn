@@ -3356,6 +3356,12 @@ impl Connection {
                     if self.streams.received(frame, payload_len)?.should_transmit() {
                         self.spaces[SpaceId::Data].pending.max_data = true;
                     }
+                    if let Some(id) = self.streams.widened.take() {
+                        self.spaces[SpaceId::Data]
+                            .pending
+                            .max_stream_data
+                            .insert(id);
+                    }
                 }
                 Frame::Ack(ack) => {
                     self.on_ack_received(now, SpaceId::Data, number, ack)?;

@@ -932,13 +932,21 @@ HTTP/3 connections take from the one its HTTP/2 connections do.
 - The transport parameters do not change, and no credit is taken back. The
   configured windows are upper bounds.
 - A stream's window grows by the rule ferrum's HTTP/2 streams have, instead of
-  quic-go's auto-tuning: one read within a second doubles, past 1 MiB only if
+  quic-go's auto-tuning: one read within a second, or within four round trips
+  if those are longer, doubles, past 1 MiB only if
   the reader waited for the network a quarter of that time or more, from the
   read that found nothing to the time the socket gave the packet with the next
   byte. A reader or a CPU that is behind gains only a queue from a larger
   window. The whole configured window, given once half of the first 64 KiB was
   read, took the budget for streams nobody went on reading and left another
   connection a third of its speed.
+- Data past a lost packet fills the window while the reader, who has read all
+  before the gap, waits for the network. Once it takes more than half of the
+  window, the window doubles, to 1 MiB at least, without waiting for the repair.
+  Counted by what was read alone, the repair made such a reader a slow one, and
+  its window stayed at 64 KiB: an XHTTP upload at 600 ms and 10% loss each way
+  had 0.5 Mbit/s, not 7. The limit of a second alone left it 5.
+  The streams beside it may inherit that window at once, out of the same `legacy`.
 - A stream goes on with the window the last one read to its end had earned, up
   to 1 MiB: the POSTs of one upload do not each start over.
 - Windows inherited so are credit nobody has earned yet, so how far past their

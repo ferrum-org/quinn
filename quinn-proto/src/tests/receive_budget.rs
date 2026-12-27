@@ -310,3 +310,93 @@ fn an_ordered_read_after_an_unordered_one_fails_and_keeps_the_stream() {
     assert_eq!(first + unordered(&mut pair, usize::MAX), 512 << 10);
     assert_eq!(pool.free(), pool.size);
 }
+
+fn raised_pair(latency: Duration) -> (Pair, ConnectionHandle, ConnectionHandle) {
+    let mut transport = TransportConfig::default();
+    transport
+        .stream_receive_window((64u32 << 10).into())
+        .raised_stream_receive_window(Some((2u32 << 20).into()))
+        .receive_window((32u32 << 20).into())
+        .receive_account(Some(Arc::new(Pool::new(64 << 20))));
+    let server = ServerConfig {
+        transport: Arc::new(transport),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    pair.latency = latency;
+    let mut cubic = congestion::CubicConfig::default();
+    cubic.initial_window(1 << 20);
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(cubic));
+    let mut client = client_config();
+    client.transport_config(Arc::new(transport));
+    let (client, server) = pair.connect_with(client);
+    (pair.server_conn_mut(server)).set_receive_window((32u32 << 20).into());
+    (pair, client, server)
+}
+
+#[test]
+fn a_window_full_past_a_lost_packet_grows_before_the_loss_is_repaired() {
+    let _guard = subscribe();
+    for (is_read_dry, most) in [(true, 1 << 20), (false, 64 << 10)] {
+        let (mut pair, client, server) = raised_pair(Duration::from_millis(300));
+        let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+        write(&mut pair, client, s, 4 << 10);
+        let first = if is_read_dry { usize::MAX } else { 2 << 10 };
+        let got = read(&mut pair, server, s, first);
+        let data = vec![7; 60 << 10];
+        assert_eq!(pair.client_send(client, s).write(&data), Ok(data.len()));
+        pair.drive_client();
+        pair.server.inbound.pop_front().unwrap();
+        pair.drive();
+        let sent = (64 << 10) + write(&mut pair, client, s, 4 << 20);
+        assert_eq!(sent - got, most - if is_read_dry { 0 } else { got });
+    }
+}
+
+#[test]
+fn a_window_read_within_four_long_round_trips_doubles() {
+    let _guard = subscribe();
+    const FIRST: usize = 64 << 10;
+    for (latency, window) in [(500, 2 * FIRST), (20, FIRST)] {
+        let (mut pair, client, server) = raised_pair(Duration::from_millis(latency));
+        let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+        assert_eq!(write(&mut pair, client, s, FIRST), FIRST);
+        read(&mut pair, server, s, 1 << 10);
+        std::thread::sleep(Duration::from_millis(1100));
+        read(&mut pair, server, s, usize::MAX);
+        assert_eq!(write(&mut pair, client, s, 32 << 20), window);
+    }
+}
+
+#[test]
+fn a_stream_opened_beside_one_that_grew_past_a_lost_packet_inherits_its_window() {
+    let _guard = subscribe();
+    const FIRST: usize = 64 << 10;
+    const HEAD: usize = 2 << 10;
+    let (mut pair, client, server) = raised_pair(Duration::from_millis(300));
+    for _ in 0..3 {
+        let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+        for part in [FIRST, HEAD] {
+            assert_eq!(write(&mut pair, client, s, part), part);
+            read(&mut pair, server, s, usize::MAX);
+        }
+        pair.client_send(client, s).finish().unwrap();
+        pair.drive();
+        read(&mut pair, server, s, usize::MAX);
+    }
+    let open = |pair: &mut Pair| {
+        let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+        assert_eq!(write(pair, client, s, HEAD), HEAD);
+        assert_eq!(read(pair, server, s, usize::MAX), HEAD);
+        s
+    };
+    let lossy = open(&mut pair);
+    let data = vec![7; 100 << 10];
+    assert_eq!(pair.client_send(client, lossy).write(&data), Ok(data.len()));
+    pair.drive_client();
+    pair.server.inbound.pop_front().unwrap();
+    pair.drive();
+    let beside = open(&mut pair);
+    assert_eq!(write(&mut pair, client, beside, 4 << 20), 6 * FIRST);
+}

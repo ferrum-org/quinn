@@ -6,6 +6,7 @@ use crate::{Duration, Instant};
 const START: u64 = 64 << 10;
 const WINDOW_PART: u64 = 512;
 const READ_WITHIN: Duration = Duration::from_secs(1);
+const READ_WITHIN_RTTS: u32 = 4;
 const FREELY: u64 = 1 << 20;
 const WAITED_PART: u32 = 4;
 
@@ -48,14 +49,13 @@ impl Lender {
     }
 }
 
-/// The window a stream has earned: one read within a second doubles, and past
-/// 1 MiB only if its reader waited for the network a quarter of that time.
 #[derive(Debug, Default)]
 pub(super) struct Earned {
     first: u64,
     window: u64,
     read: u64,
     since: Option<Instant>,
+    is_dry: bool,
     dry_since: Option<Instant>,
     waited: Duration,
 }
@@ -80,32 +80,47 @@ impl Earned {
 
     /// The reader has read all there was.
     pub(super) fn ran_dry(&mut self) {
+        self.is_dry = true;
         if self.window >= FREELY {
             self.dry_since.get_or_insert_with(Instant::now);
         }
     }
 
     /// The socket gave the stream's next data at `at`.
-    pub(super) fn arrived(&mut self, at: Instant) {
-        if let Some(dry_since) = self.dry_since.take() {
+    pub(super) fn arrived(&mut self, at: Option<Instant>) {
+        self.is_dry = false;
+        if let (Some(dry_since), Some(at)) = (self.dry_since.take(), at) {
             self.waited += at.saturating_duration_since(dry_since);
         }
     }
 
+    pub(super) fn is_dry(&self) -> bool {
+        self.is_dry
+    }
+
+    pub(super) fn grow_past_gap(&mut self, window: u64) {
+        self.window = self.window.max(window.saturating_mul(2)).max(FREELY);
+        self.restart(Instant::now());
+    }
+
     /// Counts `read` bytes of a stream that had `window`, and `first` at the start.
-    pub(super) fn read(&mut self, read: u64, first: u64, window: u64) {
+    pub(super) fn read(&mut self, read: u64, first: u64, window: u64, rtt: Duration) {
         let now = Instant::now();
         let took = now.saturating_duration_since(*self.since.get_or_insert(now));
         self.first = first;
         self.window = self.window.max(first);
         self.read += read;
-        if took >= READ_WITHIN {
+        if took >= READ_WITHIN.max(rtt * READ_WITHIN_RTTS) {
             self.window = self.window.min(window / 2).max(first);
         } else if self.read < window {
             return;
         } else if window < FREELY || self.waited * WAITED_PART >= took {
             self.window = self.window.max(window.saturating_mul(2));
         }
+        self.restart(now);
+    }
+
+    fn restart(&mut self, now: Instant) {
         self.since = Some(now);
         self.read = 0;
         self.waited = Duration::ZERO;
