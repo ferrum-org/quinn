@@ -925,6 +925,65 @@ async fn rebind_recv() {
 }
 
 #[tokio::test]
+async fn a_client_is_heard_at_the_address_it_left() {
+    let _guard = subscribe();
+    let local = || UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+    let factory = EndpointFactory::new();
+    let (client_end, server_end) = (factory.endpoint(), factory.endpoint());
+    let server_addr = server_end.local_addr().unwrap();
+    let relay = local();
+    relay.set_nonblocking(true).unwrap();
+    let relay = tokio::net::UdpSocket::from_std(relay).unwrap();
+    let relay_addr = relay.local_addr().unwrap();
+    let only = Arc::new(std::sync::Mutex::new(None));
+    let pinned = only.clone();
+    let relay = tokio::spawn(async move {
+        let (mut buf, mut client) = (vec![0; 65536], relay_addr);
+        while let Ok((n, from)) = relay.recv_from(&mut buf).await {
+            let to = if from == server_addr {
+                pinned.lock().unwrap().unwrap_or(client)
+            } else {
+                client = from;
+                server_addr
+            };
+            relay.send_to(&buf[..n], to).await.unwrap();
+        }
+    });
+
+    let (client, server) = tokio::join!(
+        client_end.connect(relay_addr, "localhost").unwrap(),
+        async { server_end.accept().await.unwrap().await }
+    );
+    let (client, server) = (client.unwrap(), server.unwrap());
+    let hello = async |len: usize| {
+        let mut stream = server.open_uni().await.unwrap();
+        let send = async {
+            stream.write_all(&vec![7; len]).await.unwrap();
+            stream.finish().unwrap();
+        };
+        let receive = async {
+            let mut stream = client.accept_uni().await.unwrap();
+            assert_eq!(stream.read_to_end(len).await.unwrap().len(), len);
+        };
+        tokio::join!(send, receive);
+    };
+    hello(5).await;
+    let left = client_end.local_addr().unwrap();
+    client_end.rebind(local()).unwrap();
+    hello(5).await;
+    *only.lock().unwrap() = Some(left);
+    let hellos = async {
+        for _ in 0..20 {
+            hello(1 << 20).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), hellos)
+        .await
+        .expect("the client hears its old address");
+    relay.abort();
+}
+
+#[tokio::test]
 async fn stream_id_flow_control() {
     let _guard = subscribe();
     let mut cfg = TransportConfig::default();
