@@ -995,8 +995,9 @@ HTTP/3 connections take from the one its HTTP/2 connections do.
   buffers, their unused ends, what a small piece keeps of a larger buffer, and the
   records of the pieces (`Assembler::memory`), promised windows and the first 64 KiB of
   a stream included. Within 2% of what the allocator was asked for. A piece of
-  2 bytes weighs about 170. Told in steps of 4 KiB for each stream, 4 to 12 KiB too much
-  and never too little: told for every packet it cost an upload 1.7% of its CPU.
+  2 bytes weighs about 170. A connection sums it up and tells it in steps of 16 KiB, up
+  to 32 KiB too much and never too little: told for every packet it cost an upload
+  1.7% of its CPU.
   Test: `memory_is_what_the_buffers_take`.
 - What the transport parameters promise cannot be refused by credit: a client may fill
   `initial_max_data` on every connection whatever the budget has left. So a STREAM
@@ -1009,6 +1010,9 @@ HTTP/3 connections take from the one its HTTP/2 connections do.
   so who only repairs a loss must not meet it: with a patience of zero for all who held
   2 MiB an upload at 600 ms and 3% loss fell from 4.9 to 0.3 Mbit/s and broke; its
   longest wait for a lost piece is 2 to 4 s.
+  Nor may who holds next to nothing meet a patience of zero: of each flight only the
+  first packet was taken, the timer of the peer grew, and in 12% of the runs the upload
+  stood still for good.
   Tests: `a_full_account_leaves_what_nobody_waits_for_to_the_peer_and_loses_nothing`,
   `an_account_with_patience_refuses_only_streams_that_stand`.
 - A compaction gives a span that later ones keep a buffer of its own. One buffer for all
