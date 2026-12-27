@@ -15,7 +15,7 @@ use crate::{
 };
 
 mod budget;
-pub use budget::{ReceiveAccount, Unread, UnreadStream};
+pub use budget::{ReceiveAccount, UnreadStream};
 
 mod recv;
 pub use recv::{Chunks, ReadError, ReadableError};
@@ -89,6 +89,11 @@ impl<'a> Streams<'a> {
     #[cfg(fuzzing)]
     pub fn state(&mut self) -> &mut StreamsState {
         self.state
+    }
+
+    /// XRAY-PATCH 64: how many more streams the peer lets us open.
+    pub fn left(&self, dir: Dir) -> u64 {
+        self.state.max[dir as usize].saturating_sub(self.state.next[dir as usize])
     }
 
     /// The number of streams that may have unacknowledged data.

@@ -1,4 +1,3 @@
-use std::cmp::Reverse;
 use std::fmt::Debug;
 use std::mem;
 use std::sync::Arc;
@@ -11,6 +10,8 @@ const READ_WITHIN: Duration = Duration::from_secs(1);
 const READ_WITHIN_RTTS: u32 = 4;
 const FREELY: u64 = 1 << 20;
 const WAITED_PART: u32 = 4;
+const PACE: Duration = Duration::from_secs(1);
+const PACES_AHEAD: u64 = 2;
 
 /// XRAY-PATCH 47: a connection's use of the application's memory for what peers
 /// send and it has not read ([`TransportConfig::receive_account`]).
@@ -25,28 +26,69 @@ pub trait ReceiveAccount: Debug + Send + Sync {
     fn take_unread(&self, most: u64) -> u64;
     /// Gives `bytes` taken before back.
     fn give(&self, bytes: u64);
+    /// XRAY-PATCH 64: the window to promise a stream whose reader, going by its
+    /// pace, `wants` that much; it `had` the one this returned before, 0 at first,
+    /// and wants 0 at its end. `None`: the window is the first one, or lent.
+    fn promise(&self, had: u64, wants: u64) -> Option<u64> {
+        let _ = (had, wants);
+        None
+    }
 }
 
-/// XRAY-PATCH 64: what a connection holds unread ([`Connection::unread`]).
+/// XRAY-PATCH 64: a stream whose reader leaves what there is ([`Connection::unread`]).
 ///
 /// [`Connection::unread`]: crate::Connection::unread
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Unread {
-    /// All of it.
-    pub bytes: u64,
-    /// The stream to stop first for room.
-    pub first: Option<UnreadStream>,
-}
-
-/// XRAY-PATCH 64: a stream whose reader takes nothing. The least is the first to stop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UnreadStream {
-    /// How long until its reader has taken nothing for as long as was asked.
-    pub due_in: Duration,
-    /// Its unread bytes.
-    pub held: Reverse<u64>,
     /// The stream.
     pub id: StreamId,
+    /// Its unread bytes.
+    pub held: u64,
+    /// How long its reader has taken nothing.
+    pub idle: Duration,
+    /// How much it took in the last second.
+    pub per_second: u64,
+}
+
+/// What a reader took lately.
+#[derive(Debug, Default)]
+struct Pace {
+    since: Option<Instant>,
+    read: u64,
+    before: u64,
+}
+
+impl Pace {
+    fn read(&mut self, read: u64, now: Instant) {
+        let took = now.saturating_duration_since(*self.since.get_or_insert(now));
+        if took >= PACE {
+            self.before = if took < 2 * PACE { self.read } else { 0 };
+            self.read = 0;
+            self.since = Some(now);
+        }
+        self.read += read;
+    }
+
+    fn per_second(&self, now: Instant) -> u64 {
+        let since = self.since.map(|since| now.saturating_duration_since(since));
+        match since {
+            Some(since) if since < 2 * PACE => self.read.max(self.before),
+            _ => 0,
+        }
+    }
+}
+
+/// A window that follows the reader, promised by the account.
+#[derive(Debug)]
+struct Paced {
+    account: Arc<dyn ReceiveAccount>,
+    window: u64,
+}
+
+impl Drop for Paced {
+    fn drop(&mut self) {
+        self.account.promise(self.window, 0);
+    }
 }
 
 /// The account of a connection and what each of its streams has without it.
@@ -83,6 +125,8 @@ pub(super) struct Earned {
     dry_since: Option<Instant>,
     waited: Duration,
     unread_since: Option<Instant>,
+    pace: Pace,
+    paced: Option<Paced>,
 }
 
 impl Earned {
@@ -131,6 +175,40 @@ impl Earned {
         self.unread_since.filter(|_| !self.is_dry)
     }
 
+    pub(super) fn per_second(&self, now: Instant) -> u64 {
+        self.pace.per_second(now)
+    }
+
+    /// XRAY-PATCH 64: the window that follows the reader.
+    pub(super) fn paced(&self) -> Option<u64> {
+        self.paced.as_ref().map(|paced| paced.window)
+    }
+
+    pub(super) fn is_paced(&self) -> bool {
+        self.paced.is_some()
+    }
+
+    pub(super) fn stop_pacing(&mut self) {
+        self.paced = None;
+    }
+
+    /// Whether the account has the window follow the reader, up to `most`.
+    pub(super) fn follow_reader(&mut self, lender: &Lender, most: u64) -> bool {
+        let wants = PACES_AHEAD * self.pace.read.max(self.pace.before);
+        let had = self.paced().unwrap_or(0);
+        let Some(window) = lender.account.promise(had, wants.clamp(1, most)) else {
+            return false;
+        };
+        match &mut self.paced {
+            Some(paced) => paced.window = window,
+            None => {
+                let account = lender.account.clone();
+                self.paced = Some(Paced { account, window });
+            }
+        }
+        true
+    }
+
     pub(super) fn grow_past_gap(&mut self, window: u64) {
         self.window = self.window.max(window.saturating_mul(2)).max(FREELY);
         self.restart(Instant::now());
@@ -142,6 +220,7 @@ impl Earned {
         let took = now.saturating_duration_since(*self.since.get_or_insert(now));
         if read > 0 {
             self.unread_since = Some(now);
+            self.pace.read(read, now);
         }
         self.first = first;
         self.window = self.window.max(first);

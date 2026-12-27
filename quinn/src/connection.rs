@@ -29,7 +29,7 @@ use crate::{
 };
 use proto::{
     ConnectionError, ConnectionHandle, ConnectionStats, Dir, EndpointEvent, Side, StreamEvent,
-    StreamId, Unread, UnreadStream, congestion::Controller,
+    StreamId, UnreadStream, congestion::Controller,
 };
 
 /// In-progress connection attempt future
@@ -676,19 +676,25 @@ impl Connection {
     }
 
     /// XRAY-PATCH 64: see [`proto::Connection::unread()`]
-    pub fn unread(&self, unread_for: Duration) -> Unread {
+    pub fn unread(&self) -> (u64, Vec<UnreadStream>) {
         let conn = self.0.state.lock("unread");
-        conn.inner.unread(unread_for, Instant::now())
+        conn.inner.unread(Instant::now())
     }
 
     /// XRAY-PATCH 64: [`RecvStream::stop`] for one who does not have the stream; its
     /// reader is told it is closed.
-    pub fn stop_unread(&self, stream: UnreadStream, error_code: VarInt) {
+    pub fn stop_unread(&self, stream: StreamId, error_code: VarInt) {
         let mut conn = self.0.state.lock("stop_unread");
-        if conn.inner.recv_stream(stream.id).stop(error_code).is_ok() {
-            wake_stream(stream.id, &mut conn.blocked_readers);
+        if conn.inner.recv_stream(stream).stop(error_code).is_ok() {
+            wake_stream(stream, &mut conn.blocked_readers);
             conn.wake();
         }
+    }
+
+    /// XRAY-PATCH 64: how many more bidirectional streams the peer lets us open.
+    pub fn bi_streams_left(&self) -> u64 {
+        let mut conn = self.0.state.lock("bi_streams_left");
+        conn.inner.streams().left(Dir::Bi)
     }
 
     /// Modify the number of remotely initiated bidirectional streams that may be concurrently open

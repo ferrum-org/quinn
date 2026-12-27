@@ -11,6 +11,8 @@ use crate::ReceiveAccount;
 #[derive(Debug, Clone)]
 struct Pool {
     size: u64,
+    paced_from: Option<u64>,
+    promised: Arc<AtomicU64>,
     used: Arc<AtomicU64>,
 }
 
@@ -18,6 +20,8 @@ impl Pool {
     fn new(size: u64) -> Self {
         Self {
             size,
+            paced_from: None,
+            promised: Default::default(),
             used: Default::default(),
         }
     }
@@ -44,6 +48,15 @@ impl ReceiveAccount for Pool {
 
     fn give(&self, bytes: u64) {
         assert!(self.used.fetch_sub(bytes, SeqCst) >= bytes);
+    }
+
+    fn promise(&self, had: u64, wants: u64) -> Option<u64> {
+        let promised = match wants {
+            0 => 0,
+            wants => wants.max(self.paced_from?),
+        };
+        self.promised.fetch_add(promised.wrapping_sub(had), SeqCst);
+        Some(promised)
     }
 }
 
@@ -402,41 +415,56 @@ fn a_stream_opened_beside_one_that_grew_past_a_lost_packet_inherits_its_window()
 }
 
 #[test]
-fn a_stream_nobody_reads_makes_room_for_the_one_read() {
+fn what_is_unread_is_told_by_stream_and_the_window_follows_the_reader() {
     let _guard = subscribe();
-    const LONG: Duration = Duration::from_secs(10);
-    let (mut pair, client, server) = pair_on(&Pool::new(0), 1 << 20, 2 << 20);
-    let [idle, paused, slow, stopped, live] =
+    const FIRST: usize = 256 << 10;
+    const PART: usize = 60 << 10;
+    let pool = Pool {
+        paced_from: Some(16 << 10),
+        ..Pool::new(0)
+    };
+    let (mut pair, client, server) = pair_on(&pool, FIRST as u32, 1 << 20);
+    let [idle, stopped, slow, live] =
         std::array::from_fn(|_| pair.client_streams(client).open(Dir::Uni).unwrap());
     write(&mut pair, client, idle, 1);
     assert_eq!(read(&mut pair, server, idle, usize::MAX), 1);
-    write(&mut pair, client, paused, 600 << 10);
-    write(&mut pair, client, slow, 400 << 10);
-    write(&mut pair, client, stopped, 1 << 20);
-    assert!(write(&mut pair, client, live, 64 << 10) < 64 << 10);
-    read(&mut pair, server, live, usize::MAX);
+    assert_eq!(write(&mut pair, client, stopped, 2 * FIRST), FIRST);
+    assert_eq!(write(&mut pair, client, slow, 2 * FIRST), FIRST);
+    read(&mut pair, server, slow, FIRST - 4 * PART);
 
-    let unread = |pair: &mut Pair, at: Instant| pair.server_conn_mut(server).unread(LONG, at);
-    let now = pair.time;
-    let first = unread(&mut pair, now).first.unwrap();
-    assert!(first.due_in > LONG / 2);
-    std::thread::sleep(Duration::from_millis(20));
-    read(&mut pair, server, slow, 1);
-    let due = pair.time + LONG;
-    let full = unread(&mut pair, due);
-    assert_eq!(full.bytes, (2024 << 10) - 1);
-    let first = full.first.unwrap();
-    assert_eq!((first.due_in, first.id), (Duration::ZERO, stopped));
+    let now = Instant::now();
+    let (bytes, mut streams) = pair.server_conn_mut(server).unread(now);
+    streams.sort_by_key(|stream| stream.per_second);
+    assert_eq!(bytes as usize, FIRST + 4 * PART);
+    let told = streams
+        .iter()
+        .map(|stream| (stream.id, stream.held as usize));
+    assert!(told.eq([(stopped, FIRST), (slow, 4 * PART)]));
+    let taken = streams.iter().map(|stream| stream.per_second as usize);
+    assert!(taken.eq([0, FIRST - 4 * PART]));
+
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(1050));
+        assert_eq!(read(&mut pair, server, slow, PART), PART);
+    }
+    let window = write(&mut pair, client, slow, FIRST);
+    assert!((PART..=2 * PART).contains(&window), "{window}");
+    for _ in 0..8 {
+        assert!(write(&mut pair, client, live, FIRST) >= FIRST / 2);
+        read(&mut pair, server, live, usize::MAX);
+    }
 
     pair.server_recv(server, stopped).stop(VarInt(9)).unwrap();
     pair.drive();
-    let rest = unread(&mut pair, due);
-    assert_eq!(rest.bytes, full.bytes - (1 << 20));
-    assert_eq!(rest.first.unwrap().id, paused);
+    let (_, streams) = pair.server_conn_mut(server).unread(Instant::now());
+    assert!(streams.iter().map(|stream| stream.id).eq([slow]));
     assert_matches!(
         pair.client_send(client, stopped).write(b"more"),
         Err(WriteError::Stopped(VarInt(9)))
     );
-    assert_eq!(write(&mut pair, client, live, 256 << 10), 256 << 10);
-    assert_eq!(read(&mut pair, server, paused, usize::MAX), 600 << 10);
+    assert!(pool.promised.load(SeqCst) > 0);
+    for stream in [idle, slow, live] {
+        pair.server_recv(server, stream).stop(VarInt(9)).unwrap();
+    }
+    assert_eq!(pool.promised.load(SeqCst), 0);
 }

@@ -119,6 +119,7 @@ impl Recv {
         self.stopped = true;
         self.assembler.clear();
         self.loan.close(0);
+        self.earned.stop_pacing();
         // This may send a spurious STOP_SENDING if we've already received all data, but it's a bit
         // fiddly to distinguish that from the case where we've received a FIN but are missing some
         // data that the peer might still be trying to retransmit, in which case a STOP_SENDING is
@@ -172,6 +173,7 @@ impl Recv {
         self.loan.hold(lender, held);
         if !self.final_offset_unknown() {
             self.loan.close(held);
+            self.earned.stop_pacing();
         }
         self.loan.covered(held) - covered
     }
@@ -226,9 +228,23 @@ impl Recv {
         window.saturating_sub(promised) >= window / 8
     }
 
+    /// XRAY-PATCH 64: whether to announce the window that follows the reader; `None`:
+    /// it does not.
+    pub(super) fn follow_reader(&mut self, lender: &Lender, most: u64) -> Option<bool> {
+        if !self.earned.follow_reader(lender, most) {
+            return None;
+        }
+        let window = self.window(most);
+        let max = self.assembler.bytes_read() + window;
+        Some(max.saturating_sub(self.sent_max_stream_data) >= window / 8)
+    }
+
     /// The stream's window: XRAY-PATCH 47: what it earned and was lent of it,
     /// if its connection has an account.
     pub(super) fn window(&self, stream_receive_window: u64) -> u64 {
+        if let Some(paced) = self.earned.paced() {
+            return paced;
+        }
         match (self.loan.window(), self.earned.first()) {
             (Some(lent), first) => self.earned.window().min(lent.max(first)),
             (None, 0) => stream_receive_window.max(self.window),
@@ -323,6 +339,7 @@ impl Recv {
         // reset streams.
         self.assembler.clear();
         self.loan.close(0);
+        self.earned.stop_pacing();
         Ok(true)
     }
 

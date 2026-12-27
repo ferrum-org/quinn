@@ -1212,22 +1212,25 @@ paid one allocation for every read of data and the empty read after it. Now none
 
 Test: `connection::assembler::test::a_read_without_a_tail_allocates_nothing`.
 
-## 64. What a connection holds unread, and who holds it
+## 64. A client short of memory
 
-`Connection::unread` (`streams/state.rs`, `streams/budget.rs`
-`Earned::unread_since`) and quinn's `Connection::stop_unread`, with a
-`receive_account` only. Nothing calls them by itself.
+`Connection::unread` (`streams/state.rs`, `streams/budget.rs` `Pace`), quinn's
+`Connection::stop_unread` and `bi_streams_left`, and `ReceiveAccount::promise`,
+all with a `receive_account` only. Nothing calls them by itself.
 
 What a browser's transport parameters promise a stream (Chrome's 6 MiB) cannot
-be taken back, so three downloads nobody reads fill the 15 MiB of their
-connection, and every other stream in it stands for as long as they do. A budget
-that gives their credit back only moves that limit. An application that cannot
-hold more (an iOS extension has 50 MB for everything) asks what is unread and, if
-that is too much, stops the stream named first: of those whose reader has taken
-nothing for the given time the one with the most unread. A reader that waits for
-data, past a lost packet too, is never one of them.
+be taken back. An application that cannot hold that for all its streams (an iOS
+extension has 50 MB for everything) needs two things:
 
-Test: `tests::receive_budget::a_stream_nobody_reads_makes_room_for_the_one_read`.
+- Not to promise it again. If `ReceiveAccount::promise` answers, a stream's window
+  past the first one follows its reader: it asks for what the reader took in a
+  second, twice, no more than the first, and gets what the account says. The
+  account knows what all streams were promised that way, so it can part its room.
+- To choose what to stop when that is not enough. `unread` tells what each stream
+  holds, how long its reader has taken nothing and how much it takes a second. A
+  reader that waits for data, past a lost packet too, is not listed.
+
+Test: `tests::receive_budget::what_is_unread_is_told_by_stream_and_the_window_follows_the_reader`.
 
 ## Running the tests
 

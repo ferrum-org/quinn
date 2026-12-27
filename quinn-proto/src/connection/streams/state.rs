@@ -1,5 +1,4 @@
 use std::{
-    cmp::Reverse,
     collections::{VecDeque, hash_map},
     convert::TryFrom,
     mem,
@@ -10,7 +9,7 @@ use bytes::BufMut;
 use rustc_hash::FxHashMap;
 use tracing::{debug, error, trace};
 
-use super::budget::{Lender, ReceiveAccount, Unread, UnreadStream};
+use super::budget::{Lender, ReceiveAccount, UnreadStream};
 use super::{
     PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit, StreamEvent,
     StreamHalf, ThinRetransmits, WindowTuning,
@@ -381,6 +380,7 @@ impl StreamsState {
                     self.awaiting_room.push(id);
                 }
                 let may_widen = !is_next
+                    && !rs.earned.is_paced()
                     && rs.can_send_flow_control()
                     && rs.assembler.bytes_read() >= self.raised_credit_after;
                 let most = (self.stream_receive_window).max(self.max_stream_receive_window);
@@ -1201,6 +1201,9 @@ impl StreamsState {
         let Some(lender) = &self.lender else {
             return (false, false);
         };
+        if let Some(announce) = rs.follow_reader(lender, most.min(first)) {
+            return (announce, false);
+        }
         let announce = rs.borrow_window(lender, most);
         (
             announce,
@@ -1238,28 +1241,25 @@ impl StreamsState {
     }
 
     /// XRAY-PATCH 64: see [`crate::Connection::unread`].
-    pub(crate) fn unread(&self, unread_for: Duration, now: Instant) -> Unread {
-        let mut unread = Unread {
-            bytes: 0,
-            first: None,
-        };
+    pub(crate) fn unread(&self, now: Instant) -> (u64, Vec<UnreadStream>) {
+        let mut bytes = 0;
+        let mut streams = Vec::new();
         for (&id, rs) in &self.recv {
             let Some(rs) = rs.as_ref().and_then(|rs| rs.as_open_recv()) else {
                 continue;
             };
             let held = rs.held();
-            unread.bytes += held;
-            let Some(since) = rs.earned.unread_since().filter(|_| held > 0) else {
-                continue;
-            };
-            let stream = UnreadStream {
-                due_in: unread_for.saturating_sub(now.saturating_duration_since(since)),
-                held: Reverse(held),
-                id,
-            };
-            unread.first = Some(unread.first.map_or(stream, |first| first.min(stream)));
+            bytes += held;
+            if let Some(since) = rs.earned.unread_since().filter(|_| held > 0) {
+                streams.push(UnreadStream {
+                    id,
+                    held,
+                    idle: now.saturating_duration_since(since),
+                    per_second: rs.earned.per_second(now),
+                });
+            }
         }
-        unread
+        (bytes, streams)
     }
 
     /// XRAY-PATCH: auto-tunes `rs`'s window. quic-go's `EnsureMinimumWindowSize`
