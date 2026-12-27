@@ -119,6 +119,7 @@ pub struct StreamsState {
     receive_window: u64,
     first_receive_window: u64,
     pub(crate) may_receive: u64,
+    took_past_it: Option<Instant>,
     /// Limit on incoming data, which is transmitted through `MAX_DATA` frames
     local_max_data: u64,
     /// The last value of `MAX_DATA` which had been queued for transmission in
@@ -221,6 +222,7 @@ impl StreamsState {
             receive_window: receive_window.into(),
             first_receive_window: receive_window.into(),
             may_receive: u64::MAX,
+            took_past_it: None,
             local_max_data: receive_window.into(),
             sent_max_data: receive_window,
             data_sent: 0,
@@ -1268,8 +1270,13 @@ impl StreamsState {
     }
 
     /// XRAY-PATCH 65: see [`crate::Connection::allow_receiving`].
-    pub(crate) fn refuses(&mut self, frame: &frame::Stream) -> bool {
+    pub(crate) fn refuses(&mut self, frame: &frame::Stream, now: Instant) -> bool {
+        const TAKES_ONE_IN: Duration = Duration::from_millis(50);
         if self.may_receive > 0 || frame.data.is_empty() {
+            return false;
+        }
+        if (self.took_past_it).is_none_or(|at| now.saturating_duration_since(at) >= TAKES_ONE_IN) {
+            self.took_past_it = Some(now);
             return false;
         }
         let stream = self.recv.get_mut(&frame.id).and_then(|rs| rs.as_mut());

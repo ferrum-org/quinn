@@ -1412,10 +1412,12 @@ each 15 MiB), so two more calls let the application keep them all within one sum
 - `allow_receiving` says how much more stream data the connection takes at all,
   given credit or not. A packet with stream data past it is processed but for
   that data and is not acknowledged. The peer sees a loss: it slows down and
-  sends the data again. ACKs, resets and flow control go on, so uploads and the
-  path are not affected, which they are if the socket is not read. The price is
-  what the peer sends in vain, so it is a last resort, for credit that cannot be
-  taken back.
+  sends the data again. ACKs, resets and flow control still count, which they do
+  not if the socket is not read. One packet past it is taken in 50 ms (up to
+  30 KB/s): with nothing acknowledged the peer's PTO doubles up to tens of
+  seconds, its window updates wait for that, and uploads on the connection stood
+  still for 20 s. What the peer sends in vain is the price, so this is a last
+  resort, for credit that cannot be taken back.
 
 Tests, in `tests::receive_budget`:
 `what_is_unread_is_told_by_stream_and_the_window_follows_the_reader`,

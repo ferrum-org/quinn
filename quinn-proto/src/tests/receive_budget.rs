@@ -476,11 +476,13 @@ fn data_past_what_is_allowed_is_not_acknowledged_and_comes_again() {
     let _guard = subscribe();
     const ALLOWED: usize = 64 << 10;
     const PACKET: usize = 1500;
+    const UPLOAD: usize = 32 << 20;
     let (mut pair, client, server) = pair_on(&Pool::new(0), 1 << 20, 4 << 20);
-    let [bulk, asks] = std::array::from_fn(|_| pair.client_streams(client).open(Dir::Uni).unwrap());
+    let bulk = pair.client_streams(client).open(Dir::Uni).unwrap();
     write(&mut pair, client, bulk, 1);
     assert_eq!(read(&mut pair, server, bulk, usize::MAX), 1);
 
+    let from = pair.time;
     pair.server_conn_mut(server).allow_receiving(ALLOWED as u64);
     let mut sent = 0;
     for _ in 0..32 {
@@ -488,22 +490,38 @@ fn data_past_what_is_allowed_is_not_acknowledged_and_comes_again() {
         pair.drive_bounded();
     }
     assert!(sent > ALLOWED + 4 * PACKET);
-    let now = pair.time;
-    let (held, _) = pair.server_conn_mut(server).unread(now);
-    assert!(
-        (ALLOWED..ALLOWED + PACKET).contains(&(held as usize)),
-        "{held}"
-    );
-    assert!(!pair.client_conn_mut(client).is_closed());
+    let held = |pair: &mut Pair| {
+        let now = pair.time;
+        let (held, _) = pair.server_conn_mut(server).unread(now);
+        let past_it = (now - from).as_millis() as usize / 50 + 2;
+        assert!(held as usize <= ALLOWED + past_it * PACKET, "{held}");
+        held as usize
+    };
+    assert!(held(&mut pair) >= ALLOWED);
 
-    pair.client_send(client, asks).reset(VarInt(3)).unwrap();
     let back = pair.server_streams(server).open(Dir::Uni).unwrap();
-    pair.server_send(server, back).write(b"up").unwrap();
-    pair.drive_bounded();
-    let mut up = pair.client_recv(client, back);
-    let mut chunks = up.read(true).unwrap();
-    assert_eq!(chunks.next(8).unwrap().unwrap().bytes[..], b"up"[..]);
-    let _ = chunks.finalize();
+    let from = pair.time;
+    let mut got = 0;
+    while got < UPLOAD {
+        let _ = (pair.server_send(server, back)).write(&[7; 64 << 10]);
+        pair.step();
+        let mut recv = pair.client_recv(client, back);
+        let Ok(mut chunks) = recv.read(true) else {
+            continue;
+        };
+        while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+            got += chunk.bytes.len();
+        }
+        let _ = chunks.finalize();
+        let _ = pair
+            .client_send(client, bulk)
+            .write(&[7; 32 << 10])
+            .map(|n| sent += n);
+        let took = pair.time - from;
+        assert!(took < Duration::from_secs(10), "{got} in {took:?}");
+    }
+    held(&mut pair);
+    assert!(!pair.client_conn_mut(client).is_closed());
 
     pair.server_conn_mut(server).allow_receiving(u64::MAX);
     pair.drive();
