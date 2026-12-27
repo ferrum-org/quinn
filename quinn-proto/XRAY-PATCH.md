@@ -983,16 +983,31 @@ HTTP/3 connections take from the one its HTTP/2 connections do.
 - What came past a lost piece of a stream stays counted until the piece comes. A
   peer that never sends it again held its part of the budget for as long as the
   connection lived, so the application may ask which streams wait
-  (`Connection::held_past_gaps`): those whose next byte is missing and that were
-  last read, or began to hold data, that long ago, with what the account answers
-  for of each. A stream with data nobody reads is not among them. quinn's
+  (`Connection::held_past_gaps`): those that have missed a piece for that long, with
+  the memory or the credit each holds, whichever is more. The time runs from when the
+  reader first stood before the piece with data past it, and starts anew only once all
+  that had come by then is read: a peer that sends the missing bytes one by one gains
+  nothing. A stream with data nobody reads is not among them. quinn's
   `Connection::give_up` ends one from outside: STOP_SENDING, RESET_STREAM and
   both halves find themselves closed. No window depends on this. Test:
   `a_stream_is_told_past_a_gap_only_while_its_next_byte_is_missing`.
+- `ReceiveAccount::holds` tells the memory of all unread data as it changes: the
+  buffers, their unused ends, what a small piece keeps of a larger buffer, and the
+  records of the pieces (`Assembler::memory`), promised windows and the first 64 KiB of
+  a stream included. Within 2% of what the allocator was asked for. A piece of
+  2 bytes weighs about 170. Test: `memory_is_what_the_buffers_take`.
+- What the transport parameters promise cannot be refused by credit: a client may fill
+  `initial_max_data` on every connection whatever the budget has left. So while
+  `ReceiveAccount::is_overfull`, a STREAM frame its reader does not wait for is dropped,
+  and its packet is not acknowledged: the peer sends it again, no stream breaks and no
+  byte is lost. The next byte of a stream that is being read, what was read before and
+  the rest of the packet are taken as ever. The peer takes it for loss and slows down.
+  Test: `a_full_account_leaves_what_nobody_waits_for_to_the_peer_and_loses_nothing`.
+- A compaction gives a span that later ones keep a buffer of its own. One buffer for all
+  the spans of a compaction lived as long as the last of them, 13 times what was counted.
+  Test: `a_span_that_compactions_keep_does_not_keep_the_buffers_of_others`.
 - An ordered read after an unordered one fails and leaves the stream. It took the
   stream away before, and what it held was never given back.
-- Not bounded by the budget: what the transport parameters promise. A client may
-  fill `initial_max_data` on every connection whatever is left.
 
 Tests: `tests::receive_budget`.
 
