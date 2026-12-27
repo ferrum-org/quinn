@@ -1245,7 +1245,7 @@ Tests: `connection::datagrams::tests`,
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (433 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (434 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

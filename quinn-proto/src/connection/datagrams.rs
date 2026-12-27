@@ -1,6 +1,10 @@
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    iter, mem,
+};
 
 use bytes::Bytes;
+use rustc_hash::FxHashMap;
 use thiserror::Error;
 use tracing::{debug, trace};
 
@@ -251,6 +255,7 @@ pub(super) const PACKETS_BEFORE_STREAMS: u8 = 3;
 const CREDIT: u64 = 8 * 1024;
 const STANDING: Duration = Duration::from_millis(500);
 const LATE: Duration = Duration::from_millis(50);
+const KEPT_CAPACITY: usize = 64;
 
 fn queued_size(data: &Bytes) -> usize {
     data.len() + size_of::<Datagram>()
@@ -264,6 +269,7 @@ struct Queued {
 
 #[derive(Default)]
 struct Flow {
+    id: u32,
     queue: VecDeque<Queued>,
     used: usize,
     sent: u64,
@@ -271,12 +277,9 @@ struct Flow {
 }
 
 impl Flow {
-    fn turn(&self) -> u64 {
-        if self.queue.is_empty() {
-            self.sent + CREDIT
-        } else {
-            self.sent
-        }
+    fn turn(&self) -> (u64, u32) {
+        let credit = if self.queue.is_empty() { CREDIT } else { 0 };
+        (self.sent + credit, self.id)
     }
 
     fn pop(&mut self) -> Option<Bytes> {
@@ -309,7 +312,8 @@ impl Flow {
 
 #[derive(Default)]
 pub(super) struct FairQueue {
-    flows: HashMap<u32, Flow>,
+    first: Flow,
+    others: FxHashMap<u32, Flow>,
     turns: BTreeSet<(u64, u32)>,
     turn: u64,
     used: usize,
@@ -317,18 +321,60 @@ pub(super) struct FairQueue {
 
 impl FairQueue {
     fn change<R>(&mut self, id: u32, change: impl FnOnce(&mut Flow) -> R) -> R {
-        let flow = self.flows.entry(id).or_insert_with(|| Flow {
-            sent: self.turn.saturating_sub(CREDIT),
-            ..Flow::default()
-        });
+        let is_first = id == self.first.id;
+        let flow = if is_first {
+            &mut self.first
+        } else {
+            self.others.entry(id).or_insert_with(|| Flow {
+                id,
+                sent: self.turn.saturating_sub(CREDIT),
+                ..Flow::default()
+            })
+        };
         let (turn, used) = (flow.turn(), flow.used);
         let result = change(flow);
         self.used = self.used - used + flow.used;
-        if flow.turn() != turn {
-            self.turns.remove(&(turn, id));
-            self.turns.insert((flow.turn(), id));
+        if !is_first {
+            self.turns.remove(&turn);
+            self.turns.insert(flow.turn());
         }
+        self.find_first();
         result
+    }
+
+    fn find_first(&mut self) {
+        loop {
+            let turn = self.first.turn();
+            let is_idle = self.first.queue.is_empty();
+            let is_gone = is_idle && turn.0 <= self.turn;
+            let is_behind = self.turns.first().is_some_and(|next| *next < turn);
+            if !is_gone && is_behind {
+                let first = self.take_next().unwrap_or_default();
+                let behind = mem::replace(&mut self.first, first);
+                self.turns.insert(turn);
+                self.others.insert(behind.id, behind);
+                continue;
+            }
+            if !is_idle {
+                return;
+            }
+            self.turn = self.turn.max(turn.0);
+            let Some(next) = self.take_next() else {
+                if self.first.queue.capacity() > KEPT_CAPACITY {
+                    self.first.queue = VecDeque::new();
+                }
+                if self.others.capacity() > KEPT_CAPACITY {
+                    self.others = FxHashMap::default();
+                }
+                return;
+            };
+            self.first = next;
+        }
+    }
+
+    fn take_next(&mut self) -> Option<Flow> {
+        let (_, id) = self.turns.pop_first()?;
+        self.others.remove(&id)
     }
 
     fn push(
@@ -352,13 +398,21 @@ impl FairQueue {
         });
     }
 
+    fn flow(&self, id: u32) -> Option<&Flow> {
+        if id == self.first.id {
+            Some(&self.first)
+        } else {
+            self.others.get(&id)
+        }
+    }
+
     fn holds_past(&self, flow: u32, size: usize, limit: usize) -> bool {
-        let held = self.flows.get(&flow).map_or(0, |flow| flow.used);
+        let held = self.flow(flow).map_or(0, |flow| flow.used);
         held > 0 && held + size > limit
     }
 
     fn is_past_share(&self, flow: u32, size: usize, capacity: usize) -> bool {
-        self.holds_past(flow, size, capacity / self.flows.len().max(1))
+        self.holds_past(flow, size, capacity / (1 + self.others.len()))
     }
 
     fn make_room(&mut self, flow: u32, size: usize, capacity: usize) -> bool {
@@ -366,69 +420,47 @@ impl FairQueue {
             let victim = if self.is_past_share(flow, size, capacity) {
                 flow
             } else {
-                let others = self.flows.iter().filter(|(id, x)| **id != 0 && x.used > 0);
-                let Some((&largest, _)) = others.max_by_key(|(_, x)| x.used) else {
+                let flows = iter::once(&self.first).chain(self.others.values());
+                let others = flows.filter(|x| x.id != 0 && x.used > 0);
+                let Some(largest) = others.max_by_key(|x| x.used) else {
                     return false;
                 };
-                largest
+                largest.id
             };
             trace!(flow = victim, "dropping an outgoing datagram message");
             self.change(victim, Flow::drop_message);
         }
-        self.skip_idle();
         true
     }
 
     fn drop_late(&mut self, now: Instant) {
-        if let Some(&(_, flow)) = self.turns.first() {
-            self.change(flow, |flow| flow.drop_late(now));
-        }
+        self.change(self.first.id, |flow| flow.drop_late(now));
     }
 
     fn pop(&mut self) -> Option<Bytes> {
-        let &(turn, flow) = self.turns.first()?;
-        self.turn = self.turn.max(turn);
-        let data = self.change(flow, |flow| {
+        self.turn = self.turn.max(self.first.sent);
+        self.change(self.first.id, |flow| {
             let data = flow.pop()?;
             flow.sent += queued_size(&data) as u64;
             Some(data)
-        });
-        self.skip_idle();
-        data
-    }
-
-    fn skip_idle(&mut self) {
-        while let Some(&(turn, flow)) = self.turns.first() {
-            if self.flows.get(&flow).is_some_and(|x| !x.queue.is_empty()) {
-                break;
-            }
-            self.turn = self.turn.max(turn);
-            self.turns.pop_first();
-            self.flows.remove(&flow);
-        }
+        })
     }
 
     fn retain(&mut self, keep: impl Fn(&Bytes) -> bool) -> bool {
         let before = self.used;
-        let flows: Vec<u32> = self.flows.keys().copied().collect();
-        for flow in flows {
+        let flows: Vec<u32> = self.others.keys().copied().collect();
+        for flow in flows.into_iter().chain([self.first.id]) {
             self.change(flow, |flow| {
                 flow.queue.retain(|x| keep(&x.data));
                 flow.used = flow.queue.iter().map(|x| queued_size(&x.data)).sum();
             });
         }
-        self.skip_idle();
         self.used != before
     }
 
-    fn front(&self) -> Option<&Bytes> {
-        let (_, flow) = self.turns.first()?;
-        Some(&self.flows.get(flow)?.queue.front()?.data)
-    }
-
     pub(super) fn can_send_1rtt(&self, max_size: usize) -> bool {
-        self.front()
-            .is_some_and(|data| Datagram::framed_size(data) <= max_size)
+        let next = self.first.queue.front();
+        next.is_some_and(|x| Datagram::framed_size(&x.data) <= max_size)
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -461,8 +493,8 @@ mod tests {
         assert_eq!(state.recv().unwrap(), Bytes::from_static(&[7]));
     }
 
-    fn sent(queue: &mut FairQueue, bytes: usize) -> HashMap<u8, usize> {
-        let mut sent = HashMap::new();
+    fn sent(queue: &mut FairQueue, bytes: usize) -> FxHashMap<u8, usize> {
+        let mut sent = FxHashMap::default();
         let mut left = bytes;
         while let Some(data) = (left > 0).then(|| queue.pop()).flatten() {
             left = left.saturating_sub(data.len());
@@ -480,6 +512,19 @@ mod tests {
         let size = message.iter().map(queued_size).sum();
         if queue.make_room(flow.into(), size, capacity) {
             queue.push(None, flow.into(), message);
+        }
+    }
+
+    #[test]
+    fn an_emptied_queue_keeps_no_memory_of_a_burst() {
+        for flows in [1, 1000] {
+            let mut queue = FairQueue::default();
+            for i in 0..2000 {
+                queue.push(None, i % flows, message(1, 1));
+            }
+            while queue.pop().is_some() {}
+            let kept = [queue.others.capacity(), queue.first.queue.capacity()];
+            assert!(kept.iter().all(|x| *x <= KEPT_CAPACITY), "{kept:?}");
         }
     }
 
@@ -533,11 +578,11 @@ mod tests {
             offer(&mut queue, 1, 3, capacity);
         }
         assert!(queue.used <= capacity);
-        assert_eq!(queue.flows[&2].queue.len(), 10);
-        assert_eq!(queue.flows[&1].queue.len() % 3, 0);
-        assert!(queue.flows[&1].queue[0].starts_message);
+        assert_eq!(queue.flow(2).unwrap().queue.len(), 10);
+        assert_eq!(queue.flow(1).unwrap().queue.len() % 3, 0);
+        assert!(queue.flow(1).unwrap().queue[0].starts_message);
         assert_eq!(sent(&mut queue, usize::MAX)[&2], 10_000);
-        assert!(queue.is_empty() && queue.flows.is_empty() && queue.turns.is_empty());
+        assert!(queue.is_empty() && queue.others.is_empty() && queue.turns.is_empty());
     }
 
     #[test]
@@ -551,7 +596,7 @@ mod tests {
             offer(&mut queue, flow, 2, capacity);
         }
         assert!(queue.used <= capacity);
-        assert_eq!(queue.flows[&0].queue.len(), 40);
+        assert_eq!(queue.flow(0).unwrap().queue.len(), 40);
     }
 
     #[test]
@@ -563,7 +608,7 @@ mod tests {
             let now = start + Duration::from_millis(ms);
             queue.push(Some(now), 1, message(1, 2));
             queue.drop_late(now);
-            let head = queue.flows[&1].queue.front().unwrap();
+            let head = queue.flow(1).unwrap().queue.front().unwrap();
             waited.push(now - head.queued_at.unwrap());
             queue.pop();
         }
