@@ -1771,6 +1771,7 @@ impl Connection {
         now: Instant,
         space: SpaceId,
         number: u64,
+        came_over_path: bool,
         ack: frame::Ack,
     ) -> Result<(), TransportError> {
         if ack.largest >= self.spaces[space].next_packet_number {
@@ -1905,6 +1906,8 @@ impl Connection {
             self.path.came_late(now, late);
         }
 
+        // XRAY-PATCH 61: what was sent or answered over another path measures nothing on this one
+        let measured_from = self.path.measured_from;
         // XRAY-PATCH 53: where packets overtake each other the largest one is the one that did
         let oldest_acked = oldest_acked.map(|(packet, sent)| {
             let overtook = self.spaces[space].overtook(packet);
@@ -1912,15 +1915,18 @@ impl Connection {
         });
         let in_order = (oldest_told.into_iter().chain(oldest_acked))
             .min()
-            .filter(|_| space == SpaceId::Data && !ack_overtook)
+            .filter(|_| space == SpaceId::Data && !ack_overtook && came_over_path)
+            .filter(|&(packet, _)| packet >= measured_from)
             .and_then(|(_, sent)| sent)
             .map(|sent| now.saturating_duration_since(sent))
             .map(|rtt| self.path.reordering.confirmed(rtt));
         let measured = match self.path.reordering.is_seen() && space == SpaceId::Data {
             true => in_order,
-            false => (new_largest && ack_eliciting_acked).then(|| {
-                now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent)
-            }),
+            false => (new_largest
+                && ack_eliciting_acked
+                && came_over_path
+                && newly_acked.max() == Some(ack.largest))
+            .then(|| now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent)),
         };
         if let Some(rtt) = measured {
             let ack_delay = if space != SpaceId::Data || !new_largest {
@@ -3289,7 +3295,7 @@ impl Connection {
                     self.read_crypto(packet.header.space(), &frame, payload_len)?;
                 }
                 Frame::Ack(ack) => {
-                    self.on_ack_received(now, packet.header.space(), 0, ack)?;
+                    self.on_ack_received(now, packet.header.space(), 0, true, ack)?;
                 }
                 Frame::Close(reason) => {
                     self.error = Some(reason.into());
@@ -3408,7 +3414,8 @@ impl Connection {
                     }
                 }
                 Frame::Ack(ack) => {
-                    self.on_ack_received(now, SpaceId::Data, number, ack)?;
+                    let came_over_path = !self.over_new_path && remote == self.path.remote;
+                    self.on_ack_received(now, SpaceId::Data, number, came_over_path, ack)?;
                 }
                 Frame::Padding | Frame::Ping => {}
                 Frame::Close(reason) => {
@@ -3430,6 +3437,9 @@ impl Connection {
                     } else {
                         self.allow_probe();
                     }
+                }
+                Frame::PathResponse(token) if self.over_new_path => {
+                    self.measure_new_path(now, token);
                 }
                 Frame::PathResponse(token) => {
                     if self.path.challenge == Some(token) && remote == self.path.remote {
@@ -3738,6 +3748,7 @@ impl Connection {
 
     fn speak_from_new_address(&mut self, cid: Option<(ResetToken, Range<u64>)>) {
         self.switch_rem_cid(cid);
+        self.path.measured_from = self.spaces[SpaceId::Data].next_packet_number;
         self.ping();
         if self.highest_space == SpaceId::Data {
             self.pto_count = 0;

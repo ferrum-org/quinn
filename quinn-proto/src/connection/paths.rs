@@ -53,6 +53,8 @@ pub(super) struct PathData {
     /// XRAY-PATCH 53: the last packet that brought such an ACK
     pub(super) last_early_ack: u64,
     window_in_packets: Option<u64>,
+    /// XRAY-PATCH 61: the first packet whose answer measures this path
+    pub(super) measured_from: u64,
     /// Number of the first packet sent on this path
     ///
     /// Used to determine whether a packet was sent on an earlier path. Insufficient to determine if
@@ -118,6 +120,7 @@ impl PathData {
             told_early: BTreeMap::new(),
             last_early_ack: 0,
             window_in_packets: None,
+            measured_from: 0,
             first_packet: None,
             #[cfg(feature = "qlog")]
             recovery_metrics: RecoveryMetrics::default(),
@@ -152,6 +155,7 @@ impl PathData {
             told_early: BTreeMap::new(),
             last_early_ack: 0,
             window_in_packets: prev.window_in_packets,
+            measured_from: 0,
             first_packet: None,
             #[cfg(feature = "qlog")]
             recovery_metrics: prev.recovery_metrics.clone(),
@@ -503,6 +507,12 @@ impl RttEstimator {
             None => 2 * self.latest,
             Some(smoothed) => smoothed + cmp::max(4 * self.var, TIMER_GRANULARITY),
         }
+    }
+
+    pub(super) fn measured(rtt: Duration) -> Self {
+        let mut estimator = Self::new(rtt);
+        estimator.update(Duration::ZERO, rtt);
+        estimator
     }
 
     pub(crate) fn update(&mut self, ack_delay: Duration, rtt: Duration) {

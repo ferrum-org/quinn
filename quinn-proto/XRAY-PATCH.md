@@ -1263,15 +1263,25 @@ called.
   packet under a fresh connection ID, padded to 1200 bytes, or a Chrome-shaped
   client's to the size its connections open with, whatever MTU it has found
   since, as Chrome's port migration and quic-go's `Path.Probe` do, and with a
-  PING over the current path at the same time. It asks again after one probe timeout, twice that, and so on.
+  probe over the current path at the same time. It asks again after one probe
+  timeout, twice that, and so on. After three questions without an answer, as many as
+  Chrome asks from one port, `take_path_degraded` is true again and the next ones go
+  from another socket under another fresh ID: a flow can be dropped while it is asked
+  too. Without another ID they keep the last one's.
 - Any packet of the connection on the new socket is an answer. After the first one
   the old path has what is left of a probe timeout past a round trip to answer
-  the PING, which went out together with the challenge. If it stays silent, the
+  the probe that went out together with the challenge. If it stays silent, the
   client moves; if anything is acknowledged over it, before or after the answer,
   the probe is over and the client stays. A move costs a server its estimates of
   the path, and with a jitter of 30 ms and 1% loss a client that moved at the first
   answer moved without need. The server's own challenges on the new socket are
   answered there.
+- What was sent before a move, or answered over another path than the current one,
+  measures no round trip, on a server neither: a packet that lay unanswered in the
+  silence made 15 s the round trip of the new path, its probe timeout went from 87 ms
+  to 14.8 s, and the next dead path was not noticed. The new path starts with the
+  round trip of its PATH_CHALLENGE. An ACK whose largest packet is not tracked (a
+  challenge is not) measures nothing: quinn took the time of the packet before it.
 - Go's Hysteria and MASQUE servers (`DisablePathManager`) send everything to
   wherever the last packet came from. A probe that came after the old path's
   packets took such a server to the new port, and a client that had gone back to
@@ -1292,7 +1302,9 @@ called.
   the next path that died.
 - It moves four times in a row at most, as Chrome does in a session's whole life
   (`kMaxReadersPerQuicSession`), and gets one move back every 15 s, so four a
-  minute. Who drops every flow would otherwise get a new port from it each time;
+  minute. The limit is on moves, not on the sockets it asks from: a path that comes
+  back before the client has moved costs nothing of it. Who drops every flow for good
+  would otherwise get a new port from it each time;
   a NAT that forgets the flow every 15 s or more rarely is left every time.
 - It neither watches nor asks before `set_max_pto` (§50) told that the server has
   authenticated: a stranger's server gets no other packets than a browser's.
@@ -1313,6 +1325,9 @@ Tests: `tests::a_dead_path_is_left_for_one_that_answers`,
 `tests::an_answer_moves_a_client_only_while_the_old_path_is_silent`,
 `tests::a_server_that_followed_a_probe_is_heard_and_brought_back`,
 `tests::a_client_and_its_server_agree_on_the_path_after_an_outage`,
+`tests::a_path_that_dies_while_it_is_asked_is_given_up_for_another_one`,
+`tests::the_silence_of_a_dead_path_is_no_round_trip_of_the_next_one`,
+`tests::an_ack_that_a_challenge_brought_measures_no_round_trip`,
 `tests::every_new_port_gets_a_connection_id_of_its_own`,
 `tests::a_server_that_forbids_migration_is_not_asked_elsewhere`,
 `tests::a_server_that_did_not_authenticate_is_not_asked_elsewhere`,
@@ -1349,7 +1364,7 @@ Test: `connection::assembler::test::a_read_without_a_tail_allocates_nothing`.
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (441 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (457 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

@@ -102,10 +102,11 @@ impl CidQueue {
         Some(self.switch_to(next))
     }
 
-    /// Take a CID that was never used for the probes from another address, if there is one
-    pub(crate) fn start_probe(&mut self) {
-        debug_assert!(self.probe.is_none());
-        self.probe = self.take_unused();
+    /// Take a CID that was never used for the probes from another address, if there is one, return
+    /// the sequence number of the one it takes the place of to retire
+    pub(crate) fn start_probe(&mut self) -> Option<u64> {
+        let next = self.take_unused()?;
+        self.probe.replace(next).map(|(seq, _)| seq)
     }
 
     /// Give up the CID of the probes, return its sequence number to retire
