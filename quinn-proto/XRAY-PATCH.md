@@ -1128,9 +1128,9 @@ An ACK in order sent after the last early one tells of all of them, whatever it
 still lists. There may be no ACK in order at all: a peer that skips a packet
 number per packet makes every ACK look early, and the server kept a record of
 every packet it ever sent. So once 2048 packets wait (`MAX_TOLD_EARLY`), the next ACK counts as one in order
-and the controller hears of them. Such a peer costs a Hysteria server about 1 MB
+and the controller hears of them. Such a peer costs a Hysteria server up to 1.5 MB
 per connection, most of it BBR's record of the packets it has not heard of (100
-connections that skip numbers: 205 MB, honest ones: 110). Packets that come 50 ms early at
+connections that skip numbers: 212-247 MB, honest ones: 86-104). Packets that come 50 ms early at
 200 Mbit/s ask for about 900. With 1% and 5% reordered at 400 Mbit/s, 1% at
 1 Gbit/s, all at 100 ms, 2048 is as fast as 8192, and 1024 is 15-20% slower at 400.
 
