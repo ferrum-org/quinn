@@ -985,7 +985,7 @@ HTTP/3 connections take from the one its HTTP/2 connections do.
   connection lived, so the application may ask which streams wait
   (`Connection::held_past_gaps`): those that have missed a piece for that long, with
   the memory or the credit each holds, whichever is more. The time runs from when the
-  reader first stood before the piece with data past it, and starts anew only once all
+  first data not read yet came, and starts anew only once all
   that had come by then is read: a peer that sends the missing bytes one by one gains
   nothing. A stream with data nobody reads is not among them. quinn's
   `Connection::give_up` ends one from outside: STOP_SENDING, RESET_STREAM and
@@ -997,12 +997,17 @@ HTTP/3 connections take from the one its HTTP/2 connections do.
   a stream included. Within 2% of what the allocator was asked for. A piece of
   2 bytes weighs about 170. Test: `memory_is_what_the_buffers_take`.
 - What the transport parameters promise cannot be refused by credit: a client may fill
-  `initial_max_data` on every connection whatever the budget has left. So while
-  `ReceiveAccount::is_overfull`, a STREAM frame its reader does not wait for is dropped,
-  and its packet is not acknowledged: the peer sends it again, no stream breaks and no
+  `initial_max_data` on every connection whatever the budget has left. So a STREAM
+  frame its reader does not wait for is dropped once what the stream holds has stood
+  for `ReceiveAccount::patience` (zero: from any stream), and its packet is not
+  acknowledged: the peer sends it again, no stream breaks and no
   byte is lost. The next byte of a stream that is being read, what was read before and
-  the rest of the packet are taken as ever. The peer takes it for loss and slows down.
-  Test: `a_full_account_leaves_what_nobody_waits_for_to_the_peer_and_loses_nothing`.
+  the rest of the packet are taken as ever. The peer takes it for loss and slows down,
+  so who only repairs a loss must not meet it: with a patience of zero for all who held
+  2 MiB an upload at 600 ms and 3% loss fell from 4.9 to 0.3 Mbit/s and broke; its
+  longest wait for a lost piece is 2 to 4 s.
+  Tests: `a_full_account_leaves_what_nobody_waits_for_to_the_peer_and_loses_nothing`,
+  `an_account_with_patience_refuses_only_streams_that_stand`.
 - A compaction gives a span that later ones keep a buffer of its own. One buffer for all
   the spans of a compaction lived as long as the last of them, 13 times what was counted.
   Test: `a_span_that_compactions_keep_does_not_keep_the_buffers_of_others`.

@@ -168,9 +168,7 @@ impl Recv {
     /// drop by the returned number once the account does.
     pub(super) fn hold(&mut self, lender: &Lender, new_bytes: u64, at: Option<Instant>) -> u64 {
         let held = self.held();
-        if self.earned.is_dry() {
-            (self.earned).misses_a_piece(self.assembler.bytes_read(), self.end, at);
-        }
+        (self.earned).holds(self.assembler.bytes_read(), self.end, at);
         let covered = self.loan.covered(held - new_bytes);
         self.loan.hold(lender, held);
         if !self.final_offset_unknown() {
@@ -259,9 +257,13 @@ impl Recv {
     }
 
     pub(super) fn held_past_gap_since(&self, then: Instant) -> Option<u64> {
-        let read = self.assembler.bytes_read();
-        let waits = self.earned.misses_a_piece_since(read, then) && !self.assembler.has_next();
+        let waits = self.has_stood_since(then) && !self.assembler.has_next();
         waits.then(|| self.loan.taken())
+    }
+
+    pub(super) fn has_stood_since(&self, then: Instant) -> bool {
+        self.earned
+            .has_stood_since(self.assembler.bytes_read(), then)
     }
 
     fn held(&self) -> u64 {
@@ -480,7 +482,7 @@ impl<'a> Chunks<'a> {
                     Ok(None)
                 } else {
                     rs.earned.ran_dry();
-                    (rs.earned).misses_a_piece(rs.assembler.bytes_read(), rs.end, None);
+                    (rs.earned).holds(rs.assembler.bytes_read(), rs.end, None);
                     // We don't need a distinct `ChunksState` variant for a blocked stream because
                     // retrying a read harmlessly re-traces our steps back to returning
                     // `Err(Blocked)` again. The buffers can't refill and the stream's own state

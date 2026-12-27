@@ -1,6 +1,6 @@
 use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::SeqCst},
+    Arc, Mutex,
+    atomic::{AtomicI64, AtomicU64, Ordering::SeqCst},
 };
 
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -13,7 +13,7 @@ struct Pool {
     size: u64,
     used: Arc<AtomicU64>,
     held: Arc<AtomicI64>,
-    is_overfull: Arc<AtomicBool>,
+    patience: Arc<Mutex<Option<Duration>>>,
 }
 
 impl Pool {
@@ -22,7 +22,7 @@ impl Pool {
             size,
             used: Default::default(),
             held: Default::default(),
-            is_overfull: Default::default(),
+            patience: Default::default(),
         }
     }
 
@@ -54,8 +54,8 @@ impl ReceiveAccount for Pool {
         assert!(self.held.fetch_add(by, SeqCst) + by >= 0);
     }
 
-    fn is_overfull(&self) -> bool {
-        self.is_overfull.load(SeqCst)
+    fn patience(&self) -> Option<Duration> {
+        *self.patience.lock().unwrap()
     }
 }
 
@@ -485,7 +485,7 @@ fn a_full_account_leaves_what_nobody_waits_for_to_the_peer_and_loses_nothing() {
         pair.drive_server();
         lost
     };
-    pool.is_overfull.store(true, SeqCst);
+    *pool.patience.lock().unwrap() = Some(Duration::ZERO);
     lose(&mut pair);
     assert_eq!(held(), empty);
     let mut got = [0; 2];
@@ -496,11 +496,47 @@ fn a_full_account_leaves_what_nobody_waits_for_to_the_peer_and_loses_nothing() {
         }
     }
     assert_eq!(got, [FIRST; 2], "what the reader waits for is taken");
-    pool.is_overfull.store(false, SeqCst);
+    *pool.patience.lock().unwrap() = None;
     lose(&mut pair);
     assert!(held() > empty + FIRST as i64 / 2, "{}", held());
     pair.drive();
     assert_eq!(read(&mut pair, server, lossy, usize::MAX), FIRST);
     drop(pair);
     assert_eq!(held(), 0);
+}
+
+#[test]
+fn an_account_with_patience_refuses_only_streams_that_stand() {
+    let _guard = subscribe();
+    const PART: usize = 8 << 10;
+    let patience = Duration::from_millis(200);
+    let pool = Pool::new(64 << 20);
+    let (mut pair, client, server) = raised_pair_on(&pool, Duration::ZERO);
+    let [lossy, stopped] = [0; 2].map(|_| pair.client_streams(client).open(Dir::Bi).unwrap());
+    for s in [lossy, stopped] {
+        write(&mut pair, client, s, PART);
+        read(&mut pair, server, s, usize::MAX);
+    }
+    *pool.patience.lock().unwrap() = Some(patience);
+    let held = || pool.held.load(SeqCst);
+    let mut grows = |s, loses: bool| {
+        let before = held();
+        assert_eq!(pair.client_send(client, s).write(&[7; PART]), Ok(PART));
+        pair.drive_client();
+        if loses {
+            pair.server.inbound.pop_front().unwrap();
+        }
+        pair.drive_server();
+        held() > before
+    };
+    assert!(grows(lossy, true) && grows(stopped, false));
+    assert!(grows(lossy, false) && grows(stopped, false), "all is young");
+    std::thread::sleep(2 * patience);
+    assert!(!grows(lossy, false) && !grows(stopped, false));
+    let fresh = pair.client_streams(client).open(Dir::Bi).unwrap();
+    assert_eq!(pair.client_send(client, fresh).write(&[7; PART]), Ok(PART));
+    let before = held();
+    pair.drive_client();
+    pair.drive_server();
+    assert!(held() > before, "a stream beside them is taken");
 }

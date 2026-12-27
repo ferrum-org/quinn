@@ -28,9 +28,10 @@ pub trait ReceiveAccount: Debug + Send + Sync {
     fn holds(&self, by: i64) {
         let _ = by;
     }
-    /// Whether data nobody can read yet is to be left to the peer for now.
-    fn is_overfull(&self) -> bool {
-        false
+    /// How long what a stream holds may stand before data nobody can read yet is left
+    /// to the peer; `None` while all of it is taken.
+    fn patience(&self) -> Option<Duration> {
+        None
     }
 }
 
@@ -49,8 +50,8 @@ impl Lender {
         }
     }
 
-    pub(super) fn is_overfull(&self) -> bool {
-        self.account.is_overfull()
+    pub(super) fn patience(&self) -> Option<Duration> {
+        self.account.patience()
     }
 
     pub(super) fn set_receive_window(&mut self, receive_window: u64) {
@@ -62,9 +63,9 @@ impl Lender {
     }
 }
 
-/// What had come of a stream when its reader found a piece missing.
+/// What had come of a stream, not all of it read, at a time.
 #[derive(Debug, Clone, Copy)]
-struct Gap {
+struct Unread {
     end: u64,
     at: Instant,
 }
@@ -75,7 +76,7 @@ pub(super) struct Earned {
     window: u64,
     read: u64,
     since: Option<Instant>,
-    gap: Option<Gap>,
+    unread: Option<Unread>,
     is_dry: bool,
     dry_since: Option<Instant>,
     waited: Duration,
@@ -115,18 +116,20 @@ impl Earned {
         }
     }
 
-    /// The reader waits at `read` for a piece, the data past it ends at `end`. Its age
-    /// goes on until all that had come by then is read: a peer that sends a few bytes
-    /// of it now and then gains nothing.
-    pub(super) fn misses_a_piece(&mut self, read: u64, end: u64, at: Option<Instant>) {
-        if self.gap.is_none_or(|gap| gap.end <= read) {
-            let at = at.unwrap_or_else(Instant::now);
-            self.gap = (end > read).then_some(Gap { end, at });
+    /// The stream is read up to `read` and has data up to `end`. Its age goes on until
+    /// all that had come by then is read: a peer that sends a few bytes of a missing
+    /// piece now and then gains nothing.
+    pub(super) fn holds(&mut self, read: u64, end: u64, at: Option<Instant>) {
+        if self.unread.is_none_or(|unread| unread.end <= read) {
+            self.unread = (end > read).then(|| Unread {
+                end,
+                at: at.unwrap_or_else(Instant::now),
+            });
         }
     }
 
-    pub(super) fn misses_a_piece_since(&self, read: u64, then: Instant) -> bool {
-        self.gap.is_some_and(|gap| gap.end > read && gap.at <= then)
+    pub(super) fn has_stood_since(&self, read: u64, then: Instant) -> bool {
+        (self.unread).is_some_and(|unread| unread.end > read && unread.at <= then)
     }
 
     pub(super) fn is_dry(&self) -> bool {
