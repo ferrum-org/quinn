@@ -1088,6 +1088,7 @@ began to wait. Upstream wakes the last one first: with several streams writing,
 the oldest got its last bytes in when the others had none left.
 
 Tests: `tests::a_connection_wants_stream_data_when_a_stream_waits_for_credit`,
+`tests::a_connection_out_of_the_peers_credit_wants_no_stream_data`,
 `tests::writers_blocked_by_the_connection_wake_in_turn`.
 
 ## Running the tests

@@ -6433,6 +6433,22 @@ fn a_connection_wants_stream_data_when_a_stream_waits_for_credit() {
 }
 
 #[test]
+fn a_connection_out_of_the_peers_credit_wants_no_stream_data() {
+    let _guard = subscribe();
+    let mut server = server_config();
+    Arc::get_mut(&mut server.transport)
+        .unwrap()
+        .receive_window(VarInt::from_u32(4000));
+    let mut pair = Pair::new(Default::default(), server);
+    let (client, _) = pair.connect();
+    let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+    let written = pair.client_send(client, s).write(&[7; 8000]);
+    assert_eq!(written, Ok(4000));
+    pair.drive_client();
+    assert!(!pair.client_conn_mut(client).wants_stream_data());
+}
+
+#[test]
 fn writers_blocked_by_the_connection_wake_in_turn() {
     let _guard = subscribe();
     let mut pair = Pair::default();
