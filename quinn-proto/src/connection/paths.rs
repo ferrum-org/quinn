@@ -509,10 +509,10 @@ impl RttEstimator {
         }
     }
 
-    pub(super) fn measured(rtt: Duration) -> Self {
-        let mut estimator = Self::new(rtt);
-        estimator.update(Duration::ZERO, rtt);
-        estimator
+    pub(super) fn restart_with(&mut self, rtt: Duration) {
+        self.update(Duration::ZERO, rtt);
+        self.smoothed = Some(rtt);
+        self.min = rtt;
     }
 
     pub(crate) fn update(&mut self, ack_delay: Duration, rtt: Duration) {

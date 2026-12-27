@@ -1280,7 +1280,8 @@ called.
   measures no round trip, on a server neither: a packet that lay unanswered in the
   silence made 15 s the round trip of the new path, its probe timeout went from 87 ms
   to 14.8 s, and the next dead path was not noticed. The new path starts with the
-  round trip of its PATH_CHALLENGE. An ACK whose largest packet is not tracked (a
+  round trip of its PATH_CHALLENGE and the old one's spread: half a round trip, as
+  after any first sample, would double the time to notice that this one died too. An ACK whose largest packet is not tracked (a
   challenge is not) measures nothing: quinn took the time of the packet before it.
 - Go's Hysteria and MASQUE servers (`DisablePathManager`) send everything to
   wherever the last packet came from. A probe that came after the old path's

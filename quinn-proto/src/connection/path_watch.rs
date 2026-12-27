@@ -1,6 +1,6 @@
 use super::{
-    Connection, Event, MAX_PTO, MIN_INITIAL_SIZE, RttEstimator, SpaceId, Transmit,
-    packet_builder::PacketBuilder, timer::Timer,
+    Connection, Event, MAX_PTO, MIN_INITIAL_SIZE, SpaceId, Transmit, packet_builder::PacketBuilder,
+    timer::Timer,
 };
 use crate::{ConnectionEvent, Instant, coding::BufMutExt, frame};
 use rand::RngExt;
@@ -135,7 +135,7 @@ impl Connection {
                 self.moves.count(now);
                 self.moved = true;
                 if let Some(rtt) = probe.rtt {
-                    self.path.rtt = RttEstimator::measured(rtt);
+                    self.path.rtt.restart_with(rtt);
                 }
                 let next = self.rem_cids.switch_to_probe();
                 self.speak_from_new_address(next);

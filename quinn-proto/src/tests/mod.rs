@@ -7639,7 +7639,10 @@ fn the_silence_of_a_dead_path_is_no_round_trip_of_the_next_one() {
         pair.time += Duration::from_secs(8);
         pair.latency = Duration::from_millis(50);
         for _ in 0..2 {
-            assert!(voice_over_a_path_that_dies(&mut pair, client_ch, OldPath::Dead).moved);
+            let moved = voice_over_a_path_that_dies(&mut pair, client_ch, OldPath::Dead);
+            assert!(moved.moved);
+            let noticed = moved.degraded_after;
+            assert!(noticed < Duration::from_millis(800), "{noticed:?}");
             let rtt = pair.client_conn_mut(client_ch).rtt();
             let measured = Duration::from_millis(95)..Duration::from_millis(115);
             assert!(measured.contains(&rtt), "{rtt:?}, {reorders}");
