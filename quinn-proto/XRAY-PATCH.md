@@ -1370,15 +1370,16 @@ a connection waited in one queue, and a full one dropped its oldest, whoever
 sent it: a bulk flow took a call's packets with it and made the rest wait
 behind its own.
 
-- A flow whose last 8 KiB took 400 ms or more, or that has not sent that much
+- A flow whose last 8 KiB took 500 ms or more, or that has not sent that much
   yet, goes ahead of the others, which wait in one queue as before. A packet's
   worth from ahead, then a datagram of the others, so that neither starves:
   strict turns gave half of a window of four packets to the bulk.
 - A flow that starts to send much takes what it has ahead along to the others,
   or its new datagrams would overtake them, which QUIC inside takes for loss.
-- A flow that holds half of the queue loses its own oldest message. Otherwise a
-  full queue drops the oldest of the longer side. A message goes whole, unless
-  its first fragment has left already; then the rest follows it.
+- A full queue drops the oldest message of a flow that sends more while it holds
+  over three quarters of it, else the oldest of the longer side. The quarter is
+  what a frame of a video fits in. A message goes whole, unless its first
+  fragment has left already; then the rest follows it.
 
 The sender keeps the state of a flow (`DatagramFlow`), so the queue has no
 table of them to search, bound or empty. Shares are not equal on purpose: a

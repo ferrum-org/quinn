@@ -50,7 +50,7 @@ impl Datagrams<'_> {
     /// Queue the `fragments` of one message of `flow` for immediate transmission
     ///
     /// A flow that lately sent little goes ahead of the others. A full queue discards its oldest
-    /// message, whole, and a flow that holds half of it the oldest of its own.
+    /// message, whole, or the oldest of `flow` if that holds more than three quarters of it.
     pub fn send_message(
         &mut self,
         now: Instant,
@@ -251,7 +251,7 @@ impl DatagramBuffer {
 
 const TURN: usize = 1200;
 const LITTLE: usize = 8 * 1024;
-const LATELY: Duration = Duration::from_millis(400);
+const LATELY: Duration = Duration::from_millis(500);
 const KEPT_CAPACITY: usize = 64;
 
 fn queued_size(data: &Bytes) -> usize {
@@ -426,18 +426,17 @@ impl DatagramQueue {
             let held = x.held_by_flow.as_ref();
             held.is_some_and(|held| Arc::ptr_eq(held, &flow.held))
         };
-        let holds = |more| flow.held.load(Relaxed) + more;
-        if was_ahead && !is_ahead && holds(0) > 0 {
+        let held = || flow.held.load(Relaxed);
+        if was_ahead && !is_ahead && held() > 0 {
             self.ahead.move_messages(is_own, &mut self.others);
         }
-        while holds(0) > 0 && holds(size) > capacity / 2 {
+        while self.used() + size > capacity && held() > capacity / 4 * 3 {
             let Some(oldest) = self.others.messages.iter().position(is_own) else {
-                trace!(size, "dropping a message of a flow with half of the queue");
-                return;
+                break;
             };
             self.others.drop_message(oldest);
         }
-        flow.held.store(holds(size), Relaxed);
+        flow.held.store(held() + size, Relaxed);
         message.held_by_flow = Some(flow.held.clone());
         self.push(message, is_ahead, capacity);
     }
@@ -620,24 +619,33 @@ mod tests {
     }
 
     #[test]
-    fn no_flow_takes_more_than_half_of_the_queue() {
+    fn a_flow_with_most_of_a_full_queue_loses_its_own_oldest() {
         let now = Instant::now();
         let mut queue = DatagramQueue::default();
         let (mut bulk, mut video) = (Sender::new(1, now), Sender::new(2, now));
         for _ in 0..200 {
             bulk.send(&mut queue, now, &[1000]);
         }
-        for size in 0..40 {
+        for size in 0..20 {
             video.send(&mut queue, now, &[1000]);
-            bulk.send(&mut queue, now, &[1000 + size]);
+            bulk.send(&mut queue, now, &[1001 + size]);
+            bulk.send(&mut queue, now, &[1001 + size]);
         }
         let sizes = std::iter::from_fn(|| queue.pop()).map(|x| (x[0], x.len()));
         let sent: Vec<_> = sizes.collect();
-        assert_eq!(sent.iter().filter(|x| x.0 == 2).count(), 40);
-        assert!(
-            sent.contains(&(1, 1039)),
-            "the newest is dropped, not the oldest"
-        );
+        assert_eq!(sent.iter().filter(|x| x.0 == 2).count(), 20);
+        assert!(sent.contains(&(1, 1020)), "the newest is dropped");
+    }
+
+    #[test]
+    fn a_lone_flow_has_the_whole_queue() {
+        let now = Instant::now();
+        let mut queue = DatagramQueue::default();
+        let mut video = Sender::new(1, now);
+        for _ in 0..90 {
+            video.send(&mut queue, now, &[1000]);
+        }
+        assert_eq!(sent(&mut queue).len(), 90);
     }
 
     #[test]

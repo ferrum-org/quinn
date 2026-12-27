@@ -465,7 +465,7 @@ impl Connection {
     /// Queue the `fragments` of one message of `flow` as datagrams
     ///
     /// Unlike with [`send_datagram()`](Self::send_datagram), a flow that lately sent little goes
-    /// ahead of the others, none takes more than half of the queue, and messages are discarded
+    /// ahead of the others, one that fills a full queue loses its own, and messages are discarded
     /// whole.
     pub fn send_datagram_message(
         &self,
