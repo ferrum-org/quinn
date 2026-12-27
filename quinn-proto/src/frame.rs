@@ -916,12 +916,8 @@ impl Datagram {
         out.extend_from_slice(&self.data);
     }
 
-    pub(crate) fn size(&self, length: bool) -> usize {
-        1 + if length {
-            VarInt::from_u64(self.data.len() as u64).unwrap().size()
-        } else {
-            0
-        } + self.data.len()
+    pub(crate) fn framed_size(data: &Bytes) -> usize {
+        1 + VarInt::from_u64(data.len() as u64).unwrap().size() + data.len()
     }
 }
 

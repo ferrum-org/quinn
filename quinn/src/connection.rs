@@ -455,12 +455,32 @@ impl Connection {
     /// Previously queued datagrams which are still unsent may be discarded to make space for this
     /// datagram, in order of oldest to newest.
     pub fn send_datagram(&self, data: Bytes) -> Result<(), SendDatagramError> {
+        self.queue_datagrams(|datagrams, _| datagrams.send(data, true))
+    }
+
+    /// Queue the `fragments` of one message of `flow` as datagrams
+    ///
+    /// Unlike with [`send_datagram()`](Self::send_datagram), flows take turns, and a full queue
+    /// discards whole messages of the flow that holds more than its share.
+    pub fn send_datagram_message(
+        &self,
+        flow: u32,
+        fragments: impl AsRef<[Bytes]> + IntoIterator<Item = Bytes>,
+    ) -> Result<(), SendDatagramError> {
+        self.queue_datagrams(|datagrams, now| datagrams.send_message(now, flow, fragments))
+    }
+
+    fn queue_datagrams(
+        &self,
+        queue: impl FnOnce(&mut proto::Datagrams<'_>, Instant) -> Result<(), proto::SendDatagramError>,
+    ) -> Result<(), SendDatagramError> {
         let conn = &mut *self.0.state.lock("send_datagram");
         if let Some(ref x) = conn.error {
             return Err(SendDatagramError::ConnectionLost(x.clone()));
         }
         use proto::SendDatagramError::*;
-        match conn.inner.datagrams().send(data, true) {
+        let now = conn.runtime.now();
+        match queue(&mut conn.inner.datagrams(), now) {
             Ok(()) => {
                 conn.wake();
                 Ok(())
