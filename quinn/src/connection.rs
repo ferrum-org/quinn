@@ -459,32 +459,33 @@ impl Connection {
     /// Previously queued datagrams which are still unsent may be discarded to make space for this
     /// datagram, in order of oldest to newest.
     pub fn send_datagram(&self, data: Bytes) -> Result<(), SendDatagramError> {
-        self.queue_datagrams(|datagrams, _| datagrams.send(data, true))
+        self.queue_datagrams(|datagrams| datagrams.send(data, true))
     }
 
     /// Queue the `fragments` of one message of `flow` as datagrams
     ///
-    /// Unlike with [`send_datagram()`](Self::send_datagram), flows take turns, and a full queue
-    /// discards whole messages of the flow that holds more than its share.
+    /// Unlike with [`send_datagram()`](Self::send_datagram), a flow that lately sent little goes
+    /// ahead of the others, none takes more than half of the queue, and messages are discarded
+    /// whole.
     pub fn send_datagram_message(
         &self,
-        flow: u32,
-        fragments: impl AsRef<[Bytes]> + IntoIterator<Item = Bytes>,
+        now: Instant,
+        flow: &mut proto::DatagramFlow,
+        fragments: impl IntoIterator<Item = Bytes>,
     ) -> Result<(), SendDatagramError> {
-        self.queue_datagrams(|datagrams, now| datagrams.send_message(now, flow, fragments))
+        self.queue_datagrams(|datagrams| datagrams.send_message(now, flow, fragments))
     }
 
     fn queue_datagrams(
         &self,
-        queue: impl FnOnce(&mut proto::Datagrams<'_>, Instant) -> Result<(), proto::SendDatagramError>,
+        queue: impl FnOnce(&mut proto::Datagrams<'_>) -> Result<(), proto::SendDatagramError>,
     ) -> Result<(), SendDatagramError> {
         let conn = &mut *self.0.state.lock("send_datagram");
         if let Some(ref x) = conn.error {
             return Err(SendDatagramError::ConnectionLost(x.clone()));
         }
         use proto::SendDatagramError::*;
-        let now = conn.runtime.now();
-        match queue(&mut conn.inner.datagrams(), now) {
+        match queue(&mut conn.inner.datagrams()) {
             Ok(()) => {
                 conn.wake();
                 Ok(())

@@ -53,7 +53,7 @@ mod chrome_initial;
 mod datagrams;
 
 use datagrams::DatagramState;
-pub use datagrams::{Datagrams, SendDatagramError};
+pub use datagrams::{DatagramFlow, Datagrams, SendDatagramError};
 
 mod mtud;
 mod neqo_ecn;
@@ -4091,22 +4091,10 @@ impl Connection {
             self.stats.frame_tx.retire_connection_id += 1;
         }
 
-        let streams_first = space_id == SpaceId::Data
-            && self.datagrams.streams_waited >= datagrams::PACKETS_BEFORE_STREAMS
-            && self.streams.can_send_stream_data();
-        if streams_first {
-            sent.stream_frames =
-                self.streams
-                    .write_stream_frames(buf, max_size, self.config.send_fairness);
-        }
-
         // DATAGRAM
         let mut sent_datagrams = false;
-        while !self.datagrams.outgoing.is_empty()
-            && buf.len() + Datagram::SIZE_BOUND < max_size
-            && space_id == SpaceId::Data
-        {
-            match self.datagrams.write(now, buf, max_size) {
+        while buf.len() + Datagram::SIZE_BOUND < max_size && space_id == SpaceId::Data {
+            match self.datagrams.write(buf, max_size) {
                 true => {
                     sent_datagrams = true;
                     sent.non_retransmits = true;
@@ -4118,13 +4106,6 @@ impl Connection {
         if self.datagrams.send_blocked && sent_datagrams {
             self.events.push_back(Event::DatagramsUnblocked);
             self.datagrams.send_blocked = false;
-        }
-        if space_id == SpaceId::Data {
-            self.datagrams.streams_waited = if streams_first || self.datagrams.outgoing.is_empty() {
-                0
-            } else {
-                self.datagrams.streams_waited.saturating_add(1)
-            };
         }
 
         // NEW_TOKEN
@@ -4168,11 +4149,9 @@ impl Connection {
 
         // STREAM
         if space_id == SpaceId::Data {
-            if !streams_first {
-                sent.stream_frames =
-                    self.streams
-                        .write_stream_frames(buf, max_size, self.config.send_fairness);
-            }
+            sent.stream_frames =
+                self.streams
+                    .write_stream_frames(buf, max_size, self.config.send_fairness);
             self.stats.frame_tx.stream += sent.stream_frames.len() as u64;
         }
 

@@ -1362,40 +1362,36 @@ paid one allocation for every read of data and the empty read after it. Now none
 
 Test: `connection::assembler::test::a_read_without_a_tail_allocates_nothing`.
 
-## 65. Datagrams wait per flow, and what waits too long is dropped
+## 65. A datagram flow that sends little goes ahead
 
-`connection/datagrams.rs` (`FairQueue`, `Datagrams::send_message`),
-`connection/mod.rs` (`populate_packet`), `config/transport.rs`
-(`datagram_wait_buffer_size`), quinn's `Connection::send_datagram_message`.
-All datagrams of a connection waited in one queue, and a full one dropped its
-oldest, whoever sent it: a Hysteria UDP session past the path's rate took 95% of
-a call's packets with it, and made the others wait behind its own. Datagrams
-also went before stream data without end, so that flow left a TCP download
-beside it an eighth of the path. The idea and the measurements that led here are
-onlyold1's (ferrum-org/quinn#9, patches 51 and 54 there); this is one queue
-that needs to recognise nothing.
+`connection/datagrams.rs` (`Datagrams::send_message`, `DatagramFlow`,
+`DatagramQueue`), quinn's `Connection::send_datagram_message`. All datagrams of
+a connection waited in one queue, and a full one dropped its oldest, whoever
+sent it: a bulk flow took a call's packets with it and made the rest wait
+behind its own.
 
-`send_message` names a flow. The flow that sent least goes first, which is what
-a call is; one that comes back, or is new, is at most 8 KiB ahead of the others,
-enough for what a call says while the window is shut. In a full queue the flow
-past its share loses its oldest message, or else the largest flow does, and a
-message in fragments goes whole. A flow whose queue has not been empty for
-500 ms drops what waited over 50 ms: a burst such as a video's key frame goes
-through, and a download inside a flow does not stand a megabyte deep before
-itself. While datagrams wait, every fourth packet is the streams'.
+- A flow whose last 8 KiB took 400 ms or more, or that has not sent that much
+  yet, goes ahead of the others, which wait in one queue as before. A packet's
+  worth from ahead, then a datagram of the others, so that neither starves:
+  strict turns gave half of a window of four packets to the bulk.
+- A flow that starts to send much takes what it has ahead along to the others,
+  or its new datagrams would overtake them, which QUIC inside takes for loss.
+- A flow that holds half of the queue loses its own oldest message. Otherwise a
+  full queue drops the oldest of the longer side. A message goes whole, unless
+  its first fragment has left already; then the rest follows it.
 
-`send` queues for flow 0. No other flow pushes out what is in it, as
-`send_datagram_wait` promised its sender; `datagram_wait_buffer_size` bounds
-what such senders hold, so that a large queue for bursts is no queue for them.
+The sender keeps the state of a flow (`DatagramFlow`), so the queue has no
+table of them to search, bound or empty. Shares are not equal on purpose: a
+video beside a hundred downloads that back off lost nine packets in ten to its
+fair share, and one in ten to a common queue.
 
-Tests: `connection::datagrams::tests`,
-`tests::waiting_datagrams_leave_streams_a_packet_in_four`,
-`tests::a_datagram_whose_sender_waits_leaves_room_for_others`.
+`send` and `send_datagram_wait` queue with the others and work as before. Tests:
+`connection::datagrams::tests`.
 
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (461 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (458 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

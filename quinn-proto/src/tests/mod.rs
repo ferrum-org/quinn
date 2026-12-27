@@ -3794,60 +3794,6 @@ fn datagram_send_buffer_blocks_until_drained() {
 }
 
 #[test]
-fn a_datagram_whose_sender_waits_leaves_room_for_others() {
-    let _guard = subscribe();
-    let mut pair = Pair::default();
-    let mut transport_config = TransportConfig::default();
-    transport_config.datagram_wait_buffer_size(3000);
-    let mut client_config = client_config();
-    client_config.transport_config(transport_config.into());
-    let (client_ch, _) = pair.connect_with(client_config);
-    let data = Bytes::from_static(&[0; 1000]);
-    let mut datagrams = pair.client_datagrams(client_ch);
-    datagrams.send(data.clone(), false).unwrap();
-    datagrams.send(data.clone(), false).unwrap();
-    assert_matches!(
-        datagrams.send(data.clone(), false),
-        Err(SendDatagramError::Blocked(_))
-    );
-    let before = datagrams.send_buffer_space();
-    let now = pair.time;
-    let mut datagrams = pair.client_datagrams(client_ch);
-    datagrams.send_message(now, 1, [data]).unwrap();
-    assert!(datagrams.send_buffer_space() < before);
-}
-
-#[test]
-fn waiting_datagrams_leave_streams_a_packet_in_four() {
-    let _guard = subscribe();
-    let mut pair = Pair::default();
-    let (client_ch, _) = pair.connect();
-    let now = pair.time;
-    let whole = pair.client_datagrams(client_ch).max_size().unwrap();
-    for _ in 0..500 {
-        pair.client_datagrams(client_ch)
-            .send_message(now, 1, [Bytes::from(vec![0; whole])])
-            .unwrap();
-    }
-    let stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
-    let sent = |pair: &mut Pair| {
-        let frames = pair.client_conn_mut(client_ch).stats().frame_tx;
-        (frames.datagram, frames.stream)
-    };
-    let before = sent(&mut pair);
-    while sent(&mut pair).0 < before.0 + 90 {
-        let _ = pair.client_send(client_ch, stream).write(&[0; 100_000]);
-        pair.step();
-    }
-    let after = sent(&mut pair);
-    let (datagrams, streams) = (after.0 - before.0, after.1 - before.1);
-    assert!(
-        (streams * 3).abs_diff(datagrams) <= 6,
-        "{streams}, {datagrams}"
-    );
-}
-
-#[test]
 fn datagram_unsupported() {
     let _guard = subscribe();
     let server = ServerConfig {

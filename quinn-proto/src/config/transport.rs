@@ -54,7 +54,6 @@ pub struct TransportConfig {
     pub(crate) allow_spin: bool,
     pub(crate) datagram_receive_buffer_size: Option<usize>,
     pub(crate) datagram_send_buffer_size: usize,
-    pub(crate) datagram_wait_buffer_size: usize,
     pub(crate) client_shape: ClientShape,
     pub(crate) server_shape: ServerShape,
     pub(crate) omit_max_datagram_frame_size: bool,
@@ -434,13 +433,6 @@ impl TransportConfig {
         self
     }
 
-    /// Maximum number of bytes that datagrams whose sender waits for space may hold of the
-    /// outgoing datagram buffer
-    pub fn datagram_wait_buffer_size(&mut self, value: usize) -> &mut Self {
-        self.datagram_wait_buffer_size = value;
-        self
-    }
-
     /// Whether to force every packet number to be used
     ///
     /// By default, packet numbers are occasionally skipped to ensure peers aren't ACKing packets
@@ -534,7 +526,6 @@ impl Default for TransportConfig {
             allow_spin: true,
             datagram_receive_buffer_size: Some(STREAM_RWND as usize),
             datagram_send_buffer_size: 1024 * 1024,
-            datagram_wait_buffer_size: usize::MAX,
             client_shape: ClientShape::Quinn,
             server_shape: ServerShape::Quinn,
             omit_max_datagram_frame_size: false,
@@ -583,7 +574,6 @@ impl fmt::Debug for TransportConfig {
             allow_spin,
             datagram_receive_buffer_size,
             datagram_send_buffer_size,
-            datagram_wait_buffer_size,
             client_shape,
             server_shape,
             omit_max_datagram_frame_size,
@@ -628,7 +618,6 @@ impl fmt::Debug for TransportConfig {
             .field("allow_spin", allow_spin)
             .field("datagram_receive_buffer_size", datagram_receive_buffer_size)
             .field("datagram_send_buffer_size", datagram_send_buffer_size)
-            .field("datagram_wait_buffer_size", datagram_wait_buffer_size)
             .field("client_shape", client_shape)
             .field("server_shape", server_shape)
             .field("omit_max_datagram_frame_size", omit_max_datagram_frame_size)
