@@ -1202,6 +1202,156 @@ all but two packets below the largest acknowledged one for done, as Go's does,
 and a packet that came late counted for nothing in the bandwidth. Test:
 `tests::a_controller_hears_which_packet_is_the_oldest_unanswered`.
 
+## 57. The loss timer is set again after a failed path validation
+
+`connection/mod.rs` (`on_path_validation_failed`): back on the old path the
+timer still belonged to the new one, so what had been lost before the move
+waited for something else to set it. Backport of upstream 31f7f12f, which is
+in `main` and not in 0.11.x. A debug build failed an assertion there, 255 times
+in 3000 random series of moves. Test:
+`tests::a_failed_migration_does_not_stall_what_was_lost_before`.
+
+## 58. A migrated path starts without the old one's probe timeout
+
+`connection/mod.rs` (`migrate`): the old path's loss detection timer fired
+with nothing in flight on the new one, which failed a debug assertion; a
+release build woke once for nothing. A server whose anti-amplification budget
+has no room for a packet to the new address gets there every time. The timer is
+set again for the new path. Test:
+`tests::a_migrated_path_has_no_probe_timeout_of_the_old_one`.
+
+## 59. A client is heard from its new address at once
+
+`connection/mod.rs` (`local_address_changed`): the PING of an address change
+waited for the congestion window, still full of what the old address lost, so
+for a backed-off probe timeout. It goes as a probe, and the back-off starts
+over: one probe however often it is called before the next packet. The probe
+goes past the window, as every probe may (RFC 9002 section 7.5). Test:
+`tests::a_client_speaks_from_its_new_address_at_once`.
+
+## 60. A peer heard again after an outage is answered at once
+
+`connection/mod.rs` (`process_payload`): with the window full of what an outage
+lost, data that waits holds back even the ACK of what comes in, and the probe
+timeout has backed off by seconds, so a server that heard its client again
+stayed silent until that timeout. The first 1-RTT packet after two or more
+unanswered probe timeouts, if it acknowledges nothing new itself, now lets one
+probe go, which takes the ACK with it. The back-off stays, and there is no
+second such probe before something is acknowledged: a peer that is heard but
+does not hear gets one probe more. Not before the handshake is done: early
+data asks for no 1-RTT probe (RFC 9002 section 6.2.1). Tests:
+`tests::a_peer_heard_again_is_answered_at_once`,
+`tests::a_peer_heard_by_its_ack_gets_no_probe`,
+`tests::a_peer_that_does_not_hear_is_not_flooded_with_probes`,
+`tests::early_data_brings_no_probe_before_the_handshake_is_done`.
+
+## 61. A client leaves a path that died without a word
+
+`connection/path_watch.rs` (`watch_path`, `take_path_degraded`,
+`probe_new_path`, `poll_new_path_transmit`, `handle_event_over_new_path`,
+`take_moved`),
+`cid_queue.rs` and quinn's `Connection::path_degraded` and
+`Endpoint::probe_new_path`. When a NAT forgets
+a flow, a client learned it at the idle timeout. Off unless `watch_path` is
+called.
+
+- Four probe timeouts without anything newly acknowledged, the first after
+  sending an ack-eliciting packet, and the path counts as degraded (QUICHE's
+  `kNumProbeTimeoutsForPathDegradingDelay`). An idle connection has nothing
+  unanswered and no timer.
+- The client then asks from another socket with a PATH_CHALLENGE alone in a
+  packet under a fresh connection ID, padded to 1200 bytes, or a Chrome-shaped
+  client's to the size its connections open with, whatever MTU it has found
+  since, as Chrome's port migration and quic-go's `Path.Probe` do, and with a
+  probe over the current path at the same time. It asks again after one probe
+  timeout, twice that, and so on. After three questions without an answer, as many as
+  Chrome asks from one port, `take_path_degraded` is true again and the next ones go
+  from another socket under another fresh ID: a flow can be dropped while it is asked
+  too. Without another ID they keep the last one's.
+- Any packet of the connection on the new socket is an answer. After the first one
+  the old path has what is left of a probe timeout past a round trip to answer
+  the probe that went out together with the challenge. If it stays silent, the
+  client moves; if anything is acknowledged over it, before or after the answer,
+  the probe is over and the client stays. A move costs a server its estimates of
+  the path, and with a jitter of 30 ms and 1% loss a client that moved at the first
+  answer moved without need. The server's own challenges on the new socket are
+  answered there.
+- What was sent before a move, or answered over another path than the current one,
+  measures no round trip, on a server neither: a packet that lay unanswered in the
+  silence made 15 s the round trip of the new path, its probe timeout went from 87 ms
+  to 14.8 s, and the next dead path was not noticed. The new path starts with the
+  round trip of its PATH_CHALLENGE and the old one's spread: half a round trip, as
+  after any first sample, would double the time to notice that this one died too. An ACK whose largest packet is not tracked (a
+  challenge is not) measures nothing: quinn took the time of the packet before it.
+- Go's Hysteria and MASQUE servers (`DisablePathManager`) send everything to
+  wherever the last packet came from. A probe that came after the old path's
+  packets took such a server to the new port, and a client that had gone back to
+  the old one and only downloaded sat in silence, up to the idle timeout. So both
+  sides of a probe are heard: the new socket until another one takes its place,
+  also when the client stays, and after a move the one it left. The client's ACK
+  then brings the server to where the client is. Every socket heard is read to its
+  end: upstream leaves an old one half read when a cycle's work is spent, and then
+  nothing wakes the driver for the rest.
+- Every new port gets a connection ID that no other port carried. The ID of the
+  probes is kept apart from the active one and from the unused ones; the move
+  takes it on, and a client that stops asking retires it, so that the server
+  gives another. A Chrome-shaped client may hold two at a time.
+- Without a spare ID it asks and moves under the one it has, as after
+  `local_address_changed`: on the wire a NAT that gave the flow another port.
+  quic-go gives none for the ID with sequence number 0, so with a Go server a
+  Chrome-shaped client has no spare left after its first move, and used to stay on
+  the next path that died.
+- It moves four times in a row at most, as Chrome does in a session's whole life
+  (`kMaxReadersPerQuicSession`), and gets one move back every 15 s, so four a
+  minute. The limit is on moves, not on the sockets it asks from: a path that comes
+  back before the client has moved costs nothing of it. Who drops every flow for good
+  would otherwise get a new port from it each time;
+  a NAT that forgets the flow every 15 s or more rarely is left every time.
+- It neither watches nor asks before `set_max_pto` (§50) told that the server has
+  authenticated: a stranger's server gets no other packets than a browser's.
+- It does not ask with `disable_active_migration`.
+- A client that only downloads sends nothing that is acknowledged. Every fifth
+  packet with an ACK alone takes a PING if nothing else is in flight. quic-go
+  (`MaxNonAckElicitingAcks`) and QUICHE do so every 20th, too seldom here: with
+  30 ms and 5 or 10 Mbit/s XHTTP/3 then noticed only at its keep-alive, after
+  10 s, in most runs. Below about 2 Mbit/s such a client can still have nothing
+  unanswered when the path dies, and then waits for its keep-alive, or for the
+  idle timeout if it has none.
+- A server answers a PATH_CHALLENGE from another address past a full congestion
+  window. The answer is expanded to 1200 bytes only if the challenge came in at
+  least a third of that (RFC 9000 section 8.2.2), as nginx does: 35 bytes from a
+  forged address took 1200 to it.
+
+Tests: `tests::a_dead_path_is_left_for_one_that_answers`,
+`tests::an_answer_moves_a_client_only_while_the_old_path_is_silent`,
+`tests::a_server_that_followed_a_probe_is_heard_and_brought_back`,
+`tests::a_client_and_its_server_agree_on_the_path_after_an_outage`,
+`tests::a_path_that_dies_while_it_is_asked_is_given_up_for_another_one`,
+`tests::the_silence_of_a_dead_path_is_no_round_trip_of_the_next_one`,
+`tests::an_ack_that_a_challenge_brought_measures_no_round_trip`,
+`tests::every_new_port_gets_a_connection_id_of_its_own`,
+`tests::a_server_that_forbids_migration_is_not_asked_elsewhere`,
+`tests::a_server_that_did_not_authenticate_is_not_asked_elsewhere`,
+`tests::an_idle_connection_does_not_watch_its_path`,
+`tests::a_client_that_only_downloads_notices_a_dead_path`,
+`tests::who_kills_every_path_gets_four_moves_in_a_row_and_four_a_minute`,
+`tests::a_nat_that_forgets_again_and_again_is_left_each_time_without_a_spare_connection_id`,
+`tests::a_server_that_followed_a_probe_is_answered_where_it_asks`,
+`tests::a_server_heard_at_the_new_address_alone_says_nothing_for_the_old_path`,
+`tests::a_full_window_holds_no_answer_to_a_challenge_back`,
+`tests::an_answer_to_a_challenge_is_no_amplification`, and quinn's
+`tests::a_client_is_heard_at_the_address_it_left`.
+
+## 62. A client that moved takes no padding for stream data
+
+`connection/mod.rs` (`process_payload`): a ferrum server up to 0.30.0 pads a
+datagram cut to the anti-amplification limit past the end of a STREAM frame
+without a length (§30), so after a client's move the zeros came out as data. A
+client does not take, nor acknowledge, a packet with a PATH_CHALLENGE that ends in a
+STREAM frame whose last byte is 0: the server sends its data again. That is at
+most what the server may send before the new path is validated. Test:
+`tests::a_download_of_zeros_goes_on_after_a_move`.
+
 ## 63. A stream without a buffer of its own does not split one
 
 `connection/assembler.rs`. Every read first moves what `insert_copy` gathered
@@ -1237,7 +1387,7 @@ Tests: `tests::a_connection_wants_stream_data_when_a_stream_waits_for_credit`,
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (430 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (457 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

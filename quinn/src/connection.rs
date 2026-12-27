@@ -20,7 +20,7 @@ use tokio::sync::{Notify, futures::Notified, mpsc, oneshot};
 use tracing::{Instrument, Span, debug_span};
 
 use crate::{
-    ConnectionEvent, Duration, Instant, VarInt,
+    ConnectionEvent, Duration, Instant, ToEndpoint, VarInt,
     mutex::Mutex,
     recv_stream::RecvStream,
     runtime::{AsyncTimer, AsyncUdpSocket, Runtime, UdpPoller},
@@ -28,8 +28,8 @@ use crate::{
     udp_transmit,
 };
 use proto::{
-    ConnectionError, ConnectionHandle, ConnectionStats, Dir, EndpointEvent, Side, StreamEvent,
-    StreamId, congestion::Controller,
+    ConnectionError, ConnectionHandle, ConnectionStats, Dir, Side, StreamEvent, StreamId,
+    congestion::Controller,
 };
 
 /// In-progress connection attempt future
@@ -44,7 +44,7 @@ impl Connecting {
     pub(crate) fn new(
         handle: ConnectionHandle,
         conn: proto::Connection,
-        endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
+        endpoint_events: mpsc::UnboundedSender<ToEndpoint>,
         conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
         socket: Arc<dyn AsyncUdpSocket>,
         runtime: Arc<dyn Runtime>,
@@ -273,10 +273,14 @@ impl Future for ConnectionDriver {
                 conn.implicit_close(&self.conn.shared);
             }
         })?;
+        conn.probe_new_path();
 
         // If a timer expires, there might be more to transmit. When we transmit something, we
         // might need to reset a timer. Hence, we must loop until neither happens.
         keep_going |= conn.drive_timer(cx);
+        if conn.inner.take_moved() {
+            conn.use_new_socket();
+        }
         conn.forward_endpoint_events();
         conn.forward_app_events(&self.conn.shared);
         if conn.inner.wants_stream_data() {
@@ -659,6 +663,43 @@ impl Connection {
         conn.wake();
     }
 
+    /// Waits until the peer has acknowledged nothing for so long that another path is worth a
+    /// probe ([`Endpoint::probe_new_path()`]), `None` once the connection is closed
+    ///
+    /// Does not keep the connection open.
+    ///
+    /// [`Endpoint::probe_new_path()`]: crate::Endpoint::probe_new_path
+    pub fn path_degraded(&self) -> impl Future<Output = Option<Self>> + Send + use<> {
+        self.0.state.lock("watch_path").inner.watch_path();
+        let conn = self.0.0.clone();
+        async move {
+            loop {
+                let changed = conn.shared.path_watched.notified();
+                {
+                    let mut state = conn.state.lock("path_degraded");
+                    let now = state.runtime.now();
+                    if state.error.is_some() {
+                        return None;
+                    }
+                    if state.inner.take_path_degraded(now) {
+                        conn.shared.ref_count.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                }
+                changed.await;
+            }
+            Some(Self(ConnectionRef(conn)))
+        }
+    }
+
+    pub(crate) fn probe_new_path(&self, socket: Arc<dyn AsyncUdpSocket>) {
+        let mut state = self.0.state.lock("probe_new_path");
+        let now = state.runtime.now();
+        state.new_socket = Some(socket);
+        state.inner.probe_new_path(now);
+        state.wake();
+    }
+
     /// See [`proto::Connection::set_max_pto()`]
     pub fn set_max_pto(&self, max_pto: Duration) {
         self.0.state.lock("set_max_pto").inner.set_max_pto(max_pto);
@@ -932,7 +973,7 @@ impl ConnectionRef {
     fn new(
         handle: ConnectionHandle,
         conn: proto::Connection,
-        endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
+        endpoint_events: mpsc::UnboundedSender<ToEndpoint>,
         conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
         on_handshake_data: oneshot::Sender<()>,
         on_connected: oneshot::Sender<bool>,
@@ -960,6 +1001,7 @@ impl ConnectionRef {
                 runtime,
                 send_buffer: Vec::new(),
                 buffered_transmit: None,
+                new_socket: None,
             }),
             shared: Shared::default(),
         }))
@@ -1019,6 +1061,7 @@ pub(crate) struct Shared {
     datagrams_unblocked: Notify,
     /// XRAY-PATCH 64: the driver sent what it could and has room for more
     wants_stream_data: Notify,
+    path_watched: Notify,
     closed: Notify,
     /// Number of live handles that can used to initiate or handle I/O; excludes the driver
     ref_count: AtomicUsize,
@@ -1034,7 +1077,7 @@ pub(crate) struct State {
     timer: Option<Pin<Box<dyn AsyncTimer>>>,
     timer_deadline: Option<Instant>,
     conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
-    endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
+    endpoint_events: mpsc::UnboundedSender<ToEndpoint>,
     pub(crate) blocked_writers: FxHashMap<StreamId, Waker>,
     pub(crate) blocked_readers: FxHashMap<StreamId, Waker>,
     pub(crate) stopped: FxHashMap<StreamId, Arc<Notify>>,
@@ -1046,6 +1089,7 @@ pub(crate) struct State {
     send_buffer: Vec<u8>,
     /// We buffer a transmit when the underlying I/O would block
     buffered_transmit: Option<proto::Transmit>,
+    new_socket: Option<Arc<dyn AsyncUdpSocket>>,
 }
 
 impl State {
@@ -1117,10 +1161,40 @@ impl State {
         Ok(false)
     }
 
+    fn probe_new_path(&mut self) {
+        let Some(socket) = &self.new_socket else {
+            return;
+        };
+        let mut buf = Vec::new();
+        let now = self.runtime.now();
+        while let Some(t) = self.inner.poll_new_path_transmit(now, &mut buf) {
+            if let Err(e) = socket.try_send(&udp_transmit(&t, &buf)) {
+                tracing::debug!("new path not probed: {e}");
+            }
+            buf.clear();
+        }
+    }
+
+    fn use_new_socket(&mut self) {
+        let Some(socket) = self.new_socket.take() else {
+            return;
+        };
+        // If the endpoint driver is gone, noop.
+        let _ = self.endpoint_events.send(ToEndpoint::Moved(socket.clone()));
+        self.use_socket(socket);
+    }
+
+    fn use_socket(&mut self, socket: Arc<dyn AsyncUdpSocket>) {
+        self.io_poller = socket.clone().create_io_poller();
+        self.socket = socket;
+    }
+
     fn forward_endpoint_events(&mut self) {
         while let Some(event) = self.inner.poll_endpoint_events() {
             // If the endpoint driver is gone, noop.
-            let _ = self.endpoint_events.send((self.handle, event));
+            let _ = self
+                .endpoint_events
+                .send(ToEndpoint::Proto(self.handle, event));
         }
     }
 
@@ -1133,12 +1207,15 @@ impl State {
         loop {
             match self.conn_events.poll_recv(cx) {
                 Poll::Ready(Some(ConnectionEvent::Rebind(socket))) => {
-                    self.socket = socket;
-                    self.io_poller = self.socket.clone().create_io_poller();
+                    self.new_socket = None;
+                    self.use_socket(socket);
                     self.inner.local_address_changed();
                 }
                 Poll::Ready(Some(ConnectionEvent::Proto(event))) => {
                     self.inner.handle_event(event);
+                }
+                Poll::Ready(Some(ConnectionEvent::OverNewPath(event))) => {
+                    self.inner.handle_event_over_new_path(event);
                 }
                 Poll::Ready(Some(ConnectionEvent::Close { reason, error_code })) => {
                     self.close(error_code, reason, shared);
@@ -1195,6 +1272,9 @@ impl State {
                 }
                 DatagramsUnblocked => {
                     shared.datagrams_unblocked.notify_waiters();
+                }
+                PathWatched => {
+                    shared.path_watched.notify_waiters();
                 }
                 Stream(StreamEvent::Readable { id }) => wake_stream(id, &mut self.blocked_readers),
                 Stream(StreamEvent::Available { dir }) => {
@@ -1274,6 +1354,7 @@ impl State {
         shared.stream_incoming[Dir::Bi as usize].notify_waiters();
         shared.datagram_received.notify_waiters();
         shared.datagrams_unblocked.notify_waiters();
+        shared.path_watched.notify_waiters();
         if let Some(x) = self.on_connected.take() {
             let _ = x.send(false);
         }
@@ -1308,9 +1389,10 @@ impl Drop for State {
     fn drop(&mut self) {
         if !self.inner.is_drained() {
             // Ensure the endpoint can tidy up
-            let _ = self
-                .endpoint_events
-                .send((self.handle, proto::EndpointEvent::drained()));
+            let _ = self.endpoint_events.send(ToEndpoint::Proto(
+                self.handle,
+                proto::EndpointEvent::drained(),
+            ));
         }
     }
 }
