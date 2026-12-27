@@ -55,6 +55,8 @@ pub(super) struct Earned {
     window: u64,
     read: u64,
     since: Option<Instant>,
+    last: Option<Instant>,
+    pause: Duration,
     is_dry: bool,
     dry_since: Option<Instant>,
     waited: Duration,
@@ -106,11 +108,16 @@ impl Earned {
     /// Counts `read` bytes of a stream that had `window`, and `first` at the start.
     pub(super) fn read(&mut self, read: u64, first: u64, window: u64, rtt: Duration) {
         let now = Instant::now();
-        let took = now.saturating_duration_since(*self.since.get_or_insert(now));
+        let since = *self.since.get_or_insert(now);
+        if read > 0 {
+            let last = self.last.replace(now).unwrap_or(now);
+            self.pause = self.pause.max(now.saturating_duration_since(last));
+        }
+        let took = now.saturating_duration_since(since);
         self.first = first;
         self.window = self.window.max(first);
         self.read += read;
-        if took >= READ_WITHIN.max(rtt * READ_WITHIN_RTTS) {
+        if took.saturating_sub(self.pause) >= READ_WITHIN.max(rtt * READ_WITHIN_RTTS) {
             self.window = self.window.min(window / 2).max(first);
         } else if self.read < window {
             return;
@@ -123,6 +130,7 @@ impl Earned {
     fn restart(&mut self, now: Instant) {
         self.since = Some(now);
         self.read = 0;
+        self.pause = Duration::ZERO;
         self.waited = Duration::ZERO;
     }
 }
