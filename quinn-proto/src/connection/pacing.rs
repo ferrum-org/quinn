@@ -55,15 +55,14 @@ impl Pacer {
     /// Go `Pacer.Budget`: refilled at `rate` since the last packet, at most
     /// `maxBurstSize` (4 ms at the rate, at least 10 packets).
     fn budget(&self, rate: u64, mtu: u16, now: Instant) -> u64 {
-        let max_burst = (rate as u128 * GO_MAX_BURST_INTERVAL.as_nanos() / 1_000_000_000) as u64;
+        let max_burst = accrued(rate, GO_MAX_BURST_INTERVAL);
         let max_burst = max_burst.max(GO_MAX_BURST_PACKETS * u64::from(mtu));
         let Some(last_sent) = self.last_sent else {
             return max_burst;
         };
-        let elapsed = now.saturating_duration_since(last_sent).as_nanos();
-        let refill = (rate as u128 * elapsed / 1_000_000_000).min(u64::MAX as u128) as u64;
+        let elapsed = now.saturating_duration_since(last_sent);
         self.budget_at_last_sent
-            .saturating_add(refill)
+            .saturating_add(accrued(rate, elapsed))
             .min(max_burst)
     }
 
@@ -161,6 +160,15 @@ impl Pacer {
         // divisions come before multiplications to prevent overflow
         // this is the time at which the pacing window becomes empty
         Some(self.prev + (unscaled_delay / 5) * 4)
+    }
+}
+
+fn accrued(rate: u64, time: Duration) -> u64 {
+    let nanos = time.as_nanos();
+    let small = u64::try_from(nanos).ok().and_then(|n| rate.checked_mul(n));
+    match small {
+        Some(product) => product / 1_000_000_000,
+        None => u64::try_from(u128::from(rate) * nanos / 1_000_000_000).unwrap_or(u64::MAX),
     }
 }
 

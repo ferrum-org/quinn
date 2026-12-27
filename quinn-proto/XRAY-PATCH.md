@@ -86,7 +86,8 @@ sent at about 2x the configured rate. When the controller returns a rate, the
 pacer is Hysteria's `common/pacer.go`: the budget refills at that rate since
 the last packet, at most `maxBurstSize` (4 ms at the rate, at least 10
 packets); a packet waits until its bytes have accrued, and at least quic-go's
-`MinPacingDelay` (1 ms) after the last. Measured through Hysteria on a 40 ms
+`MinPacingDelay` (1 ms) after the last. The budget is asked for twice per packet, so
+it divides in u128 only when the product does not fit in u64. Measured through Hysteria on a 40 ms
 loopback: 1.03x the configured rate at 16, 80 and 200 Mbit/s, like Go (2.0x
 before). Tests: `xray-quic` `brutal_sends_at_the_configured_rate`,
 `connection::pacing::tests::controller_rate_paces_like_go`.

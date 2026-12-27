@@ -52,7 +52,6 @@ pub(super) struct PathData {
     pub(super) told_early: BTreeMap<u64, ToldEarly>,
     /// XRAY-PATCH 53: the last packet that brought such an ACK
     pub(super) last_early_ack: u64,
-    /// XRAY-PATCH 55: of a client in Chrome's shape, the congestion window as of the last ACK or loss
     window_in_packets: Option<u64>,
     /// Number of the first packet sent on this path
     ///
@@ -243,7 +242,6 @@ impl PathData {
         }
     }
 
-    /// XRAY-PATCH 55: to call for a client in Chrome's shape once an ACK or a loss is dealt with
     pub(super) fn update_window_in_packets(&mut self) {
         let window = self.congestion.window() / u64::from(self.current_mtu());
         self.window_in_packets = Some(window);

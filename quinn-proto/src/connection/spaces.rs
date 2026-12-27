@@ -32,8 +32,6 @@ pub(super) struct PacketSpace {
     /// The largest packet number the remote peer acknowledged in an ACK frame.
     pub(super) largest_acked_packet: Option<u64>,
     pub(super) largest_acked_packet_sent: Instant,
-    /// XRAY-PATCH 55: the first packet not answered as of the last ACK or loss, which packet numbers
-    /// count from
     pub(super) awaited: u64,
     /// The highest-numbered ACK-eliciting packet we've sent
     pub(super) largest_ack_eliciting_sent: u64,
@@ -123,7 +121,6 @@ impl PacketSpace {
         self.sent_packets.first_key_value().map(|(&pn, _)| pn)
     }
 
-    /// XRAY-PATCH 55: to call once an ACK or a loss is dealt with
     pub(super) fn update_awaited(&mut self) {
         let next_acked = self.largest_acked_packet.map_or(0, |largest| largest + 1);
         self.awaited = self
@@ -495,7 +492,6 @@ impl ThinRetransmits {
     }
 }
 
-/// How many packets before one tell whether it overtook others
 const JUST_BEFORE: u64 = 32;
 
 /// XRAY-PATCH 53: whether most of the packets sent just before `packet`, of the last 32 at most, are

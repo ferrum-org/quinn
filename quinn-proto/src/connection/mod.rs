@@ -4453,8 +4453,6 @@ impl Connection {
         1 + self.rem_cids.active().len() + pn_len + self.tag_len_1rtt()
     }
 
-    /// XRAY-PATCH 55: what the length of the next packet numbers depends on changes with an ACK or a
-    /// loss only
     fn update_packet_numbers(&mut self, space: SpaceId) {
         self.spaces[space].update_awaited();
         if self.is_like_chrome() {
