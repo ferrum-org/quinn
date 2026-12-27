@@ -283,6 +283,9 @@ impl Future for ConnectionDriver {
         }
         conn.forward_endpoint_events();
         conn.forward_app_events(&self.conn.shared);
+        if conn.inner.wants_stream_data() {
+            self.conn.shared.wants_stream_data.notify_waiters();
+        }
 
         if !conn.inner.is_drained() {
             if keep_going {
@@ -702,6 +705,23 @@ impl Connection {
         self.0.state.lock("set_max_pto").inner.set_max_pto(max_pto);
     }
 
+    /// See [`proto::Connection::wants_stream_data()`]
+    pub fn wants_stream_data(&self) -> bool {
+        let conn = self.0.state.lock("wants_stream_data");
+        conn.inner.wants_stream_data()
+    }
+
+    /// Waits until the connection [wants stream data](Self::wants_stream_data)
+    pub async fn stream_data_wanted(&self) {
+        loop {
+            let wanted = self.0.shared.wants_stream_data.notified();
+            if self.wants_stream_data() {
+                return;
+            }
+            wanted.await;
+        }
+    }
+
     /// See [`proto::TransportConfig::send_window()`]
     pub fn set_send_window(&self, send_window: u64) {
         let mut conn = self.0.state.lock("set_send_window");
@@ -716,19 +736,19 @@ impl Connection {
         conn.wake();
     }
 
-    /// XRAY-PATCH 64: see [`proto::Connection::credit_left()`]
+    /// XRAY-PATCH 65: see [`proto::Connection::credit_left()`]
     pub fn credit_left(&self) -> u64 {
         let conn = self.0.state.lock("credit_left");
         conn.inner.credit_left()
     }
 
-    /// XRAY-PATCH 64: see [`proto::Connection::unread()`]
+    /// XRAY-PATCH 65: see [`proto::Connection::unread()`]
     pub fn unread(&self) -> (u64, Vec<UnreadStream>) {
         let conn = self.0.state.lock("unread");
         conn.inner.unread(Instant::now())
     }
 
-    /// XRAY-PATCH 64: [`RecvStream::stop`] for one who does not have the stream; its
+    /// XRAY-PATCH 65: [`RecvStream::stop`] for one who does not have the stream; its
     /// reader is told it is closed.
     pub fn stop_unread(&self, stream: StreamId, error_code: VarInt) {
         let mut conn = self.0.state.lock("stop_unread");
@@ -738,7 +758,7 @@ impl Connection {
         }
     }
 
-    /// XRAY-PATCH 64: how many more bidirectional streams the peer lets us open.
+    /// XRAY-PATCH 65: how many more bidirectional streams the peer lets us open.
     pub fn bi_streams_left(&self) -> u64 {
         let mut conn = self.0.state.lock("bi_streams_left");
         conn.inner.streams().left(Dir::Bi)
@@ -1067,6 +1087,8 @@ pub(crate) struct Shared {
     stream_incoming: [Notify; 2],
     datagram_received: Notify,
     datagrams_unblocked: Notify,
+    /// XRAY-PATCH 64: the driver sent what it could and has room for more
+    wants_stream_data: Notify,
     path_watched: Notify,
     closed: Notify,
     /// Number of live handles that can used to initiate or handle I/O; excludes the driver

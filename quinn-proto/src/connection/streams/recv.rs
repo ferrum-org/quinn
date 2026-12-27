@@ -228,7 +228,7 @@ impl Recv {
         window.saturating_sub(promised) >= window / 8
     }
 
-    /// XRAY-PATCH 64: whether to announce the window that follows the reader; `None`:
+    /// XRAY-PATCH 65: whether to announce the window that follows the reader; `None`:
     /// it does not.
     pub(super) fn follow_reader(&mut self, lender: &Lender, most: u64) -> Option<bool> {
         if !self.earned.follow_reader(lender, most) {

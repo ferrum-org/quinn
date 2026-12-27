@@ -26,7 +26,7 @@ pub trait ReceiveAccount: Debug + Send + Sync {
     fn take_unread(&self, most: u64) -> u64;
     /// Gives `bytes` taken before back.
     fn give(&self, bytes: u64);
-    /// XRAY-PATCH 64: the window to promise a stream whose reader, going by its
+    /// XRAY-PATCH 65: the window to promise a stream whose reader, going by its
     /// pace, `wants` that much; it `had` the one this returned before, 0 at first,
     /// and wants 0 at its end. `None`: the window is the first one, or lent.
     fn promise(&self, had: u64, wants: u64) -> Option<u64> {
@@ -35,7 +35,7 @@ pub trait ReceiveAccount: Debug + Send + Sync {
     }
 }
 
-/// XRAY-PATCH 64: a stream whose reader leaves what there is ([`Connection::unread`]).
+/// XRAY-PATCH 65: a stream whose reader leaves what there is ([`Connection::unread`]).
 ///
 /// [`Connection::unread`]: crate::Connection::unread
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,7 +169,7 @@ impl Earned {
         self.is_dry
     }
 
-    /// XRAY-PATCH 64: since when the reader has left what there was, `None`
+    /// XRAY-PATCH 65: since when the reader has left what there was, `None`
     /// while it waits for more.
     pub(super) fn unread_since(&self) -> Option<Instant> {
         self.unread_since.filter(|_| !self.is_dry)
@@ -179,7 +179,7 @@ impl Earned {
         self.pace.per_second(now)
     }
 
-    /// XRAY-PATCH 64: the window that follows the reader.
+    /// XRAY-PATCH 65: the window that follows the reader.
     pub(super) fn paced(&self) -> Option<u64> {
         self.paced.as_ref().map(|paced| paced.window)
     }

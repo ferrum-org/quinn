@@ -91,7 +91,7 @@ impl<'a> Streams<'a> {
         self.state
     }
 
-    /// XRAY-PATCH 64: how many more streams the peer lets us open.
+    /// XRAY-PATCH 65: how many more streams the peer lets us open.
     pub fn left(&self, dir: Dir) -> u64 {
         self.state.max[dir as usize].saturating_sub(self.state.next[dir as usize])
     }
@@ -287,7 +287,7 @@ impl<'a> SendStream<'a> {
             );
             if !stream.connection_blocked {
                 stream.connection_blocked = true;
-                self.state.connection_blocked.push(self.id);
+                self.state.connection_blocked.push_back(self.id);
             }
             // Only report blocking on the peer's limit, not on our own send window
             if self.state.data_sent == self.state.max_data

@@ -1362,7 +1362,29 @@ paid one allocation for every read of data and the empty read after it. Now none
 
 Test: `connection::assembler::test::a_read_without_a_tail_allocates_nothing`.
 
-## 64. A client short of memory
+## 64. A connection tells when it wants more stream data
+
+`connection/mod.rs` (`wants_stream_data`), `connection/streams/state.rs`
+(`wants_data`, `connection_blocked`), `quinn/src/connection.rs`
+(`stream_data_wanted`). An XHTTP upload is a row of POSTs, each a stream that a
+server like nginx lets carry 64 KiB until a round trip later. Which stream waits
+for credit only quinn knows, so the sender could not tell when the next POST
+would fill time nothing else fills. A connection wants stream data when no
+stream has any to send, the peer's connection credit is not spent and less than
+half the congestion window is in flight. BBR's window is two of the path's
+round trips, so with half of it in flight the path is still busy.
+The driver asks after each pass, under the lock it holds already, and wakes the
+waiting writers only then.
+
+Writers that wait for room under §5's limit are now woken in the order they
+began to wait. Upstream wakes the last one first: with several streams writing,
+the oldest got its last bytes in when the others had none left.
+
+Tests: `tests::a_connection_wants_stream_data_when_a_stream_waits_for_credit`,
+`tests::a_connection_out_of_the_peers_credit_wants_no_stream_data`,
+`tests::writers_blocked_by_the_connection_wake_in_turn`.
+
+## 65. A client short of memory
 
 `Connection::unread` (`streams/state.rs`, `streams/budget.rs` `Pace`), quinn's
 `Connection::stop_unread` and `bi_streams_left`, and `ReceiveAccount::promise`,
@@ -1386,7 +1408,7 @@ Test: `tests::receive_budget::what_is_unread_is_told_by_stream_and_the_window_fo
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (458 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (461 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

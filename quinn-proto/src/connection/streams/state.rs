@@ -112,7 +112,7 @@ pub struct StreamsState {
     /// Streams blocked on connection-level flow control or stream window space
     ///
     /// Streams are only added to this list when a write fails.
-    pub(super) connection_blocked: Vec<StreamId>,
+    pub(super) connection_blocked: VecDeque<StreamId>,
     /// Connection-level flow control budget dictated by the peer
     pub(super) max_data: u64,
     /// The initial receive window
@@ -214,7 +214,7 @@ impl StreamsState {
             send_streams: 0,
             pending: PendingStreamsQueue::new(),
             events: VecDeque::new(),
-            connection_blocked: Vec::new(),
+            connection_blocked: VecDeque::new(),
             max_data: 0,
             receive_window: receive_window.into(),
             local_max_data: receive_window.into(),
@@ -530,6 +530,10 @@ impl StreamsState {
                 .and_then(|s| s.as_ref())
                 .is_some_and(|s| !s.is_reset())
         })
+    }
+
+    pub(crate) fn wants_data(&self) -> bool {
+        self.data_sent < self.max_data && !self.can_send_stream_data()
     }
 
     /// Whether MAX_STREAM_DATA frames could be sent for stream `id`
@@ -959,7 +963,7 @@ impl StreamsState {
                     // window. In order to get unblocked when the window relaxes
                     // it needs to be in the connection blocked list.
                     ss.connection_blocked = true;
-                    self.connection_blocked.push(id);
+                    self.connection_blocked.push_back(id);
                 }
             }
         } else if id.initiator() == self.side && self.is_local_unopened(id) {
@@ -990,7 +994,7 @@ impl StreamsState {
 
         let congestion_room = self.congestion_limit.saturating_sub(self.unacked_data);
         if self.write_limit() > 0 && congestion_room >= self.congestion_resume {
-            while let Some(id) = self.connection_blocked.pop() {
+            while let Some(id) = self.connection_blocked.pop_front() {
                 let stream = match self.send.get_mut(&id).and_then(|s| s.as_mut()) {
                     None => continue,
                     Some(s) => s,
@@ -1240,12 +1244,12 @@ impl StreamsState {
         covered
     }
 
-    /// XRAY-PATCH 64: see [`crate::Connection::credit_left`].
+    /// XRAY-PATCH 65: see [`crate::Connection::credit_left`].
     pub(crate) fn credit_left(&self) -> u64 {
         self.local_max_data.saturating_sub(self.data_recvd)
     }
 
-    /// XRAY-PATCH 64: see [`crate::Connection::unread`].
+    /// XRAY-PATCH 65: see [`crate::Connection::unread`].
     pub(crate) fn unread(&self, now: Instant) -> (u64, Vec<UnreadStream>) {
         let mut bytes = 0;
         let mut streams = Vec::new();
