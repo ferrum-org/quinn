@@ -50,7 +50,8 @@ pub trait Controller: Send + Sync {
     /// XRAY-PATCH §14: the ack-eliciting data-space packets one ACK (or a loss
     /// timer) acknowledged and declared lost, as ascending `(number, bytes)`,
     /// with the bytes in flight before and the RTT after the ACK's sample
-    /// (`None` before the first; quic-go `OnCongestionEventEx`)
+    /// (`None` before the first; quic-go `OnCongestionEventEx`). `oldest` is the first packet still
+    /// neither acknowledged nor lost (XRAY-PATCH 56)
     #[allow(unused_variables)]
     fn on_packets_acked_and_lost(
         &mut self,
@@ -59,6 +60,7 @@ pub trait Controller: Send + Sync {
         acked: &[(u64, u64)],
         lost: &[(u64, u64)],
         rtt: Option<RttSample>,
+        oldest: Option<u64>,
     ) {
     }
 
@@ -125,6 +127,11 @@ pub struct RttSample {
     pub smoothed: Duration,
     /// Minimum RTT, ignoring ack delay
     pub min: Duration,
+    /// XRAY-PATCH 53: what this ACK measured if neither it nor the packet overtook others, ack
+    /// delay included
+    pub in_order: Option<Duration>,
+    /// XRAY-PATCH 53: packets overtake each other, so any other measurement may be too short
+    pub reorders: bool,
 }
 
 /// Common congestion controller metrics

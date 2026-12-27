@@ -754,6 +754,16 @@ impl PacketNumber {
         }
     }
 
+    /// QUICHE's encoding of `n` with up to `in_flight` packets on their way: the bytes four times
+    /// as many take, never three, XRAY-PATCH 55
+    pub(crate) fn like_chrome(n: u64, in_flight: u64) -> Self {
+        match in_flight.saturating_mul(4) {
+            0..=0xff => Self::U8(n as u8),
+            0x100..=0xffff => Self::U16(n as u16),
+            _ => Self::U32(n as u32),
+        }
+    }
+
     pub(crate) fn len(self) -> usize {
         use PacketNumber::*;
         match self {

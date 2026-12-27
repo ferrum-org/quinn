@@ -86,7 +86,8 @@ sent at about 2x the configured rate. When the controller returns a rate, the
 pacer is Hysteria's `common/pacer.go`: the budget refills at that rate since
 the last packet, at most `maxBurstSize` (4 ms at the rate, at least 10
 packets); a packet waits until its bytes have accrued, and at least quic-go's
-`MinPacingDelay` (1 ms) after the last. Measured through Hysteria on a 40 ms
+`MinPacingDelay` (1 ms) after the last. The budget is asked for twice per packet, so
+it divides in u128 only when the product does not fit in u64. Measured through Hysteria on a 40 ms
 loopback: 1.03x the configured rate at 16, 80 and 200 Mbit/s, like Go (2.0x
 before). Tests: `xray-quic` `brutal_sends_at_the_configured_rate`,
 `connection::pacing::tests::controller_rate_paces_like_go`.
@@ -228,7 +229,7 @@ a new address, as a port-only change keeps the MTU.
 `congestion.rs` (`Controller::on_packet_sent`, `on_packets_acked_and_lost`,
 `RttSample`), `connection/packet_builder.rs` (`PacketBuilder::finish_and_track`),
 `connection/mod.rs` (`on_ack_received`, `detect_lost_packets`) and
-`connection/paths.rs` (`RttEstimator::sample`): quinn tells a controller only
+`connection/paths.rs` (`PathData::rtt_sample`): quinn tells a controller only
 aggregate bytes acked and one loss event per ACK, while Hysteria's congestion
 control (Chromium's BBRv1 in `core/internal/congestion/bbr`, and Brutal's
 ack rate) is driven by quic-go's per-packet `OnPacketSent` and
@@ -1060,6 +1061,146 @@ after: 5% p95 381 and 300 ms; 15% p95 700 and 668 ms, none failed; 30% mean 661
 and 640 ms, p95 1975 and 1756 ms, 0 and 7 failed (250 ms round trip: 28 and 17).
 Tests: `tests::an_abandoned_handshake_ends_like_nginx_s`,
 `tests::a_client_that_misses_the_server_flight_gets_it_again_on_its_first_probe`.
+
+## 52. Late packets are waited for as long as they lately took
+
+`connection/paths.rs` (`Reordering`, `Late`, `PathData::came_late`),
+`connection/mod.rs` (`on_ack_received`, `take_back_late`, `detect_lost_packets`):
+RFC 9002 deems a packet lost once three later ones are acknowledged. On a path
+that reorders (1% of the packets overtake the others by half a round trip)
+every loss declared was a late packet, and the congestion window stayed at
+18-30 KB where 2 MB fitted.
+
+A packet acknowledged after one sent three or more later is proof that the path
+reorders, whether it was deemed lost before (§49) or not, and so is an ACK that
+comes after a newer one. A loss proves nothing. What such a packet shows is
+remembered: how much later the packet was sent that overtook it, and how long
+its answer took. A packet is then lost once three later ones are acknowledged
+of which the last was sent 9/8 of that later, or after 9/8 of that round trip,
+at most three round trips: at 10 ms, after packets 60 ms late, a loss is repaired
+in 38 ms and not in 79. 10 to 20 s without proof and all is as before; a path
+to another host starts anew. Until the first proof nothing differs from RFC 9002.
+
+The wait grows with what was seen and is not switched on as a whole: a few
+packets in 100 000 change places with their neighbours on any path (a sender
+moved to another CPU is enough), and time alone after one of them cost XHTTP 3%
+at 0.5-2% loss. Answers that came in order do not count either: under loss they
+lengthen the wait (-15% at 1% loss and 100 ms). Tests:
+`tests::a_path_that_reorders_has_only_late_packets_declared_lost`,
+`tests::a_loss_is_declared_early_on_a_path_that_reorders_a_little`,
+`tests::a_loss_waits_three_round_trips_at_most_after_a_very_late_packet`,
+`tests::losses_do_not_pass_for_reordering`.
+
+## 53. Packets and ACKs that overtook others measure nothing
+
+`connection/mod.rs` (`on_ack_received`), `connection/spaces.rs`
+(`came_before_most`, `Dedup::overtook`, `PacketSpace::overtook`),
+`connection/paths.rs` (`PathData::told_early`, `tell_in_order`, `came_late`,
+`rtt_sample`, `Reordering::confirmed`), `congestion.rs` (`RttSample::in_order`, `reorders`):
+the round trip is measured on the largest packet of an ACK, and where packets
+overtake each other that is the one that did. The smoothed round trip fell by up
+to half, late packets passed for lost ones, and the least one was as short as
+0.1 ms.
+
+A packet overtook others if of those sent just before it, of the last 32 at
+most, most are still on their way. For our packets these are the unanswered
+ones, for an ACK the packet numbers of the peer that have not come. The order
+decides, not how short the round trip is, so a path that has become shorter is
+followed at once. A packet with none before it on their way shows no order: the
+longer one of two measurements in a row is taken.
+
+While §52 has proof of reordering only the oldest packet that an ACK newly
+acknowledges is measured, if neither it nor the ACK overtook others. Without
+proof the largest one is, as before, but the least round trip in order is kept
+beside it (`Reordering::least_in_order`, `RttSample::in_order` for a controller)
+and takes its place when the proof comes. The delay
+an ACK reports is the largest packet's and is taken off no other. Nothing is added
+to a round trip and none is measured anew: behind a full queue a new least one took that queue for
+the path.
+
+An ACK that overtook others tells of packets sooner than they came in order. A
+controller that measures the rate took 20 ms of packets acknowledged at once for
+a faster line and for ACKs that come in bunches: BBR believed in 255 Mbit/s on a
+line of 200, its window grew by 0.5 MB, and the line lost 8.7% where 1% is lost
+without reordering. Such packets leave the bytes in flight at once, but the
+controller hears of them when the ACKs in order tell of them too (`told_early`).
+An ACK in order sent after the last early one tells of all of them, whatever it
+still lists. There may be no ACK in order at all: a peer that skips a packet
+number per packet makes every ACK look early, and the server kept a record of
+every packet it ever sent. So once 2048 packets wait (`MAX_TOLD_EARLY`), the next ACK counts as one in order
+and the controller hears of them. Such a peer costs a Hysteria server up to 1.5 MB
+per connection, most of it BBR's record of the packets it has not heard of (100
+connections that skip numbers: 212-247 MB, honest ones: 86-104). Packets that come 50 ms early at
+200 Mbit/s ask for about 900. With 1% and 5% reordered at 400 Mbit/s, 1% at
+1 Gbit/s, all at 100 ms, 2048 is as fast as 8192, and 1024 is 15-20% slower at 400.
+
+Whether such a packet overtook others itself is judged when its ACK comes: later
+those before it may have been deemed lost. Leaving them out instead starved the
+controller: at 5% and 100 ms nearly all news comes early, and Hysteria had
+41 Mbit/s instead of 155.
+
+Tests: `tests::a_packet_that_overtakes_others_measures_no_round_trip`,
+`tests::packets_that_change_places_leave_the_least_round_trip`,
+`tests::acks_that_overtook_others_measure_no_round_trip`,
+`tests::an_ack_delay_is_not_taken_off_a_packet_older_than_the_largest`,
+`tests::a_controller_hears_of_packets_whatever_numbers_the_peer_skips`,
+`tests::a_controller_hears_of_packets_as_the_acks_in_order_tell_of_them`.
+
+## 54. A packet is taken however many overtook it
+
+`connection/spaces.rs` (`Dedup`): the receiver kept the last 129 packet numbers
+and dropped what was older as a possible repeat. At 200 Mbit/s that is 8 ms, and
+a packet overtaken by more was lost for good. `Dedup` now keeps the ranges of
+numbers that have not come: nothing beside the largest number while packets
+come in order, one range for any number of packets overtaken at once. At most
+64 are kept (1 KiB), the latest ones; the numbers of a forgotten range count as
+received, so no packet is ever taken twice. Tests:
+`connection::spaces::test::a_packet_is_taken_once_however_many_overtook_it`,
+`connection::spaces::test::what_is_forgotten_of_many_losses_is_not_taken`.
+
+## 55. A Chrome-shaped client writes packet numbers as Chrome does
+
+`connection/paths.rs` (`PathData::packet_number`, `window_in_packets`),
+`connection/spaces.rs` (`PacketSpace::awaited`), `packet.rs`
+(`PacketNumber::like_chrome`), `connection/packet_builder.rs`,
+`connection/mod.rs` (`predict_1rtt_overhead`). The bytes that 0-RTT and 1-RTT
+packet numbers take:
+
+| | by |
+|---|---|
+| nginx | sent since the largest one acknowledged: 1 up to 127, 2 up to 32767, 3, 4 |
+| a server here, and a client that is not Chrome | the same, since the one before the oldest unanswered if that is older |
+| Chrome (QUICHE `UpdatePacketNumberLength`), and a client here in Chrome's shape | four times the packets unanswered or the window in packets, whichever is more: 1 below 256, 2 below 65536, then 4 |
+
+While packets are acknowledged in order the oldest unanswered one follows the
+largest acknowledged one, and a server here writes what nginx writes. Behind a
+hole, until it is filled or declared lost, a number may be a byte longer. By
+nginx's own rule an ACK of a packet that overtook others makes the next numbers
+one byte long, the 128 and more on their way before them notwithstanding, and
+when a later one overtakes these they cannot be read: with 1% reordered at
+200 Mbit/s and 100 ms XHTTP/3 had 108-128 Mbit/s and not 188.
+
+What a number counts from and the window change with an ACK or a loss only, so
+they are found then (`Connection::update_packet_numbers`) and not for each packet:
+a length is asked for more than twice per packet sent, and looking for the
+oldest unanswered packet each time was 0.9% of a Hysteria download.
+
+Nothing is remembered: a length that kept the depth of the reordering seen told
+of it for 10 to 20 s, as a byte more in a packet that is not full (header
+protection hides the length itself). A packet that more than about 127 others
+overtake when fewer were on their way still may not be read and is sent again,
+as nginx's is.
+Tests: `tests::a_packet_number_is_as_long_as_nginx_s_after_reordering`,
+`tests::a_packet_number_after_an_early_ack_is_long_enough_for_a_late_packet`.
+
+## 56. A controller hears which packet is the oldest unanswered
+
+`congestion.rs` (`Controller::on_packets_acked_and_lost`), `connection/mod.rs`,
+`connection/paths.rs` (`PathData::oldest_untold`): a controller that
+keeps a record per packet (§14) had to guess when to drop it. ferrum's BBR took
+all but two packets below the largest acknowledged one for done, as Go's does,
+and a packet that came late counted for nothing in the bandwidth. Test:
+`tests::a_controller_hears_which_packet_is_the_oldest_unanswered`.
 
 ## 57. The loss timer is set again after a failed path validation
 
