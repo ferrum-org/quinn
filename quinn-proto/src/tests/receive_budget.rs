@@ -356,29 +356,31 @@ fn a_window_full_past_a_lost_packet_grows_before_the_loss_is_repaired() {
 
 const FIRST: usize = 64 << 10;
 
-fn window_after_pauses(latency: u64, pauses: usize) -> usize {
+fn windows_around_pauses(latency: u64, pauses: usize) -> [usize; 2] {
     let (mut pair, client, server) = raised_pair(Duration::from_millis(latency));
     let s = pair.client_streams(client).open(Dir::Uni).unwrap();
     assert_eq!(write(&mut pair, client, s, FIRST), FIRST);
+    read(&mut pair, server, s, usize::MAX);
+    let grown = write(&mut pair, client, s, 32 << 20);
     for _ in 0..pauses {
         read(&mut pair, server, s, 1 << 10);
         std::thread::sleep(Duration::from_millis(1100));
     }
     read(&mut pair, server, s, usize::MAX);
-    write(&mut pair, client, s, 32 << 20)
+    [grown, write(&mut pair, client, s, 32 << 20)]
 }
 
 #[test]
-fn a_reader_that_stopped_once_is_no_slow_one() {
+fn a_reader_that_stopped_once_keeps_its_window() {
     let _guard = subscribe();
-    assert_eq!(window_after_pauses(20, 1), 2 * FIRST);
+    assert_eq!(windows_around_pauses(20, 1), [2 * FIRST; 2]);
 }
 
 #[test]
 fn a_window_read_within_four_long_round_trips_doubles() {
     let _guard = subscribe();
-    for (latency, window) in [(500, 2 * FIRST), (20, FIRST)] {
-        assert_eq!(window_after_pauses(latency, 2), window);
+    for (latency, window) in [(500, 4 * FIRST), (20, FIRST)] {
+        assert_eq!(windows_around_pauses(latency, 2), [2 * FIRST, window]);
     }
 }
 

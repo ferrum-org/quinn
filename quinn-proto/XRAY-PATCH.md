@@ -941,12 +941,14 @@ HTTP/3 connections take from the one its HTTP/2 connections do.
   window. The whole configured window, given once half of the first 64 KiB was
   read, took the budget for streams nobody went on reading and left another
   connection a third of its speed.
-- The longest pause between two reads is left out of that time. A target that
-  reads everything at once and then stops for a second or two is not slow, and
-  what it left unread is what it goes on with; its window was halved at every
-  pause, and an upload to a target that reads for a second and stops for one had
-  96 Mbit/s of 200 at 150 ms, not 113. A reader that stops again and again before
-  it has read a window is still slow.
+- A reader that is slow only because of one pause between two reads keeps the
+  window it had: it neither halves nor doubles. That holds once it has read a whole
+  window in time; until then a pause counts, as a stream that stops for good begins
+  the same way. A target that reads everything at once and then stops for a second
+  or two is not slow, and what it left unread is what it goes on with; its window
+  was halved at every pause, and an upload to a target that reads for a second and
+  stops for one had 95 Mbit/s of 200 at 150 ms, not 113. A reader that stops again and again before it has read a window
+  is still slow. Test: `receive_budget::a_reader_that_stopped_once_keeps_its_window`.
 - Data past a lost packet fills the window while the reader, who has read all
   before the gap, waits for the network. Once it takes more than half of the
   window, the window doubles, to 1 MiB at least, without waiting for the repair.

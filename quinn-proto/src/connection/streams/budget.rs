@@ -55,6 +55,7 @@ pub(super) struct Earned {
     window: u64,
     read: u64,
     since: Option<Instant>,
+    has_read_a_window: bool,
     last: Option<Instant>,
     pause: Duration,
     is_dry: bool,
@@ -111,18 +112,24 @@ impl Earned {
         let since = *self.since.get_or_insert(now);
         if read > 0 {
             let last = self.last.replace(now).unwrap_or(now);
-            self.pause = self.pause.max(now.saturating_duration_since(last));
+            if self.has_read_a_window {
+                self.pause = self.pause.max(now.saturating_duration_since(last));
+            }
         }
         let took = now.saturating_duration_since(since);
         self.first = first;
         self.window = self.window.max(first);
         self.read += read;
-        if took.saturating_sub(self.pause) >= READ_WITHIN.max(rtt * READ_WITHIN_RTTS) {
+        let within = READ_WITHIN.max(rtt * READ_WITHIN_RTTS);
+        if took.saturating_sub(self.pause) >= within {
             self.window = self.window.min(window / 2).max(first);
         } else if self.read < window {
             return;
-        } else if window < FREELY || self.waited * WAITED_PART >= took {
-            self.window = self.window.max(window.saturating_mul(2));
+        } else if took < within {
+            self.has_read_a_window = true;
+            if window < FREELY || self.waited * WAITED_PART >= took {
+                self.window = self.window.max(window.saturating_mul(2));
+            }
         }
         self.restart(now);
     }
