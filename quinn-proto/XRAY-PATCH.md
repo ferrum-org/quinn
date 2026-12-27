@@ -1392,7 +1392,7 @@ fair share, and one in ten to a common queue.
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (458 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (460 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

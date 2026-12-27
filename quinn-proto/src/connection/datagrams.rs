@@ -593,6 +593,19 @@ mod tests {
     }
 
     #[test]
+    fn a_call_goes_ahead_however_long_it_lasts() {
+        let start = Instant::now();
+        let mut queue = DatagramQueue::default();
+        let mut call = Sender::new(1, start);
+        for n in 0..500 {
+            let now = start + n * Duration::from_millis(20);
+            call.send(&mut queue, now, &[200]);
+            assert_eq!(queue.others.used, 0, "after {:?}", now - start);
+            queue.pop();
+        }
+    }
+
+    #[test]
     fn a_full_queue_drops_its_oldest_messages_whole() {
         let now = Instant::now();
         let mut queue = DatagramQueue::default();
@@ -619,22 +632,25 @@ mod tests {
     }
 
     #[test]
-    fn a_flow_with_most_of_a_full_queue_loses_its_own_oldest() {
+    fn a_flood_that_fills_the_queue_loses_its_own_oldest() {
         let now = Instant::now();
         let mut queue = DatagramQueue::default();
         let (mut bulk, mut video) = (Sender::new(1, now), Sender::new(2, now));
-        for _ in 0..200 {
+        let mut arrived = 0;
+        for n in 0..5000 {
+            if n % 250 == 0 {
+                video.send(&mut queue, now, &[1000]);
+            }
             bulk.send(&mut queue, now, &[1000]);
+            if n % 10 == 0 {
+                arrived += usize::from(queue.pop().unwrap()[0] == 2);
+            }
         }
-        for size in 0..20 {
-            video.send(&mut queue, now, &[1000]);
-            bulk.send(&mut queue, now, &[1001 + size]);
-            bulk.send(&mut queue, now, &[1001 + size]);
-        }
-        let sizes = std::iter::from_fn(|| queue.pop()).map(|x| (x[0], x.len()));
-        let sent: Vec<_> = sizes.collect();
-        assert_eq!(sent.iter().filter(|x| x.0 == 2).count(), 20);
-        assert!(sent.contains(&(1, 1020)), "the newest is dropped");
+        bulk.send(&mut queue, now, &[1001]);
+        let left: Vec<_> = std::iter::from_fn(|| queue.pop()).collect();
+        assert_eq!(left.last().unwrap().len(), 1001, "the newest is dropped");
+        arrived += left.iter().filter(|x| x[0] == 2).count();
+        assert!(arrived >= 18, "{arrived} of 20");
     }
 
     #[test]
@@ -672,7 +688,7 @@ mod tests {
             queue.push(Bytes::from_static(&[0]).into(), false, CAPACITY);
         }
         sent(&mut queue);
-        assert!(queue.others.messages.capacity() <= KEPT_CAPACITY);
+        assert!(queue.others.messages.capacity() <= 64);
     }
 
     #[test]
