@@ -279,7 +279,9 @@ impl Future for ConnectionDriver {
         keep_going |= conn.drive_timer(cx);
         conn.forward_endpoint_events();
         conn.forward_app_events(&self.conn.shared);
-        self.conn.shared.sent.notify_waiters();
+        if conn.inner.wants_stream_data() {
+            self.conn.shared.wants_stream_data.notify_waiters();
+        }
 
         if !conn.inner.is_drained() {
             if keep_going {
@@ -671,11 +673,11 @@ impl Connection {
     /// Waits until the connection [wants stream data](Self::wants_stream_data)
     pub async fn stream_data_wanted(&self) {
         loop {
-            let sent = self.0.shared.sent.notified();
+            let wanted = self.0.shared.wants_stream_data.notified();
             if self.wants_stream_data() {
                 return;
             }
-            sent.await;
+            wanted.await;
         }
     }
 
@@ -1015,8 +1017,8 @@ pub(crate) struct Shared {
     stream_incoming: [Notify; 2],
     datagram_received: Notify,
     datagrams_unblocked: Notify,
-    /// XRAY-PATCH 64: the driver sent what it could
-    sent: Notify,
+    /// XRAY-PATCH 64: the driver sent what it could and has room for more
+    wants_stream_data: Notify,
     closed: Notify,
     /// Number of live handles that can used to initiate or handle I/O; excludes the driver
     ref_count: AtomicUsize,

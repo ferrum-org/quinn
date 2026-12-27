@@ -1223,6 +1223,8 @@ would fill time nothing else fills. A connection wants stream data when no
 stream has any to send, the peer's connection credit is not spent and less than
 half the congestion window is in flight. BBR's window is two of the path's
 round trips, so with half of it in flight the path is still busy.
+The driver asks after each pass, under the lock it holds already, and wakes the
+waiting writers only then.
 
 Writers that wait for room under §5's limit are now woken in the order they
 began to wait. Upstream wakes the last one first: with several streams writing,
