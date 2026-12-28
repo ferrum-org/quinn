@@ -540,6 +540,15 @@ impl Connection {
         }
     }
 
+    /// The bidirectional streams whose next byte has not come for `at_least`,
+    /// and what of [`TransportConfig::receive_account`] each holds past it.
+    pub fn held_past_gaps(&self, at_least: Duration) -> Vec<(StreamId, u64)> {
+        let then = Instant::now().checked_sub(at_least);
+        then.map_or_else(Vec::new, |then| {
+            self.streams.held_past_gaps_since(then).collect()
+        })
+    }
+
     /// Provide control over streams
     #[must_use]
     pub fn send_stream(&mut self, id: StreamId) -> SendStream<'_> {
@@ -2669,7 +2678,6 @@ impl Connection {
         now: Instant,
         space: SpaceId,
         crypto: &frame::Crypto,
-        payload_len: usize,
     ) -> Result<(), TransportError> {
         let expected = if !self.state.is_handshake() {
             SpaceId::Data
@@ -2714,8 +2722,8 @@ impl Connection {
 
         space
             .crypto_stream
-            .insert(crypto.offset, crypto.data.clone(), payload_len)
-            .map_err(|_| TransportError::INTERNAL_ERROR("too many gaps in crypto stream buffer"))?;
+            .insert_uncounted(crypto.offset, &crypto.data)
+            .map_err(|_| TransportError::CRYPTO_BUFFER_EXCEEDED("too many gaps"))?;
 
         while let Some(chunk) = space.crypto_stream.read(usize::MAX, true) {
             trace!("consumed {} CRYPTO bytes", chunk.bytes.len());
@@ -3333,7 +3341,6 @@ impl Connection {
         packet: Packet,
     ) -> Result<(), TransportError> {
         debug_assert_ne!(packet.header.space(), SpaceId::Data);
-        let payload_len = packet.payload.len();
         let mut ack_eliciting = false;
         for result in frame::Iter::new(packet.payload.freeze())? {
             let frame = result?;
@@ -3352,7 +3359,7 @@ impl Connection {
                 Frame::Ping if self.shakes_hands_as_nginx() => self.repeat_handshake_flight(now),
                 Frame::Padding | Frame::Ping => {}
                 Frame::Crypto(frame) => {
-                    self.read_crypto(now, packet.header.space(), &frame, payload_len)?;
+                    self.read_crypto(now, packet.header.space(), &frame)?;
                 }
                 Frame::Ack(ack) => {
                     self.on_ack_received(now, packet.header.space(), 0, true, ack)?;
@@ -3394,6 +3401,7 @@ impl Connection {
         let mut close = None;
         let payload_len = payload.len();
         let mut ack_eliciting = false;
+        let mut is_lost = false;
         let mut challenged = false;
         self.streams.received_at = Some(now); // XRAY-PATCH 47
         if self.over_new_path {
@@ -3462,11 +3470,13 @@ impl Connection {
             }
             match frame {
                 Frame::Crypto(frame) => {
-                    self.read_crypto(now, SpaceId::Data, &frame, payload_len)?;
+                    self.read_crypto(now, SpaceId::Data, &frame)?;
                 }
                 Frame::Stream(frame) if !is_let_in && self.streams.refuses(&frame, now) => {
                     is_refused = true;
                 }
+                // XRAY-PATCH 47
+                Frame::Stream(frame) if self.streams.has_no_room_for(&frame) => is_lost = true,
                 Frame::Stream(frame) => {
                     is_let_in |= !frame.data.is_empty();
                     if self.streams.received(frame, payload_len)?.should_transmit() {
@@ -3727,6 +3737,10 @@ impl Connection {
             self.timers
                 .set(Timer::MaxAckDelay, now + self.ack_frequency.max_ack_delay);
             self.next_bundled_ack_time = Some(now);
+        }
+
+        if is_lost {
+            space.pending_acks.leave_unacknowledged(number);
         }
 
         // Issue stream ID credit due to ACKs of outgoing finish/resets and incoming finish/resets

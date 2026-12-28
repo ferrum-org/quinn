@@ -1,6 +1,7 @@
 use std::fmt::Debug;
 use std::mem;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::{Duration, Instant, StreamId};
 
@@ -13,6 +14,7 @@ const WAITED_PART: u32 = 4;
 const PACE: Duration = Duration::from_secs(1);
 const PACES_AHEAD: u64 = 2;
 const A_PAUSE: Duration = Duration::from_millis(100);
+const TOLD_EVERY: u64 = 16 << 10;
 
 /// XRAY-PATCH 47: a connection's use of the application's memory for what peers
 /// send and it has not read ([`TransportConfig::receive_account`]).
@@ -40,6 +42,19 @@ pub trait ReceiveAccount: Debug + Send + Sync {
     /// [`Connection::unread`]: crate::Connection::unread
     fn changed(&self, bytes: u64) {
         let _ = bytes;
+    }
+    /// The memory of the unread data changed by `by`, whether taken before or promised
+    /// by the transport parameters. Told in steps of 16 KiB, never too little, with the
+    /// connection locked.
+    fn holds(&self, by: i64) {
+        let _ = by;
+    }
+    /// How long what a stream holds may stand before data nobody can read yet is left
+    /// to the peer; `None` while all of it is taken. A connection that holds next to nothing
+    /// must get `None`: of a zero patience its peer gets one packet at a time through
+    /// and gives up.
+    fn patience(&self) -> Option<Duration> {
+        None
     }
 }
 
@@ -121,7 +136,9 @@ impl Drop for Paced {
 #[derive(Debug, Clone)]
 pub(super) struct Lender {
     account: Arc<dyn ReceiveAccount>,
+    ledger: Arc<Ledger>,
     start: u64,
+    patience: Option<Duration>,
 }
 
 impl Lender {
@@ -131,10 +148,29 @@ impl Lender {
     }
 
     pub(super) fn new(account: Arc<dyn ReceiveAccount>, receive_window: u64) -> Self {
+        let ledger = Arc::new(Ledger {
+            account: account.clone(),
+            held: AtomicU64::new(0),
+            told: AtomicU64::new(0),
+        });
         Self {
             account,
+            ledger,
             start: Self::start(receive_window),
+            patience: None,
         }
+    }
+
+    /// Asks the account for its patience, which matters to who holds more than before.
+    pub(super) fn ask_patience(&mut self) {
+        self.patience = self.account.patience();
+    }
+
+    pub(super) fn patience(&mut self) -> Option<Duration> {
+        if self.patience.is_some() {
+            self.ask_patience();
+        }
+        self.patience
     }
 
     pub(super) fn set_receive_window(&mut self, receive_window: u64) {
@@ -146,12 +182,20 @@ impl Lender {
     }
 }
 
+/// What had come of a stream, not all of it read, at a time.
+#[derive(Debug, Clone, Copy)]
+struct Standing {
+    end: u64,
+    at: Instant,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Earned {
     first: u64,
     window: u64,
     read: u64,
     since: Option<Instant>,
+    unread: Option<Standing>,
     has_earned: bool,
     last: Option<Instant>,
     pause: Duration,
@@ -200,6 +244,22 @@ impl Earned {
         if let (Some(dry_since), Some(at)) = (self.dry_since.take(), at) {
             self.waited += at.saturating_duration_since(dry_since);
         }
+    }
+
+    /// The stream is read up to `read` and has data up to `end`. Its age goes on until
+    /// all that had come by then is read: a peer that sends a few bytes of a missing
+    /// piece now and then gains nothing.
+    pub(super) fn holds(&mut self, read: u64, end: u64, at: Option<Instant>) {
+        if self.unread.is_none_or(|unread| unread.end <= read) {
+            self.unread = (end > read).then(|| Standing {
+                end,
+                at: at.unwrap_or_else(Instant::now),
+            });
+        }
+    }
+
+    pub(super) fn has_stood_since(&self, read: u64, then: Instant) -> bool {
+        (self.unread).is_some_and(|unread| unread.end > read && unread.at <= then)
     }
 
     pub(super) fn is_dry(&self) -> bool {
@@ -298,6 +358,51 @@ impl Earned {
     }
 }
 
+/// The memory all streams of a connection hold, changed with the connection locked.
+#[derive(Debug)]
+struct Ledger {
+    account: Arc<dyn ReceiveAccount>,
+    held: AtomicU64,
+    told: AtomicU64,
+}
+
+impl Ledger {
+    fn change(&self, from: u64, to: u64) -> bool {
+        let held = self.held.load(Relaxed) + to - from;
+        self.held.store(held, Relaxed);
+        let told = self.told.load(Relaxed);
+        let grows = held > told;
+        if grows || held + 2 * TOLD_EVERY < told {
+            self.tell(held + TOLD_EVERY);
+        }
+        grows
+    }
+
+    fn tell(&self, held: u64) {
+        let told = self.told.swap(held, Relaxed);
+        self.account.holds(held as i64 - told as i64);
+    }
+}
+
+impl Drop for Ledger {
+    fn drop(&mut self) {
+        self.tell(0);
+    }
+}
+
+#[derive(Debug)]
+struct Memory {
+    ledger: Arc<Ledger>,
+    bytes: u64,
+}
+
+impl Memory {
+    fn change(&mut self, bytes: u64) -> bool {
+        let from = mem::replace(&mut self.bytes, bytes);
+        from != bytes && self.ledger.change(from, bytes)
+    }
+}
+
 /// What a stream has of its connection's account: the growth of its window past
 /// the start, or its unread bytes past it, whichever is more.
 #[derive(Debug, Default)]
@@ -305,6 +410,7 @@ pub(super) struct Loan {
     lender: Option<Lender>,
     counted: u64,
     growth: u64,
+    memory: Option<Memory>,
 }
 
 impl Loan {
@@ -318,6 +424,12 @@ impl Loan {
     /// The part of `held` unread bytes the account answers for.
     pub(super) fn covered(&self, held: u64) -> u64 {
         self.counted.min(self.past_start(held))
+    }
+
+    /// What the end of the stream gives back.
+    pub(super) fn taken(&self) -> u64 {
+        let memory = self.memory.as_ref().map_or(0, |memory| memory.bytes);
+        self.counted.max(memory)
     }
 
     pub(super) fn hold(&mut self, lender: &Lender, held: u64) {
@@ -352,6 +464,16 @@ impl Loan {
         }
     }
 
+    /// The stream holds `bytes` of memory; whether that made the
+    /// connection hold more than was told.
+    pub(super) fn weigh(&mut self, lender: &Lender, bytes: u64) -> bool {
+        let memory = self.memory.get_or_insert_with(|| Memory {
+            ledger: lender.ledger.clone(),
+            bytes: 0,
+        });
+        memory.change(bytes)
+    }
+
     pub(super) fn settle(&mut self, held: u64) {
         let counted = self.counted.min(self.growth.max(self.past_start(held)));
         if let Some(lender) = self.lender.as_ref().filter(|_| counted < self.counted) {
@@ -366,6 +488,13 @@ impl Loan {
         self.settle(held);
     }
 
+    pub(super) fn release(&mut self) {
+        self.close(0);
+        if let Some(memory) = &mut self.memory {
+            memory.change(0);
+        }
+    }
+
     fn past_start(&self, held: u64) -> u64 {
         match &self.lender {
             Some(lender) => held.saturating_sub(lender.start),
@@ -376,7 +505,7 @@ impl Loan {
 
 impl Drop for Loan {
     fn drop(&mut self) {
-        self.close(0);
+        self.release();
     }
 }
 
