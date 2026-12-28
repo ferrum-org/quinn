@@ -1384,7 +1384,35 @@ Tests: `tests::a_connection_wants_stream_data_when_a_stream_waits_for_credit`,
 `tests::a_connection_out_of_the_peers_credit_wants_no_stream_data`,
 `tests::writers_blocked_by_the_connection_wake_in_turn`.
 
-## 65. A client short of memory
+## 65. A datagram flow that sends little goes ahead
+
+`connection/datagrams.rs` (`Datagrams::send_message`, `DatagramFlow`,
+`DatagramQueue`), quinn's `Connection::send_datagram_message`. All datagrams of
+a connection waited in one queue, and a full one dropped its oldest, whoever
+sent it: a bulk flow took a call's packets with it and made the rest wait
+behind its own.
+
+- A flow whose last 8 KiB took 500 ms or more, or that has not sent that much
+  yet, goes ahead of the others, which wait in one queue as before. A packet's
+  worth from ahead, then a datagram of the others, so that neither starves:
+  strict turns gave half of a window of four packets to the bulk.
+- A flow that starts to send much takes what it has ahead along to the others,
+  or its new datagrams would overtake them, which QUIC inside takes for loss.
+- A full queue drops the oldest message of the flow that sends, if that has held
+  over three quarters of it for 100 ms, else the oldest of the longer side. The
+  quarter is what a frame of a video fits in, the 100 ms what its key frame
+  needs to pass. A message goes whole, unless its first fragment has left
+  already; then the rest follows it.
+
+The sender keeps the state of a flow (`DatagramFlow`), so the queue has no
+table of them to search, bound or empty. Shares are not equal on purpose: a
+video beside a hundred downloads that back off lost nine packets in ten to its
+fair share, and one in ten to a common queue.
+
+`send` and `send_datagram_wait` queue with the others and work as before. Tests:
+`connection::datagrams::tests`.
+
+## 66. A client short of memory
 
 `Connection::unread` (`streams/state.rs`, `streams/budget.rs` `Pace`), quinn's
 `Connection::stop_unread` and `bi_streams_left`, and `ReceiveAccount::promise`,

@@ -53,7 +53,7 @@ mod chrome_initial;
 mod datagrams;
 
 use datagrams::DatagramState;
-pub use datagrams::{Datagrams, SendDatagramError};
+pub use datagrams::{DatagramFlow, Datagrams, SendDatagramError};
 
 mod mtud;
 mod neqo_ecn;
