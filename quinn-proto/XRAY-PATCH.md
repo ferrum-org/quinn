@@ -1468,14 +1468,14 @@ the uploads that lack their end and were left unread for the idle timeout or for
 target they kept the account's room until it gave up. What was received whole, and
 what is being read, is still there to read.
 
-`TransportConfig::whole_windows` (0 by default; ferrum's Hysteria has 8 on a server and 16 on a client):
+`TransportConfig::whole_windows` (0 by default; ferrum's Hysteria has 16):
 with an account a stream earns its window by doubling (§47), and an upload that
 starts at 64 KiB falls behind BBR's start: 16 MB at 150 ms took 1010 ms, not 750.
 So that many streams of the peer at a time get the raised stream window once 32 KiB
 of them were read (§33), as without an account, and take from the account only what
 they hold unread. So do all streams that the transport parameters promise the whole
 window, a client's own. Their windows follow the rule without an account. The rest
-earn theirs, so 64 uploads that stop after the first bytes hold that many windows, not 64.
+earn theirs, so 64 uploads that stop after the first bytes hold 16 windows, not 64.
 The account is not asked about a stream that holds no more than its own (§47).
 
 `TransportConfig::copy_unread_past` (0 by default; ferrum's Hysteria has 64 KiB):
