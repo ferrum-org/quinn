@@ -1485,7 +1485,7 @@ fair share, and one in ten to a common queue.
 ## 67. Unread streams do not keep the last of the connection's credit
 
 `TransportConfig::stop_unread_after` (off by default; ferrum's Hysteria sets it),
-`connection/mod.rs` (`watch_unread`, `stop_unread`, `Timer::Unread`),
+`connection/mod.rs` (`watch_unread`, `look_at_readers`, `stop_unread`, `Timer::Unread`),
 `connection/streams/state.rs` (`is_short_of_credit`, `longest_unread`). What a
 browser's transport parameters promise a stream (Chrome: 6 MiB) cannot be taken
 back, and three streams nobody reads fill the 15 MiB of the connection: no other

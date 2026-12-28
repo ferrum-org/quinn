@@ -1796,17 +1796,23 @@ impl Connection {
     }
 
     /// XRAY-PATCH 67: sees to it that unread streams do not keep the credit of the others.
+    #[inline]
     fn watch_unread(&mut self, now: Instant) {
+        if self.streams.is_short_of_credit() && self.timers.get(Timer::Unread).is_none() {
+            self.look_at_readers(now);
+        }
+    }
+
+    #[cold]
+    fn look_at_readers(&mut self, now: Instant) {
         if let Some(after) = self.config.stop_unread_after {
-            if self.streams.is_short_of_credit() && self.timers.get(Timer::Unread).is_none() {
-                self.streams.ask_readers(now);
-                let looks_again = now + self.idle_timeout.unwrap_or(after) / 2;
-                let next = match self.streams.longest_unread(now, after) {
-                    Ok(_) => now,
-                    Err(next) => next.unwrap_or(looks_again).min(looks_again),
-                };
-                self.timers.set(Timer::Unread, next);
-            }
+            self.streams.ask_readers(now);
+            let looks_again = now + self.idle_timeout.unwrap_or(after) / 2;
+            let next = match self.streams.longest_unread(now, after) {
+                Ok(_) => now,
+                Err(next) => next.unwrap_or(looks_again).min(looks_again),
+            };
+            self.timers.set(Timer::Unread, next);
         }
     }
 
