@@ -1008,7 +1008,8 @@ HTTP/3 connections take from the one its HTTP/2 connections do.
   buffers, their unused ends, what a small piece keeps of a larger buffer, and the
   records of the pieces (`Assembler::memory`), promised windows and the first 64 KiB of
   a stream included. Never less than the allocator was asked for, whatever the size
-  and the overlap of the pieces, and up to twice that for pieces of a few bytes. What
+  and the overlap of the pieces. The count was 4% above the requested allocation
+  for overlapping pieces and can reach twice the allocation for pieces of a few bytes. What
   the allocator adds by rounding up is not in it. A piece of 2 bytes weighs about 170. A connection sums it up and tells it in steps of 16 KiB, up
   to 32 KiB too much and never too little: told for every packet it cost an upload
   1.7% of its CPU.
