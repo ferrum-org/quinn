@@ -12,6 +12,7 @@ const FREELY: u64 = 1 << 20;
 const WAITED_PART: u32 = 4;
 const PACE: Duration = Duration::from_secs(1);
 const PACES_AHEAD: u64 = 2;
+const A_PAUSE: Duration = Duration::from_millis(100);
 
 /// XRAY-PATCH 47: a connection's use of the application's memory for what peers
 /// send and it has not read ([`TransportConfig::receive_account`]).
@@ -69,6 +70,8 @@ pub struct UnreadStream {
     pub may_come: u64,
     /// How long its reader has taken nothing.
     pub idle: Duration,
+    /// How long it took nothing the time before, 100 ms or more.
+    pub idle_before: Duration,
     /// How much it took in the last second.
     pub per_second: u64,
 }
@@ -156,6 +159,7 @@ pub(super) struct Earned {
     dry_since: Option<Instant>,
     waited: Duration,
     unread_since: Option<Instant>,
+    idle_before: Duration,
     pace: Pace,
     paced: Option<Paced>,
 }
@@ -212,6 +216,11 @@ impl Earned {
         self.pace.per_second(now)
     }
 
+    /// XRAY-PATCH 66: see [`UnreadStream::idle_before`].
+    pub(super) fn idle_before(&self) -> Duration {
+        self.idle_before
+    }
+
     /// XRAY-PATCH 66: the window that follows the reader.
     pub(super) fn paced(&self) -> Option<u64> {
         self.paced.as_ref().map(|paced| paced.window)
@@ -252,7 +261,11 @@ impl Earned {
         let now = Instant::now();
         let since = *self.since.get_or_insert(now);
         if read > 0 {
-            self.unread_since = Some(now);
+            let since = self.unread_since.replace(now).unwrap_or(now);
+            let idle = now.saturating_duration_since(since);
+            if idle >= A_PAUSE {
+                self.idle_before = idle;
+            }
             self.pace.read(read, now);
             let last = self.last.replace(now).unwrap_or(now);
             if self.has_earned {

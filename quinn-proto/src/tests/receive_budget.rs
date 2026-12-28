@@ -515,9 +515,15 @@ fn what_is_unread_is_told_by_stream_and_the_window_follows_the_reader() {
     let taken = streams.iter().map(|stream| stream.per_second as usize);
     assert!(taken.eq([0, FIRST - 4 * PART]));
 
-    for _ in 0..4 {
+    for part in 1..=4 {
         std::thread::sleep(Duration::from_millis(1050));
-        assert_eq!(read(&mut pair, server, slow, PART), PART);
+        for _ in 0..2 {
+            assert_eq!(read(&mut pair, server, slow, PART / 2), PART / 2);
+        }
+        let mut streams = pair.server_conn_mut(server).unread(Instant::now()).streams;
+        streams.sort_by_key(|stream| stream.idle_before);
+        let before = streams.iter().map(|stream| stream.idle_before.as_secs());
+        assert!(before.eq([0, 1].into_iter().take(if part < 4 { 2 } else { 1 })));
     }
     let window = write(&mut pair, client, slow, FIRST);
     assert!((PART..=2 * PART).contains(&window), "{window}");

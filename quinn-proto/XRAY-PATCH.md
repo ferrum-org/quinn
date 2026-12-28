@@ -1448,7 +1448,8 @@ extension has 50 MB for everything) needs four things:
 - To see that the connection is out of credit: `credit_left`.
 - To count what uploads keep in the same memory: `unacknowledged`.
 - To choose what to stop when that is not enough. `unread` tells what each stream
-  holds, how long its reader has taken nothing and how much it takes a second. A
+  holds, how long its reader has taken nothing, how long it did the time before (a
+  slow app takes its data in parts, seconds apart) and how much it takes a second. A
   reader that waits for data, past a lost packet too, is not listed; what such
   readers of bidirectional streams have read so far is `awaited_after`.
 

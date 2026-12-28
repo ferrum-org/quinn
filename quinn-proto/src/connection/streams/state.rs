@@ -1381,6 +1381,7 @@ impl StreamsState {
                     held,
                     may_come: rs.may_come(),
                     idle: now.saturating_duration_since(since),
+                    idle_before: rs.earned.idle_before(),
                     per_second: rs.earned.per_second(now),
                 });
             }
