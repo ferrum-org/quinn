@@ -1773,7 +1773,7 @@ impl Connection {
         }
     }
 
-    /// XRAY-PATCH 65: the connection's window from now on, the first one at the most. Credit
+    /// XRAY-PATCH 66: the connection's window from now on, the first one at the most. Credit
     /// the peer has past it stays and is not renewed. Returns whether there is more to announce.
     pub fn limit_receive_window(&mut self, limit: u64) -> bool {
         let raised = self.streams.limit_receive_window(limit);
@@ -1783,7 +1783,7 @@ impl Connection {
         raised
     }
 
-    /// XRAY-PATCH 65: takes `bytes` more of stream data, then none until the next call; at first
+    /// XRAY-PATCH 66: takes `bytes` more of stream data, then none until the next call; at first
     /// there is no limit. A packet with stream data past them is not acknowledged, as if it were
     /// lost, so the peer slows down and sends it again. Its other frames count. One such packet
     /// in 50 ms is taken: a peer that hears of none sends ever less often, and what it has to
@@ -1792,12 +1792,12 @@ impl Connection {
         self.streams.may_receive = bytes;
     }
 
-    /// XRAY-PATCH 65: how much more the peer may send on all streams together.
+    /// XRAY-PATCH 66: how much more the peer may send on all streams together.
     pub fn credit_left(&self) -> u64 {
         self.streams.credit_left()
     }
 
-    /// XRAY-PATCH 65: how much the connection holds unread, and the streams whose
+    /// XRAY-PATCH 66: how much the connection holds unread, and the streams whose
     /// readers leave some. With a [`TransportConfig::receive_account`] only.
     pub fn unread(&self, now: Instant) -> (u64, Vec<UnreadStream>) {
         self.streams.unread(now)

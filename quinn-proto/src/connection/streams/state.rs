@@ -1108,7 +1108,7 @@ impl StreamsState {
         expanded
     }
 
-    /// XRAY-PATCH 65: see [`crate::Connection::limit_receive_window`].
+    /// XRAY-PATCH 66: see [`crate::Connection::limit_receive_window`].
     pub(crate) fn limit_receive_window(&mut self, limit: u64) -> bool {
         let window = limit.min(self.first_receive_window);
         let owed = self.receive_window_shrink_debt;
@@ -1269,7 +1269,7 @@ impl StreamsState {
         covered
     }
 
-    /// XRAY-PATCH 65: see [`crate::Connection::allow_receiving`].
+    /// XRAY-PATCH 66: see [`crate::Connection::allow_receiving`].
     pub(crate) fn refuses(&mut self, frame: &frame::Stream, now: Instant) -> bool {
         const TAKES_ONE_IN: Duration = Duration::from_millis(50);
         if self.may_receive > 0 || frame.data.is_empty() {
@@ -1286,12 +1286,12 @@ impl StreamsState {
         true
     }
 
-    /// XRAY-PATCH 65: see [`crate::Connection::credit_left`].
+    /// XRAY-PATCH 66: see [`crate::Connection::credit_left`].
     pub(crate) fn credit_left(&self) -> u64 {
         self.local_max_data.saturating_sub(self.data_recvd)
     }
 
-    /// XRAY-PATCH 65: see [`crate::Connection::unread`].
+    /// XRAY-PATCH 66: see [`crate::Connection::unread`].
     pub(crate) fn unread(&self, now: Instant) -> (u64, Vec<UnreadStream>) {
         let mut bytes = 0;
         let mut streams = Vec::new();

@@ -736,7 +736,7 @@ impl Connection {
         conn.wake();
     }
 
-    /// XRAY-PATCH 65: see [`proto::Connection::limit_receive_window()`]
+    /// XRAY-PATCH 66: see [`proto::Connection::limit_receive_window()`]
     pub fn limit_receive_window(&self, limit: u64) {
         let mut conn = self.0.state.lock("limit_receive_window");
         if conn.inner.limit_receive_window(limit) {
@@ -744,25 +744,25 @@ impl Connection {
         }
     }
 
-    /// XRAY-PATCH 65: see [`proto::Connection::allow_receiving()`]
+    /// XRAY-PATCH 66: see [`proto::Connection::allow_receiving()`]
     pub fn allow_receiving(&self, bytes: u64) {
         let mut conn = self.0.state.lock("allow_receiving");
         conn.inner.allow_receiving(bytes);
     }
 
-    /// XRAY-PATCH 65: see [`proto::Connection::credit_left()`]
+    /// XRAY-PATCH 66: see [`proto::Connection::credit_left()`]
     pub fn credit_left(&self) -> u64 {
         let conn = self.0.state.lock("credit_left");
         conn.inner.credit_left()
     }
 
-    /// XRAY-PATCH 65: see [`proto::Connection::unread()`]
+    /// XRAY-PATCH 66: see [`proto::Connection::unread()`]
     pub fn unread(&self) -> (u64, Vec<UnreadStream>) {
         let conn = self.0.state.lock("unread");
         conn.inner.unread(Instant::now())
     }
 
-    /// XRAY-PATCH 65: [`RecvStream::stop`] for one who does not have the stream; its
+    /// XRAY-PATCH 66: [`RecvStream::stop`] for one who does not have the stream; its
     /// reader is told it is closed.
     pub fn stop_unread(&self, stream: StreamId, error_code: VarInt) {
         let mut conn = self.0.state.lock("stop_unread");
@@ -772,7 +772,7 @@ impl Connection {
         }
     }
 
-    /// XRAY-PATCH 65: how many more bidirectional streams the peer lets us open.
+    /// XRAY-PATCH 66: how many more bidirectional streams the peer lets us open.
     pub fn bi_streams_left(&self) -> u64 {
         let mut conn = self.0.state.lock("bi_streams_left");
         conn.inner.streams().left(Dir::Bi)

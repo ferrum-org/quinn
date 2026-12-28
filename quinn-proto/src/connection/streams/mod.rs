@@ -91,7 +91,7 @@ impl<'a> Streams<'a> {
         self.state
     }
 
-    /// XRAY-PATCH 65: how many more streams the peer lets us open.
+    /// XRAY-PATCH 66: how many more streams the peer lets us open.
     pub fn left(&self, dir: Dir) -> u64 {
         self.state.max[dir as usize].saturating_sub(self.state.next[dir as usize])
     }
