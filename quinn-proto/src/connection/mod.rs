@@ -1506,6 +1506,7 @@ impl Connection {
                 Timer::Pacing => trace!("pacing timer expired"),
                 Timer::MtuProbe => trace!("MTU probe due"),
                 Timer::PathWatch => self.on_path_watch_timeout(now),
+                Timer::Unread => self.stop_unread(now),
                 Timer::PushNewCid => {
                     // Update `retire_prior_to` field in NEW_CONNECTION_ID frame
                     let num_new_cid = self.local_cid_state.on_cid_timeout().into();
@@ -1765,12 +1766,46 @@ impl Connection {
                 self.config.max_receive_window.into(),
             );
         }
-        let raised = self.streams.set_receive_window(receive_window);
-        // XRAY-PATCH 47: and takes what the account has by now for unread data.
-        let waiting = self.streams.cover_waiting();
-        if raised || self.streams.add_read_credits(waiting).should_transmit() {
+        if self.streams.set_receive_window(receive_window) {
             self.spaces[SpaceId::Data].pending.max_data = true;
         }
+        self.cover_waiting();
+    }
+
+    /// XRAY-PATCH 47: takes what the account has by now for unread data.
+    fn cover_waiting(&mut self) {
+        let waiting = self.streams.cover_waiting();
+        if self.streams.add_read_credits(waiting).should_transmit() {
+            self.spaces[SpaceId::Data].pending.max_data = true;
+        }
+    }
+
+    /// XRAY-PATCH 67: sees to it that unread streams do not keep the credit of the others.
+    fn watch_unread(&mut self, now: Instant) {
+        if let Some(after) = self.config.stop_unread_after {
+            if self.streams.is_short_of_credit() && self.timers.get(Timer::Unread).is_none() {
+                let next = match self.streams.longest_unread(now, after) {
+                    Ok(_) => now,
+                    Err(next) => next.unwrap_or(now + after),
+                };
+                self.timers.set(Timer::Unread, next);
+            }
+        }
+    }
+
+    fn stop_unread(&mut self, now: Instant) {
+        let Some(after) = self.config.stop_unread_after else {
+            return;
+        };
+        while self.streams.is_short_of_credit() {
+            let Ok(id) = self.streams.longest_unread(now, after) else {
+                break;
+            };
+            debug!(%id, "stopping a stream nobody reads: the others have no credit left");
+            let _ = self.recv_stream(id).stop(0u32.into());
+            self.cover_waiting();
+        }
+        self.watch_unread(now);
     }
 
     fn on_ack_received(
@@ -3413,6 +3448,7 @@ impl Connection {
                     if self.streams.received(frame, payload_len)?.should_transmit() {
                         self.spaces[SpaceId::Data].pending.max_data = true;
                     }
+                    self.watch_unread(now);
                     if let Some(id) = self.streams.widened.take() {
                         self.spaces[SpaceId::Data]
                             .pending
@@ -4435,7 +4471,12 @@ impl Connection {
     pub(crate) fn is_idle(&self) -> bool {
         Timer::VALUES
             .iter()
-            .filter(|&&t| !matches!(t, Timer::KeepAlive | Timer::PushNewCid | Timer::KeyDiscard))
+            .filter(|&&t| {
+                !matches!(
+                    t,
+                    Timer::KeepAlive | Timer::PushNewCid | Timer::KeyDiscard | Timer::Unread
+                )
+            })
             .filter_map(|&t| Some((t, self.timers.get(t)?)))
             .min_by_key(|&(_, time)| time)
             .is_none_or(|(timer, _)| timer == Timer::Idle)

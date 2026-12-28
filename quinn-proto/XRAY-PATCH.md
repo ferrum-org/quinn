@@ -1425,10 +1425,29 @@ fair share, and one in ten to a common queue.
 `send` and `send_datagram_wait` queue with the others and work as before. Tests:
 `connection::datagrams::tests`.
 
+## 67. Unread streams do not keep the last of the connection's credit
+
+`TransportConfig::stop_unread_after` (off by default; ferrum's Hysteria sets it),
+`connection/mod.rs` (`watch_unread`, `stop_unread`, `Timer::Unread`),
+`connection/streams/state.rs` (`is_short_of_credit`, `longest_unread`). What a
+browser's transport parameters promise a stream (Chrome: 6 MiB) cannot be taken
+back, and three streams nobody reads fill the 15 MiB of the connection: no other
+stream gets a byte until one of them is read. An account (§47) gives that credit
+back, but only while its budget has room, and an iOS extension has none to lend.
+
+Once the peer has less than an eighth of the connection's window left, a stream
+whose reader has left what there is for the given time is stopped (code 0), the
+one with the most unread bytes times the time first, one at a time until there
+is more. Its reader gets `ClosedStream`. While there is credit nothing is stopped,
+however long it stands. A reader that waits, past a lost packet too, leaves nothing.
+The timer runs only while credit is short.
+
+Test: `tests::receive_budget::streams_nobody_reads_are_stopped_one_at_a_time_and_only_for_want_of_credit`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (466 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (467 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

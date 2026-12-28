@@ -443,3 +443,49 @@ fn a_stream_opened_beside_one_that_grew_past_a_lost_packet_inherits_its_window()
     let beside = open(&mut pair);
     assert_eq!(write(&mut pair, client, beside, 4 << 20), 6 * FIRST);
 }
+
+#[test]
+fn streams_nobody_reads_are_stopped_one_at_a_time_and_only_for_want_of_credit() {
+    let _guard = subscribe();
+    const AFTER: Duration = Duration::from_secs(5);
+    const FULL: usize = 1 << 20;
+    let mut transport = TransportConfig::default();
+    transport
+        .stream_receive_window((FULL as u32).into())
+        .receive_window((2 * FULL as u32).into())
+        .stop_unread_after(Some(AFTER));
+    let server = ServerConfig {
+        transport: Arc::new(transport),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let (client, server) = pair.connect();
+    let open = |pair: &mut Pair| pair.client_streams(client).open(Dir::Uni).unwrap();
+    let is_stopped = |pair: &mut Pair, s| pair.client_send(client, s).stopped() != Ok(None);
+
+    let first = open(&mut pair);
+    assert_eq!(write(&mut pair, client, first, 2 * FULL), FULL);
+    pair.time += 4 * AFTER;
+    pair.drive();
+    assert!(!is_stopped(&mut pair, first), "there was credit left");
+
+    let second = open(&mut pair);
+    assert_eq!(write(&mut pair, client, second, 2 * FULL), FULL);
+    pair.drive();
+    assert!(is_stopped(&mut pair, first));
+
+    let third = open(&mut pair);
+    assert_eq!(write(&mut pair, client, third, 2 * FULL), FULL);
+    let live = open(&mut pair);
+    assert_eq!(write(&mut pair, client, live, FULL), 0);
+    pair.time += AFTER - Duration::from_secs(1);
+    pair.drive();
+    assert!(!is_stopped(&mut pair, second), "it was full for 4 s only");
+    pair.time += Duration::from_secs(1);
+    pair.drive();
+    assert!(is_stopped(&mut pair, second));
+    assert!(!is_stopped(&mut pair, third));
+    assert_eq!(write(&mut pair, client, live, FULL / 2), FULL / 2);
+    assert_eq!(read(&mut pair, server, live, usize::MAX), FULL / 2);
+    assert_eq!(read(&mut pair, server, third, usize::MAX), FULL);
+}

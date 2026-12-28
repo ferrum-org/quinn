@@ -373,6 +373,9 @@ impl StreamsState {
         self.data_recvd = self.data_recvd.saturating_add(new_bytes);
 
         if !rs.stopped {
+            if is_next && rs.unread_since.is_none() {
+                rs.unread_since = self.received_at;
+            }
             let covered = self.lender.as_ref().map(|lender| {
                 if is_next {
                     rs.earned.arrived(self.received_at);
@@ -1240,6 +1243,31 @@ impl StreamsState {
             self.awaiting_room.pop();
         }
         covered
+    }
+
+    /// XRAY-PATCH 67: whether unread data leaves the peer little to send any other.
+    pub(crate) fn is_short_of_credit(&self) -> bool {
+        self.local_max_data.saturating_sub(self.data_recvd) < self.receive_window / 8
+    }
+
+    /// XRAY-PATCH 67: the stream that has held the most for the longest, of those not
+    /// read for `after`; else when the first of them will be one.
+    pub(crate) fn longest_unread(
+        &self,
+        now: Instant,
+        after: Duration,
+    ) -> Result<StreamId, Option<Instant>> {
+        let unread = || {
+            self.recv.iter().filter_map(|(&id, rs)| {
+                let rs = rs.as_ref()?.as_open_recv()?;
+                Some((id, rs.held(), rs.unread_since?)).filter(|&(_, held, _)| held > 0)
+            })
+        };
+        unread()
+            .filter(|&(_, _, since)| since + after <= now)
+            .max_by_key(|&(_, held, since)| u128::from(held) * (now - since).as_millis())
+            .map(|(id, ..)| id)
+            .ok_or_else(|| unread().map(|(_, _, since)| since + after).min())
     }
 
     /// XRAY-PATCH: auto-tunes `rs`'s window. quic-go's `EnsureMinimumWindowSize`

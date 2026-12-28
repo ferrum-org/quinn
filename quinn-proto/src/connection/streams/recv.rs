@@ -26,6 +26,8 @@ pub(super) struct Recv {
     loan: Loan,
     pub(super) earned: Earned,
     pub(super) awaits_room: bool,
+    /// XRAY-PATCH 67: since when the reader has left what there is, `None` while it waits.
+    pub(super) unread_since: Option<Instant>,
 }
 
 impl Recv {
@@ -41,6 +43,7 @@ impl Recv {
             loan: Loan::default(),
             earned: Earned::default(),
             awaits_room: false,
+            unread_since: None,
         })
     }
 
@@ -56,6 +59,7 @@ impl Recv {
         self.loan = Loan::default();
         self.earned = Earned::default();
         self.awaits_room = false;
+        self.unread_since = None;
     }
 
     /// Process a STREAM frame
@@ -242,7 +246,7 @@ impl Recv {
             .max(self.sent_max_stream_data)
     }
 
-    fn held(&self) -> u64 {
+    pub(super) fn held(&self) -> u64 {
         match self.is_receiving() && !self.stopped {
             true => self.end - self.assembler.bytes_read(),
             false => 0,
@@ -458,6 +462,7 @@ impl<'a> Chunks<'a> {
                     Ok(None)
                 } else {
                     rs.earned.ran_dry();
+                    rs.unread_since = None;
                     // We don't need a distinct `ChunksState` variant for a blocked stream because
                     // retrying a read harmlessly re-traces our steps back to returning
                     // `Err(Blocked)` again. The buffers can't refill and the stream's own state
@@ -513,6 +518,9 @@ impl<'a> Chunks<'a> {
             should_transmit |= announce | raised;
             rs.settle();
             covered = rs.covered();
+            if self.read > 0 && rs.unread_since.is_some() {
+                rs.unread_since = Some(Instant::now());
+            }
             // Return the stream to storage for future use
             self.streams
                 .recv
