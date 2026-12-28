@@ -1067,7 +1067,9 @@ up for it by sending the flight again once the client repeats its ClientHello
 (`ngx_quic_handle_crypto_frame`, "speeding up handshake completion"), what was
 sent before leaving the congestion window. The server does the same, and, unlike
 nginx, also when the client's probe is a PING: a client whose ClientHello was
-acknowledged has nothing else to send.
+acknowledged has nothing else to send. The flight that left the window takes its
+probe timer along: fired before the flight was sent again, the timer counted a
+probe with nothing in flight and failed a `debug_assert` in `pto_time_and_space`.
 
 Handshakes of 1500 connections, 50 ms round trip, both ways losing, before and
 after: 5% p95 381 and 300 ms; 15% p95 700 and 668 ms, none failed; 30% mean 661
@@ -1432,7 +1434,7 @@ fair share, and one in ten to a common queue.
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (467 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (468 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

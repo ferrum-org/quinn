@@ -344,7 +344,7 @@ pub(super) struct TestEndpoint {
     pub(super) moved: bool,
     accepted: Option<Result<ConnectionHandle, ConnectionError>>,
     pub(super) connections: HashMap<ConnectionHandle, Connection>,
-    conn_events: HashMap<ConnectionHandle, VecDeque<(bool, ConnectionEvent)>>,
+    pub(super) conn_events: HashMap<ConnectionHandle, VecDeque<(bool, ConnectionEvent)>>,
     pub(super) captured_packets: Vec<Vec<u8>>,
     pub(super) capture_inbound_packets: bool,
     pub(super) handle_incoming: Box<dyn FnMut(&Incoming) -> IncomingConnectionBehavior>,
