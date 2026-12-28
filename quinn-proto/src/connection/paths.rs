@@ -211,19 +211,20 @@ impl PathData {
     /// overtook others.
     pub(super) fn tell_in_order(
         &mut self,
-        number: u64,
+        ack_number: u64,
         ack: &frame::Ack,
         told: &mut Vec<(u64, u64)>,
     ) -> Option<(u64, Option<Instant>)> {
-        let everything = (number > self.last_early_ack).then_some(0..=u64::MAX);
+        let everything = (ack_number > self.last_early_ack).then_some(0..=u64::MAX);
         let mut oldest = None;
         for range in everything.into_iter().chain(ack.iter()) {
             while let Some((&number, &packet)) = self.told_early.range(range.clone()).next() {
                 self.told_early.remove(&number);
                 told.push((number, packet.size));
+                let measures = ack_number < packet.told_by;
                 oldest = oldest
                     .into_iter()
-                    .chain([(number, packet.sent_in_order)])
+                    .chain(measures.then_some((number, packet.sent_in_order)))
                     .min();
             }
         }
@@ -404,6 +405,7 @@ pub(super) const MAX_TOLD_EARLY: usize = 2048;
 pub(super) struct ToldEarly {
     /// When it was sent, unless it overtook others itself
     pub(super) sent_in_order: Option<Instant>,
+    pub(super) told_by: u64,
     pub(super) size: u64,
 }
 

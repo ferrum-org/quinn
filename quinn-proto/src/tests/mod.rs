@@ -2611,6 +2611,28 @@ fn a_client_that_misses_the_server_flight_gets_it_again_on_its_first_probe() {
 }
 
 #[test]
+fn a_flight_about_to_be_repeated_is_not_probed_for() {
+    let _guard = subscribe();
+    let mut pair = Pair::new(Default::default(), nginx_server_config());
+    pair.begin_connect(client_config());
+    pair.drive_client();
+    pair.drive_server();
+    pair.client.inbound.clear();
+    pair.time = pair.client.next_wakeup().unwrap();
+    pair.drive_client();
+    let (server, now) = (pair.client.addr, pair.time);
+    pair.server.drive_incoming(now, server);
+    let (ch, conn) = pair.server.connections.iter_mut().next().unwrap();
+    for (_, event) in pair.server.conn_events.remove(ch).unwrap() {
+        conn.handle_event(event);
+    }
+    assert_eq!(conn.stats().path.sent_packets, 2);
+    let late = now + Duration::from_secs(2);
+    conn.handle_timeout(late);
+    assert!(conn.poll_transmit(late, 1, &mut Vec::new()).is_some());
+}
+
+#[test]
 fn handshake_idle_timeout_gives_way_to_the_idle_timeout_once_connected() {
     let _guard = subscribe();
     let mut pair = Pair::default();
@@ -6889,6 +6911,32 @@ fn a_loss_is_declared_early_on_a_path_that_reorders_a_little() {
     send_unevenly(&mut pair, client, 60, late);
     let ms = declares_a_loss_after_ms(&mut pair, client);
     assert!((108..=112).contains(&ms), "{ms}");
+}
+
+#[test]
+fn a_pause_after_an_ack_that_overtook_others_is_no_round_trip() {
+    let _guard = subscribe();
+    let (mut pair, client) = connect_over_50_ms();
+    send_unevenly(&mut pair, client, 60, |n| if n == 20 { 8 } else { 0 });
+    let (client_ch, c) = client;
+    for is_lost in [true, false] {
+        for _ in 0..2 {
+            pair.client_send(client_ch, c).write(&[0; 100]).unwrap();
+            pair.drive_client();
+        }
+        pair.time += pair.latency;
+        let mut answers = pair.hold_answers();
+        assert!(!answers.is_empty());
+        if !is_lost {
+            pair.client.inbound.extend(answers.drain(..));
+        }
+        pair.time += pair.latency;
+        pair.drive_client();
+    }
+    pair.time += Duration::from_secs(1);
+    send_unevenly(&mut pair, client, 2, |_| 0);
+    let rtt = pair.client_conn_mut(client_ch).rtt();
+    assert!(rtt < Duration::from_millis(110), "{rtt:?}");
 }
 
 #[test]

@@ -1067,7 +1067,9 @@ up for it by sending the flight again once the client repeats its ClientHello
 (`ngx_quic_handle_crypto_frame`, "speeding up handshake completion"), what was
 sent before leaving the congestion window. The server does the same, and, unlike
 nginx, also when the client's probe is a PING: a client whose ClientHello was
-acknowledged has nothing else to send.
+acknowledged has nothing else to send. The flight that left the window takes its
+probe timer along: fired before the flight was sent again, the timer counted a
+probe with nothing in flight and failed a `debug_assert` in `pto_time_and_space`.
 
 Handshakes of 1500 connections, 50 ms round trip, both ways losing, before and
 after: 5% p95 381 and 300 ms; 15% p95 700 and 668 ms, none failed; 30% mean 661
@@ -1138,7 +1140,10 @@ line of 200, its window grew by 0.5 MB, and the line lost 8.7% where 1% is lost
 without reordering. Such packets leave the bytes in flight at once, but the
 controller hears of them when the ACKs in order tell of them too (`told_early`).
 An ACK in order sent after the last early one tells of all of them, whatever it
-still lists. There may be no ACK in order at all: a peer that skips a packet
+still lists. Such an ACK measures nothing on them: the peer had told of them before,
+and the pause since then passed for a round trip (1 s instead of 60 ms after a
+lost ACK, and a client left a dead path after 3.7 s instead of 0.8 s). Only an
+ACK sent before the early one, and overtaken by it, still measures them. There may be no ACK in order at all: a peer that skips a packet
 number per packet makes every ACK look early, and the server kept a record of
 every packet it ever sent. So once 2048 packets wait (`MAX_TOLD_EARLY`), the next ACK counts as one in order
 and the controller hears of them. Such a peer costs a Hysteria server up to 1.5 MB
@@ -1157,7 +1162,8 @@ Tests: `tests::a_packet_that_overtakes_others_measures_no_round_trip`,
 `tests::acks_that_overtook_others_measure_no_round_trip`,
 `tests::an_ack_delay_is_not_taken_off_a_packet_older_than_the_largest`,
 `tests::a_controller_hears_of_packets_whatever_numbers_the_peer_skips`,
-`tests::a_controller_hears_of_packets_as_the_acks_in_order_tell_of_them`.
+`tests::a_controller_hears_of_packets_as_the_acks_in_order_tell_of_them`,
+`tests::a_pause_after_an_ack_that_overtook_others_is_no_round_trip`.
 
 ## 54. A packet is taken however many overtook it
 
@@ -1466,7 +1472,7 @@ Tests: `connection::assembler::test::slices_and_copies_of_one_stream_mix`,
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (469 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (470 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),
