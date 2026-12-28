@@ -100,6 +100,9 @@ pub(super) struct Earned {
     read: u64,
     since: Option<Instant>,
     unread: Option<Unread>,
+    has_earned: bool,
+    last: Option<Instant>,
+    pause: Duration,
     is_dry: bool,
     dry_since: Option<Instant>,
     waited: Duration,
@@ -120,6 +123,7 @@ impl Earned {
     pub(super) fn inherit(&mut self, window: u64, most: u64) -> u64 {
         let growth = window.min(FREELY).saturating_sub(self.window).min(most);
         self.window += growth;
+        self.has_earned |= growth > 0;
         growth
     }
 
@@ -167,16 +171,27 @@ impl Earned {
     /// Counts `read` bytes of a stream that had `window`, and `first` at the start.
     pub(super) fn read(&mut self, read: u64, first: u64, window: u64, rtt: Duration) {
         let now = Instant::now();
-        let took = now.saturating_duration_since(*self.since.get_or_insert(now));
+        let since = *self.since.get_or_insert(now);
+        if read > 0 {
+            let last = self.last.replace(now).unwrap_or(now);
+            if self.has_earned {
+                self.pause = self.pause.max(now.saturating_duration_since(last));
+            }
+        }
+        let took = now.saturating_duration_since(since);
         self.first = first;
         self.window = self.window.max(first);
         self.read += read;
-        if took >= READ_WITHIN.max(rtt * READ_WITHIN_RTTS) {
+        let within = READ_WITHIN.max(rtt * READ_WITHIN_RTTS);
+        if took.saturating_sub(self.pause) >= within {
             self.window = self.window.min(window / 2).max(first);
         } else if self.read < window {
             return;
-        } else if window < FREELY || self.waited * WAITED_PART >= took {
-            self.window = self.window.max(window.saturating_mul(2));
+        } else if took < within {
+            self.has_earned = true;
+            if window < FREELY || self.waited * WAITED_PART >= took {
+                self.window = self.window.max(window.saturating_mul(2));
+            }
         }
         self.restart(now);
     }
@@ -184,6 +199,7 @@ impl Earned {
     fn restart(&mut self, now: Instant) {
         self.since = Some(now);
         self.read = 0;
+        self.pause = Duration::ZERO;
         self.waited = Duration::ZERO;
     }
 }
@@ -336,5 +352,49 @@ impl Loan {
 impl Drop for Loan {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LONG: Duration = Duration::from_secs(10);
+    const SMALL: u64 = 64 << 10;
+
+    fn long_in_use(window: u64) -> Earned {
+        Earned {
+            window,
+            since: Some(Instant::now() - LONG),
+            pause: LONG,
+            waited: LONG,
+            ..Earned::default()
+        }
+    }
+
+    #[test]
+    fn a_window_is_judged_by_its_own_time_bytes_and_pauses() {
+        let read_whole = |window| {
+            let mut earned = long_in_use(window);
+            earned.read(window, 0, window, Duration::ZERO);
+            assert_eq!(earned.window(), window);
+            earned
+        };
+        let mut earned = read_whole(SMALL);
+        earned.read(SMALL / 2, 0, SMALL, Duration::ZERO);
+        assert_eq!(earned.window(), SMALL);
+        earned.since = Some(Instant::now() - 2 * READ_WITHIN);
+        earned.read(1, 0, SMALL, Duration::ZERO);
+        assert_eq!(earned.window(), SMALL / 2);
+
+        let mut earned = read_whole(FREELY);
+        earned.read(FREELY, 0, FREELY, Duration::ZERO);
+        assert_eq!(earned.window(), FREELY);
+
+        let mut earned = long_in_use(SMALL);
+        earned.pause = Duration::ZERO;
+        earned.grow_past_gap(SMALL);
+        earned.read(1, 0, FREELY, Duration::ZERO);
+        assert_eq!(earned.window(), FREELY);
     }
 }
