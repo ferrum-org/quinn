@@ -6892,6 +6892,32 @@ fn a_loss_is_declared_early_on_a_path_that_reorders_a_little() {
 }
 
 #[test]
+fn a_pause_after_an_ack_that_overtook_others_is_no_round_trip() {
+    let _guard = subscribe();
+    let (mut pair, client) = connect_over_50_ms();
+    send_unevenly(&mut pair, client, 60, |n| if n == 20 { 8 } else { 0 });
+    let (client_ch, c) = client;
+    for is_lost in [true, false] {
+        for _ in 0..2 {
+            pair.client_send(client_ch, c).write(&[0; 100]).unwrap();
+            pair.drive_client();
+        }
+        pair.time += pair.latency;
+        let mut answers = pair.hold_answers();
+        assert!(!answers.is_empty());
+        if !is_lost {
+            pair.client.inbound.extend(answers.drain(..));
+        }
+        pair.time += pair.latency;
+        pair.drive_client();
+    }
+    pair.time += Duration::from_secs(1);
+    send_unevenly(&mut pair, client, 2, |_| 0);
+    let rtt = pair.client_conn_mut(client_ch).rtt();
+    assert!(rtt < Duration::from_millis(110), "{rtt:?}");
+}
+
+#[test]
 fn a_loss_waits_three_round_trips_at_most_after_a_very_late_packet() {
     let _guard = subscribe();
     let (mut pair, client) = connect_over_50_ms();

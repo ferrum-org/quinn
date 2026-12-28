@@ -1864,6 +1864,7 @@ impl Connection {
                             let overtook = self.spaces[space].overtook(packet);
                             let told = ToldEarly {
                                 sent_in_order: (!overtook).then_some(info.time_sent),
+                                told_by: number,
                                 size,
                             };
                             self.path.last_early_ack = number;
