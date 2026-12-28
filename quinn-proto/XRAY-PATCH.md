@@ -1456,7 +1456,9 @@ made room, so one that takes 12 KB/s may leave the stream alone for longer than
 the given time. The counter says how much that reader has taken. It is looked at
 50 ms after the stream was last read (a frame has to come for it) and again when the
 stream is about to be stopped (`Recv::look_at_reader`, `Recv::ask_reader`): if it
-moved, or was not looked at before, the stream gets the given time anew. A slow
+moved, or was not looked at before, the stream gets the given time anew, and three
+times as long from then on if it moved: a TCP window over loopback opens by 64 KiB, so
+such a reader may be seen to take something every 5 s only. A slow
 reader may so hold its window of a connection without an account for as long as
 it reads, as it does without this patch.
 

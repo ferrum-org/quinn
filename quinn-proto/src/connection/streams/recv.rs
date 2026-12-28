@@ -31,9 +31,11 @@ pub(super) struct Recv {
     /// XRAY-PATCH 67: it has the stream window without earning it.
     pub(super) has_whole_window: bool,
     pub(super) taker: Option<Taker>,
+    is_slow: bool,
 }
 
 const SETTLED_AFTER: Duration = Duration::from_millis(50);
+const PATIENCE_WITH_SLOW: u32 = 3;
 
 pub(super) struct Taker {
     taken: Box<dyn Fn() -> u64 + Send + Sync>,
@@ -74,6 +76,7 @@ impl Recv {
             unread_since: None,
             has_whole_window: false,
             taker: None,
+            is_slow: false,
         })
     }
 
@@ -92,6 +95,7 @@ impl Recv {
         self.unread_since = None;
         self.has_whole_window = false;
         self.taker = None;
+        self.is_slow = false;
     }
 
     /// Process a STREAM frame
@@ -304,11 +308,21 @@ impl Recv {
     }
 
     pub(super) fn ask_reader(&mut self, now: Instant, after: Duration) {
-        let is_due = self.unread_since.is_some_and(|since| since + after <= now);
+        let patience = self.patience(after);
+        let is_due = (self.unread_since).is_some_and(|since| since + patience <= now);
         if let Some(taker) = self.taker.as_mut().filter(|_| is_due) {
-            if taker.look(now) != Some(false) {
+            let has_taken = taker.look(now);
+            if has_taken != Some(false) {
+                self.is_slow |= has_taken.is_some();
                 self.unread_since = Some(now);
             }
+        }
+    }
+
+    pub(super) fn patience(&self, after: Duration) -> Duration {
+        match self.is_slow {
+            true => after * PATIENCE_WITH_SLOW,
+            false => after,
         }
     }
 

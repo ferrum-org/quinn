@@ -1332,14 +1332,15 @@ impl StreamsState {
         let unread = || {
             self.recv.iter().filter_map(|(&id, rs)| {
                 let rs = rs.as_ref()?.as_open_recv()?;
-                Some((id, rs.held(), rs.unread_since?)).filter(|&(_, held, _)| held > 0)
+                let since = rs.unread_since.filter(|_| rs.held() > 0)?;
+                Some((id, rs.held(), since, since + rs.patience(after)))
             })
         };
         unread()
-            .filter(|&(_, _, since)| since + after <= now)
-            .max_by_key(|&(_, held, since)| u128::from(held) * (now - since).as_millis())
+            .filter(|&(.., until)| until <= now)
+            .max_by_key(|&(_, held, since, _)| u128::from(held) * (now - since).as_millis())
             .map(|(id, ..)| id)
-            .ok_or_else(|| unread().map(|(_, _, since)| since + after).min())
+            .ok_or_else(|| unread().map(|(.., until)| until).min())
     }
 
     /// XRAY-PATCH: auto-tunes `rs`'s window. quic-go's `EnsureMinimumWindowSize`

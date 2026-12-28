@@ -537,6 +537,8 @@ fn a_reader_that_takes_seldom_is_not_given_up_for_one_that_takes_nothing() {
     let other = open(&mut pair, 2);
     write(&mut pair, client, other, FULL / 2);
     wait(&mut pair, 11, 2);
+    assert!(!is_stopped(&mut pair, slow));
+    wait(&mut pair, 15, 2);
     assert!(is_stopped(&mut pair, slow));
     assert!(!is_stopped(&mut pair, other));
 }
