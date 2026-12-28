@@ -161,6 +161,8 @@ pub struct StreamsState {
     tuning: WindowTuning,
     /// XRAY-PATCH 47
     pub(super) lender: Option<Lender>,
+    /// XRAY-PATCH 67: [`TransportConfig::whole_windows`](crate::TransportConfig::whole_windows).
+    pub(crate) whole_windows: usize,
     /// The window the last stream read to its end had earned.
     earned_window: u64,
     /// How far past their own the windows of the next streams may be: what the
@@ -238,6 +240,7 @@ impl StreamsState {
             raised_credit_after: 0,
             tuning: WindowTuning::default(),
             lender: None,
+            whole_windows: 0,
             earned_window: 0,
             legacy: 0,
             awaiting_room: Vec::new(),
@@ -1200,8 +1203,17 @@ impl StreamsState {
     /// connection's window.
     pub(super) fn lend_window(&mut self, rs: &mut Recv, id: StreamId, read: u64) -> (bool, bool) {
         let first = self.initial_recv_max_data(id);
+        let may_grow =
+            rs.can_send_flow_control() && rs.assembler.bytes_read() >= self.raised_credit_after;
+        if may_grow && first < self.stream_receive_window && rs.is_at_first_window(first) {
+            rs.has_whole_window = self.has_whole_window_left();
+        }
+        let first = match rs.has_whole_window {
+            true => self.stream_receive_window,
+            false => first,
+        };
         rs.earn(read, first, self.rtt);
-        if !rs.can_send_flow_control() || rs.assembler.bytes_read() < self.raised_credit_after {
+        if !may_grow {
             return (false, false);
         }
         self.legacy -= rs.inherit_window(first, self.earned_window, self.legacy);
@@ -1214,6 +1226,14 @@ impl StreamsState {
             announce,
             announce && self.fit_stream_window(rs.window(most)),
         )
+    }
+
+    fn has_whole_window_left(&self) -> bool {
+        let is_whole = |rs: &&StreamRecv| {
+            (rs.as_open_recv()).is_some_and(|rs| rs.has_whole_window && rs.can_send_flow_control())
+        };
+        let given = || self.recv.values().flatten().filter(is_whole).count();
+        self.whole_windows > 0 && given() < self.whole_windows
     }
 
     /// XRAY-PATCH 47: the next stream goes on with the window `rs` had earned.

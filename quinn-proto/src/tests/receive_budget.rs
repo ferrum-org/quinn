@@ -489,3 +489,46 @@ fn streams_nobody_reads_are_stopped_one_at_a_time_and_only_for_want_of_credit() 
     assert_eq!(read(&mut pair, server, live, usize::MAX), FULL / 2);
     assert_eq!(read(&mut pair, server, third, usize::MAX), FULL);
 }
+
+#[test]
+fn a_few_streams_get_the_whole_window_at_once_and_the_rest_earn_it() {
+    let _guard = subscribe();
+    const WHOLE: usize = 2 << 20;
+    let pool = Pool::new(64 << 20);
+    let mut transport = TransportConfig::default();
+    transport
+        .stream_receive_window((FIRST as u32).into())
+        .raised_stream_receive_window(Some((WHOLE as u32).into()))
+        .receive_window((32u32 << 20).into())
+        .receive_account(Some(Arc::new(pool.clone())))
+        .whole_windows(2);
+    let server = ServerConfig {
+        transport: Arc::new(transport),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let (client, server) = pair.connect();
+    (pair.server_conn_mut(server)).set_receive_window((32u32 << 20).into());
+    let begin = |pair: &mut Pair| {
+        let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+        assert_eq!(write(pair, client, s, 32 << 20), FIRST);
+        assert_eq!(read(pair, server, s, FIRST), FIRST);
+        (s, write(pair, client, s, 32 << 20))
+    };
+
+    let (first, window) = begin(&mut pair);
+    assert_eq!(window, WHOLE);
+    let (_, window) = begin(&mut pair);
+    assert_eq!(window, WHOLE);
+    let held = (pool.size - pool.free()) as usize;
+    assert_eq!(held, 2 * (WHOLE - FIRST));
+    let (_, window) = begin(&mut pair);
+    assert_eq!(window, 2 * FIRST);
+
+    assert_eq!(read(&mut pair, server, first, usize::MAX), WHOLE);
+    pair.client_send(client, first).finish().unwrap();
+    pair.drive();
+    read(&mut pair, server, first, usize::MAX);
+    let (_, window) = begin(&mut pair);
+    assert_eq!(window, WHOLE);
+}

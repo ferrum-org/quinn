@@ -926,7 +926,7 @@ acked past them releases them without going through the range set.
 ## 47. Receive windows out of a shared budget
 
 `connection/streams/budget.rs`, `TransportConfig::receive_account` (off by
-default; Hysteria and MASQUE leave it off). The budget itself belongs to the
+default; MASQUE leaves it off). The budget itself belongs to the
 application, which gives each connection's config its own `ReceiveAccount`, so ferrum's
 HTTP/3 connections take from the one its HTTP/2 connections do.
 
@@ -1442,12 +1442,21 @@ is more. Its reader gets `ClosedStream`. While there is credit nothing is stoppe
 however long it stands. A reader that waits, past a lost packet too, leaves nothing.
 The timer runs only while credit is short.
 
-Test: `tests::receive_budget::streams_nobody_reads_are_stopped_one_at_a_time_and_only_for_want_of_credit`.
+`TransportConfig::whole_windows` (0 by default; ferrum's Hysteria server has 8):
+with an account a stream earns its window by doubling (§47), and an upload that
+starts at 64 KiB falls behind BBR's start: 16 MB at 150 ms took 1010 ms, not 750.
+So that many streams of the peer at a time get the raised stream window once 32 KiB
+of them were read (§33), as without an account, and take from the account only what
+they hold unread. The rest earn theirs, so 64 uploads that stop after the first
+bytes hold eight windows, not 64.
+
+Tests: `tests::receive_budget::streams_nobody_reads_are_stopped_one_at_a_time_and_only_for_want_of_credit`,
+`tests::receive_budget::a_few_streams_get_the_whole_window_at_once_and_the_rest_earn_it`.
 
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (467 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (468 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

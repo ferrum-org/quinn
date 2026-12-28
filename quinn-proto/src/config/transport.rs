@@ -36,6 +36,7 @@ pub struct TransportConfig {
     pub(crate) raised_stream_receive_window: Option<VarInt>,
     pub(crate) receive_account: Option<Arc<dyn ReceiveAccount>>,
     pub(crate) stop_unread_after: Option<Duration>,
+    pub(crate) whole_windows: usize,
     pub(crate) send_window: u64,
     pub(crate) send_fairness: bool,
     pub(crate) stream_packet_boundary: Option<u64>,
@@ -185,6 +186,14 @@ impl TransportConfig {
     /// stopped, one at a time until there is more. `None`: never.
     pub fn stop_unread_after(&mut self, value: Option<Duration>) -> &mut Self {
         self.stop_unread_after = value;
+        self
+    }
+
+    /// XRAY-PATCH 67: with a [`Self::receive_account`], how many streams of the peer
+    /// at a time get the raised stream window as soon as they are read from, not
+    /// only as they earn it (0 by default).
+    pub fn whole_windows(&mut self, value: usize) -> &mut Self {
+        self.whole_windows = value;
         self
     }
 
@@ -516,6 +525,7 @@ impl Default for TransportConfig {
             raised_stream_receive_window: None,
             receive_account: None,
             stop_unread_after: None,
+            whole_windows: 0,
             send_window: (8 * STREAM_RWND).into(),
             send_fairness: true,
             stream_packet_boundary: None,
@@ -568,6 +578,7 @@ impl fmt::Debug for TransportConfig {
             raised_stream_receive_window,
             receive_account,
             stop_unread_after,
+            whole_windows,
             send_window,
             send_fairness,
             stream_packet_boundary,
@@ -610,6 +621,7 @@ impl fmt::Debug for TransportConfig {
             .field("raised_stream_receive_window", raised_stream_receive_window)
             .field("receive_account", receive_account)
             .field("stop_unread_after", stop_unread_after)
+            .field("whole_windows", whole_windows)
             .field("send_window", send_window)
             .field("send_fairness", send_fairness)
             .field("stream_packet_boundary", stream_packet_boundary)

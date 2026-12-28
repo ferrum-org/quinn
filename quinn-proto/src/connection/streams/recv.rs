@@ -28,6 +28,8 @@ pub(super) struct Recv {
     pub(super) awaits_room: bool,
     /// XRAY-PATCH 67: since when the reader has left what there is, `None` while it waits.
     pub(super) unread_since: Option<Instant>,
+    /// XRAY-PATCH 67: it got the raised window at once.
+    pub(super) has_whole_window: bool,
 }
 
 impl Recv {
@@ -44,6 +46,7 @@ impl Recv {
             earned: Earned::default(),
             awaits_room: false,
             unread_since: None,
+            has_whole_window: false,
         })
     }
 
@@ -60,6 +63,7 @@ impl Recv {
         self.earned = Earned::default();
         self.awaits_room = false;
         self.unread_since = None;
+        self.has_whole_window = false;
     }
 
     /// Process a STREAM frame
@@ -238,6 +242,11 @@ impl Recv {
             (None, 0) => stream_receive_window.max(self.window),
             (None, first) => first,
         }
+    }
+
+    /// XRAY-PATCH 67: whether the peer has only the `first` credit yet.
+    pub(super) fn is_at_first_window(&self, first: u64) -> bool {
+        self.sent_max_stream_data == first && !self.has_whole_window
     }
 
     /// The limit a `MAX_STREAM_DATA` frame announces.

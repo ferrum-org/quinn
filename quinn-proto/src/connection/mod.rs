@@ -451,6 +451,7 @@ impl Connection {
         this.streams.stream_packet_boundary = this.config.stream_packet_boundary;
         if let Some(account) = &this.config.receive_account {
             this.streams.lend_from(account.clone());
+            this.streams.whole_windows = this.config.whole_windows;
         }
         // XRAY-PATCH 33: no auto-tuning until the application raises the limits.
         if this.config.raised_stream_receive_window.is_some() {
