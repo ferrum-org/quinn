@@ -385,10 +385,16 @@ impl StreamsState {
                 rs.unread_since = self.received_at;
             }
             rs.has_whole_window |= is_promised_whole;
-            let covered = self.lender.as_ref().map(|lender| {
-                if rs.has_whole_window && rs.held() <= lender.start() {
-                    return (0, None);
+            // XRAY-PATCH 67: what is the stream's own the account need not hear of.
+            let is_own = |lender: &Lender| rs.held() <= lender.start();
+            if is_next && rs.final_offset_unknown() && self.lender.as_ref().is_some_and(is_own) {
+                if !rs.has_whole_window {
+                    rs.earned.arrived(self.received_at);
                 }
+                self.on_stream_frame(true, id);
+                return Ok(self.is_credit_due());
+            }
+            let covered = self.lender.as_ref().map(|lender| {
                 if is_next {
                     rs.earned.arrived(self.received_at);
                 }
@@ -1196,6 +1202,10 @@ impl StreamsState {
             return ShouldTransmit(false);
         }
 
+        self.is_credit_due()
+    }
+
+    fn is_credit_due(&self) -> ShouldTransmit {
         // Only announce a window update if it's significant enough
         // to make it worthwhile sending a MAX_DATA frame.
         // We use a fraction of the configured connection receive window to make

@@ -1442,15 +1442,15 @@ is more. Its reader gets `ClosedStream`. While there is credit nothing is stoppe
 however long it stands. A reader that waits, past a lost packet too, leaves nothing.
 The timer runs only while credit is short.
 
-`TransportConfig::whole_windows` (0 by default; ferrum's Hysteria server has 8):
+`TransportConfig::whole_windows` (0 by default; ferrum's Hysteria server has 16):
 with an account a stream earns its window by doubling (§47), and an upload that
 starts at 64 KiB falls behind BBR's start: 16 MB at 150 ms took 1010 ms, not 750.
 So that many streams of the peer at a time get the raised stream window once 32 KiB
 of them were read (§33), as without an account, and take from the account only what
 they hold unread. So do all streams that the transport parameters promise the whole
-window, a client's own. Their windows follow the rule without an account, and the
-account is not asked while they hold no more than their own (§47). The rest earn theirs, so 64 uploads that stop after the first
-bytes hold eight windows, not 64.
+window, a client's own. Their windows follow the rule without an account. The rest
+earn theirs, so 64 uploads that stop after the first bytes hold 16 windows, not 64.
+The account is not asked about a stream that holds no more than its own (§47).
 
 `TransportConfig::copy_unread_past` (0 by default; ferrum's Hysteria has 64 KiB):
 an account's data is copied out of the receive batches, so that what is counted is
