@@ -18,6 +18,8 @@ pub(super) struct Recv {
     pub(super) assembler: Assembler,
     sent_max_stream_data: u64,
     pub(super) end: u64,
+    /// XRAY-PATCH 66: what comes before this is taken whatever is allowed.
+    pub(super) fills_to: u64,
     pub(super) stopped: bool,
     /// XRAY-PATCH: the auto-tuned window, 0 until it grows past the configured one.
     window: u64,
@@ -35,6 +37,7 @@ impl Recv {
             assembler: Assembler::new(),
             sent_max_stream_data: initial_max_data,
             end: 0,
+            fills_to: 0,
             stopped: false,
             window: 0,
             tuning: WindowTuning::default(),
@@ -50,6 +53,7 @@ impl Recv {
         self.assembler.reinit();
         self.sent_max_stream_data = initial_max_data;
         self.end = 0;
+        self.fills_to = 0;
         self.stopped = false;
         self.window = 0;
         self.tuning = WindowTuning::default();

@@ -366,6 +366,10 @@ impl StreamsState {
             return Ok(ShouldTransmit(false));
         }
 
+        if self.may_receive > 0 || frame.offset <= rs.fills_to {
+            let end = frame.offset + frame.data.len() as u64;
+            rs.fills_to = rs.fills_to.max(end);
+        }
         if self.may_receive < u64::MAX {
             self.may_receive = self.may_receive.saturating_sub(frame.data.len() as u64);
         }
@@ -1272,18 +1276,22 @@ impl StreamsState {
     /// XRAY-PATCH 66: see [`crate::Connection::allow_receiving`].
     pub(crate) fn refuses(&mut self, frame: &frame::Stream, now: Instant) -> bool {
         const TAKES_ONE_IN: Duration = Duration::from_millis(50);
-        let end = frame.offset + frame.data.len() as u64;
-        let is_awaited = match self.recv.get(&frame.id) {
-            Some(Some(rs)) => rs.as_open_recv().is_none_or(|rs| {
-                rs.stopped || end <= rs.end || frame.offset <= rs.assembler.bytes_read()
-            }),
-            Some(None) => frame.offset == 0,
-            None => true,
-        };
-        if self.may_receive > 0 || frame.data.is_empty() || is_awaited {
+        if self.may_receive > 0 || frame.data.is_empty() {
             return false;
         }
-        if (self.took_past_it).is_none_or(|at| now.saturating_duration_since(at) >= TAKES_ONE_IN) {
+        let (read, fills_to) = match self.recv.get(&frame.id) {
+            Some(Some(rs)) => match rs.as_open_recv().filter(|rs| !rs.stopped) {
+                Some(rs) => (rs.assembler.bytes_read(), rs.fills_to),
+                None => return false,
+            },
+            Some(None) => (0, 0),
+            None => return false,
+        };
+        if frame.offset <= read || frame.offset + frame.data.len() as u64 <= fills_to {
+            return false;
+        }
+        let may_take = |at| now.saturating_duration_since(at) >= TAKES_ONE_IN;
+        if self.took_past_it.is_none_or(may_take) {
             self.took_past_it = Some(now);
             return false;
         }
