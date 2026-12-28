@@ -192,7 +192,8 @@ impl TransportConfig {
 
     /// XRAY-PATCH 67: with a [`Self::receive_account`], how many streams of the peer
     /// at a time get the raised stream window as soon as they are read from, not
-    /// only as they earn it (0 by default).
+    /// only as they earn it. Unless it is 0, the default, streams promised the whole
+    /// window by the transport parameters need not earn it either.
     pub fn whole_windows(&mut self, value: usize) -> &mut Self {
         self.whole_windows = value;
         self

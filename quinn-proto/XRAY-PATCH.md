@@ -1447,13 +1447,16 @@ with an account a stream earns its window by doubling (§47), and an upload that
 starts at 64 KiB falls behind BBR's start: 16 MB at 150 ms took 1010 ms, not 750.
 So that many streams of the peer at a time get the raised stream window once 32 KiB
 of them were read (§33), as without an account, and take from the account only what
-they hold unread. The rest earn theirs, so 64 uploads that stop after the first
+they hold unread. So do all streams that the transport parameters promise the whole
+window, a client's own. Their windows follow the rule without an account, and the
+account is not asked while they hold no more than their own (§47). The rest earn theirs, so 64 uploads that stop after the first
 bytes hold eight windows, not 64.
 
 `TransportConfig::copy_unread_past` (0 by default; ferrum's Hysteria has 64 KiB):
 an account's data is copied out of the receive batches, so that what is counted is
-what is held (§47). For a reader that keeps up that is a copy for nothing, 3 to 5%
-of the instructions of a Hysteria server that takes uploads. Up to that much unread
+what is held (§47). For a reader that keeps up that is a copy for nothing: with it
+and the count of what each read earned, uploads cost a Hysteria server 3 to 5% more
+instructions. Up to that much unread
 a stream keeps slices of the batches, as without an account.
 
 Tests: `connection::assembler::test::slices_and_copies_of_one_stream_mix`,

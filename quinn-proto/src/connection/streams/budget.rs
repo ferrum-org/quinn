@@ -36,15 +36,19 @@ impl Lender {
     pub(super) fn new(account: Arc<dyn ReceiveAccount>, receive_window: u64) -> Self {
         Self {
             account,
-            start: Self::start(receive_window),
+            start: Self::start_in(receive_window),
         }
     }
 
     pub(super) fn set_receive_window(&mut self, receive_window: u64) {
-        self.start = Self::start(receive_window);
+        self.start = Self::start_in(receive_window);
     }
 
-    fn start(receive_window: u64) -> u64 {
+    pub(super) fn start(&self) -> u64 {
+        self.start
+    }
+
+    fn start_in(receive_window: u64) -> u64 {
         START.min(receive_window / WINDOW_PART)
     }
 }

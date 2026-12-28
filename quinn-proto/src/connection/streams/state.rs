@@ -355,6 +355,7 @@ impl StreamsState {
         })?;
 
         let initial = self.initial_recv_max_data(id);
+        let is_promised_whole = self.whole_windows > 0 && initial == self.stream_receive_window;
         let rs = match self.recv.get_mut(&id).map(get_or_insert_recv(initial)) {
             Some(rs) => rs,
             None => {
@@ -383,7 +384,11 @@ impl StreamsState {
             if is_next && rs.unread_since.is_none() {
                 rs.unread_since = self.received_at;
             }
+            rs.has_whole_window |= is_promised_whole;
             let covered = self.lender.as_ref().map(|lender| {
+                if rs.has_whole_window && rs.held() <= lender.start() {
+                    return (0, None);
+                }
                 if is_next {
                     rs.earned.arrived(self.received_at);
                 }
@@ -392,6 +397,7 @@ impl StreamsState {
                     self.awaiting_room.push(id);
                 }
                 let may_widen = !is_next
+                    && !rs.has_whole_window
                     && rs.can_send_flow_control()
                     && rs.assembler.bytes_read() >= self.raised_credit_after;
                 let most = (self.stream_receive_window).max(self.max_stream_receive_window);
@@ -1207,17 +1213,8 @@ impl StreamsState {
     /// connection's window.
     pub(super) fn lend_window(&mut self, rs: &mut Recv, id: StreamId, read: u64) -> (bool, bool) {
         let first = self.initial_recv_max_data(id);
-        let may_grow =
-            rs.can_send_flow_control() && rs.assembler.bytes_read() >= self.raised_credit_after;
-        if may_grow && first < self.stream_receive_window && rs.is_at_first_window(first) {
-            rs.has_whole_window = self.has_whole_window_left();
-        }
-        let first = match rs.has_whole_window {
-            true => self.stream_receive_window,
-            false => first,
-        };
         rs.earn(read, first, self.rtt);
-        if !may_grow {
+        if !rs.can_send_flow_control() || rs.assembler.bytes_read() < self.raised_credit_after {
             return (false, false);
         }
         self.legacy -= rs.inherit_window(first, self.earned_window, self.legacy);
@@ -1232,16 +1229,31 @@ impl StreamsState {
         )
     }
 
+    /// XRAY-PATCH 67: whether `rs` has a window it need not earn.
+    pub(super) fn gives_whole_window(&self, rs: &mut Recv, id: StreamId) -> bool {
+        if self.whole_windows > 0
+            && rs.is_at_first_window(self.initial_recv_max_data(id))
+            && rs.can_send_flow_control()
+            && rs.assembler.bytes_read() >= self.raised_credit_after
+        {
+            rs.has_whole_window = self.has_whole_window_left();
+        }
+        rs.has_whole_window
+    }
+
     fn has_whole_window_left(&self) -> bool {
         let is_whole = |rs: &&StreamRecv| {
             (rs.as_open_recv()).is_some_and(|rs| rs.has_whole_window && rs.can_send_flow_control())
         };
         let given = || self.recv.values().flatten().filter(is_whole).count();
-        self.whole_windows > 0 && given() < self.whole_windows
+        given() < self.whole_windows
     }
 
     /// XRAY-PATCH 47: the next stream goes on with the window `rs` had earned.
     pub(super) fn bequeath_window(&mut self, id: StreamId, rs: &Recv) {
+        if rs.has_whole_window {
+            return;
+        }
         let (first, window) = (self.initial_recv_max_data(id), rs.earned.window());
         let left = self.legacy + 2 * window.saturating_sub(first);
         self.legacy = left.min(self.receive_window / 2).min(LEGACY_AT_MOST);
@@ -1253,7 +1265,13 @@ impl StreamsState {
     /// XRAY-PATCH 47: takes the room the account has by now for unread bytes it
     /// had none for; returns the credit due for them.
     pub(crate) fn cover_waiting(&mut self) -> u64 {
-        let Some(lender) = &self.lender else { return 0 };
+        let Some(lender) = self
+            .lender
+            .as_ref()
+            .filter(|_| !self.awaiting_room.is_empty())
+        else {
+            return 0;
+        };
         let mut covered = 0;
         while let Some(id) = self.awaiting_room.last() {
             let waiting = self.recv.get_mut(id).and_then(|rs| rs.as_mut());

@@ -28,7 +28,7 @@ pub(super) struct Recv {
     pub(super) awaits_room: bool,
     /// XRAY-PATCH 67: since when the reader has left what there is, `None` while it waits.
     pub(super) unread_since: Option<Instant>,
-    /// XRAY-PATCH 67: it got the raised window at once.
+    /// XRAY-PATCH 67: it has the stream window without earning it.
     pub(super) has_whole_window: bool,
 }
 
@@ -237,6 +237,9 @@ impl Recv {
     /// The stream's window: XRAY-PATCH 47: what it earned and was lent of it,
     /// if its connection has an account.
     pub(super) fn window(&self, stream_receive_window: u64) -> u64 {
+        if self.has_whole_window {
+            return stream_receive_window.max(self.window);
+        }
         match (self.loan.window(), self.earned.first()) {
             (Some(lent), first) => self.earned.window().min(lent.max(first)),
             (None, 0) => stream_receive_window.max(self.window),
@@ -510,7 +513,9 @@ impl<'a> Chunks<'a> {
         let mut covered = 0;
         // If the stream hasn't finished, we may need to issue stream-level flow control credit
         if let ChunksState::Readable(mut rs) = state {
-            let (announce, raised) = match self.streams.lender.is_some() {
+            let is_lent =
+                self.streams.lender.is_some() && !self.streams.gives_whole_window(&mut rs, self.id);
+            let (announce, raised) = match is_lent {
                 true => self.streams.lend_window(&mut rs, self.id, self.read),
                 false => {
                     let (_, due) = rs.max_stream_data(self.streams.stream_receive_window);
@@ -528,7 +533,7 @@ impl<'a> Chunks<'a> {
             rs.settle();
             covered = rs.covered();
             if self.read > 0 && rs.unread_since.is_some() {
-                rs.unread_since = Some(Instant::now());
+                rs.unread_since = (rs.held() > 0).then(Instant::now);
             }
             // Return the stream to storage for future use
             self.streams
