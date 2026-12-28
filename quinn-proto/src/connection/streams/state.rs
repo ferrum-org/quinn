@@ -372,8 +372,7 @@ impl StreamsState {
         let is_next = frame.offset <= rs.assembler.bytes_read();
         let is_uncounted = self.whole_windows > 0
             && self.local_max_data.saturating_sub(self.data_recvd) >= self.receive_window / 4 * 3;
-        let is_copied =
-            !is_uncounted && self.lender.is_some() && rs.held() >= self.copy_unread_past;
+        let is_copied = self.lender.is_some() && rs.held() >= self.copy_unread_past;
         let (new_bytes, closed) = rs.ingest(
             frame,
             payload_len,
