@@ -370,7 +370,10 @@ impl StreamsState {
         }
 
         let is_next = frame.offset <= rs.assembler.bytes_read();
-        let is_copied = self.lender.is_some() && rs.held() >= self.copy_unread_past;
+        let is_uncounted = self.whole_windows > 0
+            && self.local_max_data.saturating_sub(self.data_recvd) >= self.receive_window / 4 * 3;
+        let is_copied =
+            !is_uncounted && self.lender.is_some() && rs.held() >= self.copy_unread_past;
         let (new_bytes, closed) = rs.ingest(
             frame,
             payload_len,
@@ -385,6 +388,11 @@ impl StreamsState {
                 rs.unread_since = self.received_at;
             }
             rs.has_whole_window |= is_promised_whole;
+            // XRAY-PATCH 67: nor of what leaves the others room enough.
+            if is_uncounted && rs.has_whole_window && rs.final_offset_unknown() {
+                self.on_stream_frame(true, id);
+                return Ok(ShouldTransmit(false));
+            }
             // XRAY-PATCH 67: what is the stream's own the account need not hear of.
             let is_own = |lender: &Lender| rs.held() <= lender.start();
             if is_next && rs.final_offset_unknown() && self.lender.as_ref().is_some_and(is_own) {

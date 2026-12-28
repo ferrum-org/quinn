@@ -574,6 +574,12 @@ impl<'a> Chunks<'a> {
         let mut covered = 0;
         // If the stream hasn't finished, we may need to issue stream-level flow control credit
         if let ChunksState::Readable(mut rs) = state {
+            // XRAY-PATCH 67: a read that gave nothing changes no window.
+            if self.read == 0 && self.streams.whole_windows > 0 {
+                let rs = Some(StreamRecv::Open(rs));
+                self.streams.recv.insert(self.id, rs);
+                return ShouldTransmit(should_transmit);
+            }
             let is_lent =
                 self.streams.lender.is_some() && !self.streams.gives_whole_window(&mut rs, self.id);
             let (announce, raised) = match is_lent {

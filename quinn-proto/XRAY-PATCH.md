@@ -1476,7 +1476,11 @@ of them were read (§33), as without an account, and take from the account only 
 they hold unread. So do all streams that the transport parameters promise the whole
 window, a client's own. Their windows follow the rule without an account. The rest
 earn theirs, so 64 uploads that stop after the first bytes hold 16 windows, not 64.
-The account is not asked about a stream that holds no more than its own (§47).
+The account is not asked about a stream that holds no more than its own (§47), nor
+about a stream with a whole window while the peer has three quarters of the
+connection's window left: then one frame counts all its stream holds, and up to a
+quarter of the window stays uncounted. Counting at each frame cost a Hysteria client
+1.5% more instructions on a download. A read that gave nothing looks at no window.
 
 `TransportConfig::copy_unread_past` (0 by default; ferrum's Hysteria has 64 KiB):
 an account's data is copied out of the receive batches, so that what is counted is
@@ -1489,12 +1493,13 @@ Tests: `connection::assembler::test::slices_and_copies_of_one_stream_mix`,
 `tests::receive_budget::streams_nobody_reads_are_stopped_one_at_a_time_and_only_for_want_of_credit`,
 `tests::receive_budget::a_reader_that_takes_seldom_is_not_given_up_for_one_that_takes_nothing`,
 `tests::receive_budget::a_client_that_is_gone_gives_the_account_its_unread_uploads_back`,
-`tests::receive_budget::a_few_streams_get_the_whole_window_at_once_and_the_rest_earn_it`.
+`tests::receive_budget::a_few_streams_get_the_whole_window_at_once_and_the_rest_earn_it`,
+`tests::receive_budget::unread_data_is_counted_only_once_it_takes_a_quarter_of_the_connections_window`.
 
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (477 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (478 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

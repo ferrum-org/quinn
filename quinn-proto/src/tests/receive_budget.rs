@@ -552,6 +552,7 @@ fn a_client_that_is_gone_gives_the_account_its_unread_uploads_back() {
         let mut transport = TransportConfig::default();
         transport
             .stream_receive_window((FULL as u32).into())
+            .receive_window((2 * FULL as u32).into())
             .receive_account(Some(Arc::new(pool.clone())))
             .stop_unread_after(Some(Duration::from_secs(120)))
             .whole_windows(16);
@@ -568,7 +569,7 @@ fn a_client_that_is_gone_gives_the_account_its_unread_uploads_back() {
         pair.client_send(client, whole).finish().unwrap();
         pair.drive();
         let held = || (pool.size - pool.free()) as usize;
-        assert_eq!(held(), FULL - FIRST + FULL / 2 - FIRST);
+        assert!(held() >= FULL - FIRST + FULL / 2 - FIRST - 2 * FULL / 4);
 
         pair.time += Duration::from_secs(2);
         if says_goodbye {
@@ -583,7 +584,7 @@ fn a_client_that_is_gone_gives_the_account_its_unread_uploads_back() {
             pair.drive_server();
         }
         assert!(pair.server_conn_mut(server).is_closed());
-        assert_eq!(held(), FULL / 2 - FIRST);
+        assert_eq!(held(), FULL / 2 - 2 * FULL / 512);
         assert_eq!(read(&mut pair, server, whole, usize::MAX), FULL / 2);
     }
 }
@@ -592,12 +593,13 @@ fn a_client_that_is_gone_gives_the_account_its_unread_uploads_back() {
 fn a_few_streams_get_the_whole_window_at_once_and_the_rest_earn_it() {
     let _guard = subscribe();
     const WHOLE: usize = 2 << 20;
+    const CONNECTION: usize = 4 << 20;
     let pool = Pool::new(64 << 20);
     let mut transport = TransportConfig::default();
     transport
         .stream_receive_window((FIRST as u32).into())
         .raised_stream_receive_window(Some((WHOLE as u32).into()))
-        .receive_window((32u32 << 20).into())
+        .receive_window((CONNECTION as u32).into())
         .receive_account(Some(Arc::new(pool.clone())))
         .whole_windows(2);
     let server = ServerConfig {
@@ -606,7 +608,7 @@ fn a_few_streams_get_the_whole_window_at_once_and_the_rest_earn_it() {
     };
     let mut pair = Pair::new(Default::default(), server);
     let (client, server) = pair.connect();
-    (pair.server_conn_mut(server)).set_receive_window((32u32 << 20).into());
+    (pair.server_conn_mut(server)).set_receive_window((CONNECTION as u32).into());
     let begin = |pair: &mut Pair| {
         let s = pair.client_streams(client).open(Dir::Uni).unwrap();
         assert_eq!(write(pair, client, s, 32 << 20), FIRST);
@@ -619,7 +621,7 @@ fn a_few_streams_get_the_whole_window_at_once_and_the_rest_earn_it() {
     let (_, window) = begin(&mut pair);
     assert_eq!(window, WHOLE);
     let held = (pool.size - pool.free()) as usize;
-    assert_eq!(held, 2 * (WHOLE - FIRST));
+    assert!(held <= 2 * WHOLE && held >= 2 * (WHOLE - FIRST) - CONNECTION / 4);
     let (_, window) = begin(&mut pair);
     assert_eq!(window, 2 * FIRST);
 
@@ -654,4 +656,39 @@ fn a_stream_that_read_only_a_request_head_gets_no_more_window() {
     pair.drive();
     let sent = HEAD + data.len() + write(&mut pair, client, next, 4 << 20);
     assert_eq!(sent, FIRST);
+}
+
+#[test]
+fn unread_data_is_counted_only_once_it_takes_a_quarter_of_the_connections_window() {
+    let _guard = subscribe();
+    const WHOLE: usize = 2 << 20;
+    const CONNECTION: usize = 8 << 20;
+    let pool = Pool::new(64 << 20);
+    let mut transport = TransportConfig::default();
+    transport
+        .stream_receive_window((WHOLE as u32).into())
+        .receive_window((CONNECTION as u32).into())
+        .receive_account(Some(Arc::new(pool.clone())))
+        .whole_windows(16);
+    let server = ServerConfig {
+        transport: Arc::new(transport),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let (client, server) = pair.connect();
+    let fill = |pair: &mut Pair| {
+        let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+        assert_eq!(write(pair, client, s, 2 * WHOLE), WHOLE);
+        s
+    };
+    let held = || (pool.size - pool.free()) as usize;
+
+    let mut unread = vec![fill(&mut pair)];
+    assert_eq!(held(), 0);
+    unread.extend((0..9).map(|_| fill(&mut pair)));
+    assert!(held() >= 10 * (WHOLE - FIRST) - CONNECTION / 4);
+    for s in unread {
+        assert_eq!(read(&mut pair, server, s, usize::MAX), WHOLE);
+    }
+    assert_eq!(held(), 0);
 }
