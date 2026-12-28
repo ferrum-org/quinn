@@ -269,6 +269,15 @@ impl Recv {
         }
     }
 
+    /// XRAY-PATCH 66: what is buffered, with the gaps that are to be filled whatever is allowed.
+    pub(super) fn kept(&self) -> u64 {
+        match self.is_receiving() && !self.stopped {
+            true => (self.fills_to.saturating_sub(self.assembler.bytes_read()))
+                .max(self.assembler.buffered() as u64),
+            false => 0,
+        }
+    }
+
     /// Records that a `MAX_STREAM_DATA` announcing a certain window was sent
     ///
     /// This will suppress enqueuing further `MAX_STREAM_DATA` frames unless

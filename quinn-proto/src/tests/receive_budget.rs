@@ -594,6 +594,27 @@ fn what_was_lost_before_data_that_arrived_is_let_in_past_what_is_allowed() {
 }
 
 #[test]
+fn a_packet_let_in_far_ahead_does_not_count_the_gap_before_it() {
+    let _guard = subscribe();
+    let (mut pair, client, server) = pair_on(&Pool::new(0), 1 << 20, 4 << 20);
+    let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+    write(&mut pair, client, s, 1);
+    assert_eq!(read(&mut pair, server, s, usize::MAX), 1);
+    assert_eq!(pair.client_send(client, s).write(&[7; 8000]), Ok(8000));
+    pair.drive_client();
+    assert!(pair.server.inbound.len() > 4);
+    pair.server.inbound.clear();
+    pair.time += Duration::from_millis(1);
+    assert_eq!(pair.client_send(client, s).write(&[7; 100]), Ok(100));
+    pair.drive_client();
+    assert_eq!(pair.server.inbound.len(), 1);
+    pair.server_conn_mut(server).allow_receiving(0);
+    pair.drive_server();
+    let now = pair.time;
+    assert_eq!(pair.server_conn_mut(server).unread(now).0, 100);
+}
+
+#[test]
 fn a_connections_window_shrinks_and_comes_back_no_larger_than_the_first() {
     let _guard = subscribe();
     const FIRST: usize = 1 << 20;

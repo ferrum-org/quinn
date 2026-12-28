@@ -324,6 +324,10 @@ impl Assembler {
         self.bytes_read
     }
 
+    pub(super) fn buffered(&self) -> usize {
+        self.buffered + self.tail.bytes.len()
+    }
+
     /// Discard all buffered data
     pub(super) fn clear(&mut self) {
         self.data.clear();

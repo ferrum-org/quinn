@@ -1320,7 +1320,7 @@ impl StreamsState {
             let Some(rs) = rs.as_ref().and_then(|rs| rs.as_open_recv()) else {
                 continue;
             };
-            let held = rs.held();
+            let held = rs.kept();
             bytes += held;
             if let Some(since) = rs.earned.unread_since().filter(|_| held > 0) {
                 streams.push(UnreadStream {
