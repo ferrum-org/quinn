@@ -941,6 +941,17 @@ HTTP/3 connections take from the one its HTTP/2 connections do.
   window. The whole configured window, given once half of the first 64 KiB was
   read, took the budget for streams nobody went on reading and left another
   connection a third of its speed.
+- A reader that is slow only because of one pause between two reads keeps the
+  window it had: it neither halves nor doubles. That holds once it has read a
+  whole window in time, or goes on with a window an earlier stream had earned, as
+  the POSTs of one upload do; until then a pause counts, as a stream that stops
+  for good begins the same way. A target that reads everything at once and then
+  stops for a second or two is not slow, and what it left unread is what it goes
+  on with; its window was halved at every pause, and an upload to a target that
+  reads for a second and stops for one had 98 Mbit/s of 200 at 150 ms, not 134. A
+  reader that stops again and again before it has read a window is still slow.
+  Tests: `receive_budget::a_reader_that_stopped_once_keeps_its_window`,
+  `receive_budget::a_stream_keeps_the_window_it_inherited_when_its_reader_stops_once`.
 - Data past a lost packet fills the window while the reader, who has read all
   before the gap, waits for the network. Once it takes more than half of the
   window, the window doubles, to 1 MiB at least, without waiting for the repair.
@@ -953,8 +964,10 @@ HTTP/3 connections take from the one its HTTP/2 connections do.
 - Windows inherited so are credit nobody has earned yet, so how far past their
   own the next streams' may be is counted (`legacy`): a stream read to its end
   leaves what its window had grown by for two streams, all together no more than
-  half the connection's window (6 to 8 streams of an XHTTP server with 1 MiB
-  each), and what a stream inherits is taken from that. Streams nobody reads take
+  half the connection's window and 4.5 MiB, and what a stream inherits is taken
+  from that. A stream whose window grew to 16 MiB takes the connection's to its
+  most, 15 MiB for an XHTTP server, and half of that let 1000 stopped uploads
+  hold 275 MB, not 259. Streams nobody reads take
   it once and leave nothing, so beside them an upload that is read gets its
   windows back after a POST or two. While their part stayed taken until they were
   closed, 8 of them left it 47 Mbit/s of 200 at 40 ms, not 146. Left for one
@@ -1456,7 +1469,7 @@ Tests, in `tests::receive_budget`:
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (463 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (466 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

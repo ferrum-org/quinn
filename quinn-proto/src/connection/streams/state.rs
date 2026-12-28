@@ -188,6 +188,8 @@ pub struct StreamsState {
     pub(super) data_blocked_limit: Option<u64>,
 }
 
+const LEGACY_AT_MOST: u64 = 9 << 19;
+
 impl StreamsState {
     #[allow(unreachable_pub)] // fuzzing only
     pub fn new(
@@ -1248,7 +1250,7 @@ impl StreamsState {
     pub(super) fn bequeath_window(&mut self, id: StreamId, rs: &Recv) {
         let (first, window) = (self.initial_recv_max_data(id), rs.earned.window());
         let left = self.legacy + 2 * window.saturating_sub(first);
-        self.legacy = left.min(self.receive_window / 2);
+        self.legacy = left.min(self.receive_window / 2).min(LEGACY_AT_MOST);
         if rs.end > first {
             self.earned_window = window;
         }

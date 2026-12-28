@@ -238,13 +238,16 @@ fn many_streams_nobody_reads_leave_most_of_the_connections_window() {
 #[test]
 fn a_window_is_inherited_from_streams_read_to_their_end_and_streams_nobody_reads_take_it_once() {
     let _guard = subscribe();
-    const FIRST: usize = 64 << 10;
-    const HALF: usize = 4 << 20;
+    inherit_windows(8 << 20, 4 << 20);
+    inherit_windows(16 << 20, 9 << 19);
+}
+
+fn inherit_windows(connection: u32, inherited: usize) {
     let mut transport = TransportConfig::default();
     transport
         .stream_receive_window((FIRST as u32).into())
         .raised_stream_receive_window(Some((2u32 << 20).into()))
-        .receive_window((2 * HALF as u32).into())
+        .receive_window(connection.into())
         .max_concurrent_uni_streams(200u32.into())
         .receive_account(Some(Arc::new(Pool::new(256 << 20))));
     let server = ServerConfig {
@@ -253,7 +256,7 @@ fn a_window_is_inherited_from_streams_read_to_their_end_and_streams_nobody_reads
     };
     let mut pair = Pair::new(Default::default(), server);
     let (client, server) = pair.connect();
-    (pair.server_conn_mut(server)).set_receive_window((2 * HALF as u32).into());
+    (pair.server_conn_mut(server)).set_receive_window(connection.into());
     let upload = |pair: &mut Pair, most: usize| {
         let s = pair.client_streams(client).open(Dir::Uni).unwrap();
         let (mut left, mut largest) = (most, 0);
@@ -284,7 +287,7 @@ fn a_window_is_inherited_from_streams_read_to_their_end_and_streams_nobody_reads
     assert!(past[0] > 900 << 10, "{past:?}");
     let taken = past.iter().sum::<usize>();
     assert!(
-        (HALF - FIRST..=HALF + (40 << 11)).contains(&taken),
+        (inherited - FIRST..=inherited + (40 << 11)).contains(&taken),
         "{past:?}"
     );
 
@@ -372,25 +375,65 @@ fn a_window_full_past_a_lost_packet_grows_before_the_loss_is_repaired() {
     }
 }
 
+const FIRST: usize = 64 << 10;
+
+fn windows_around_pauses(latency: u64, pauses: usize) -> [usize; 2] {
+    let (mut pair, client, server) = raised_pair(Duration::from_millis(latency));
+    let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+    assert_eq!(write(&mut pair, client, s, FIRST), FIRST);
+    read(&mut pair, server, s, usize::MAX);
+    let grown = write(&mut pair, client, s, 32 << 20);
+    for _ in 0..pauses {
+        read(&mut pair, server, s, 1 << 10);
+        std::thread::sleep(Duration::from_millis(1100));
+    }
+    read(&mut pair, server, s, usize::MAX);
+    [grown, write(&mut pair, client, s, 32 << 20)]
+}
+
+#[test]
+fn a_reader_that_stopped_once_keeps_its_window() {
+    let _guard = subscribe();
+    assert_eq!(windows_around_pauses(20, 1), [2 * FIRST; 2]);
+}
+
+#[test]
+fn a_stream_keeps_the_window_it_inherited_when_its_reader_stops_once() {
+    let _guard = subscribe();
+    let (mut pair, client, server) = raised_pair(Duration::from_millis(20));
+    let open = |pair: &mut Pair| {
+        let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+        assert_eq!(write(pair, client, s, 2 << 10), 2 << 10);
+        read(pair, server, s, usize::MAX);
+        s
+    };
+    let last = open(&mut pair);
+    for _ in 0..4 {
+        write(&mut pair, client, last, 32 << 20);
+        read(&mut pair, server, last, usize::MAX);
+    }
+    pair.client_send(client, last).finish().unwrap();
+    pair.drive();
+    read(&mut pair, server, last, usize::MAX);
+    let next = open(&mut pair);
+    let inherited = write(&mut pair, client, next, 32 << 20);
+    assert!(inherited > 2 * FIRST, "{inherited}");
+    std::thread::sleep(Duration::from_millis(1100));
+    read(&mut pair, server, next, usize::MAX);
+    assert_eq!(write(&mut pair, client, next, 32 << 20), inherited);
+}
+
 #[test]
 fn a_window_read_within_four_long_round_trips_doubles() {
     let _guard = subscribe();
-    const FIRST: usize = 64 << 10;
-    for (latency, window) in [(500, 2 * FIRST), (20, FIRST)] {
-        let (mut pair, client, server) = raised_pair(Duration::from_millis(latency));
-        let s = pair.client_streams(client).open(Dir::Uni).unwrap();
-        assert_eq!(write(&mut pair, client, s, FIRST), FIRST);
-        read(&mut pair, server, s, 1 << 10);
-        std::thread::sleep(Duration::from_millis(1100));
-        read(&mut pair, server, s, usize::MAX);
-        assert_eq!(write(&mut pair, client, s, 32 << 20), window);
+    for (latency, window) in [(500, 4 * FIRST), (20, FIRST)] {
+        assert_eq!(windows_around_pauses(latency, 2), [2 * FIRST, window]);
     }
 }
 
 #[test]
 fn a_stream_opened_beside_one_that_grew_past_a_lost_packet_inherits_its_window() {
     let _guard = subscribe();
-    const FIRST: usize = 64 << 10;
     const HEAD: usize = 2 << 10;
     let (mut pair, client, server) = raised_pair(Duration::from_millis(300));
     for _ in 0..3 {
