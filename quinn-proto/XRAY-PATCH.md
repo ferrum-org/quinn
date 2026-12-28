@@ -1452,7 +1452,10 @@ each 15 MiB), so two more calls let the application keep them all within one sum
   stays, and is not renewed until the reader is back under the new window. The
   first window is the most it can be raised to again.
 - `allow_receiving` says how much more stream data the connection takes at all,
-  given credit or not. A packet with stream data past it is processed but for
+  given credit or not. A stream whose reader took something in the last 500 ms, or waits, still
+  gets 256 KiB ahead of it: packets come in bursts, and with each refused but the
+  next one its loss would leave a live download a packet a round trip.
+  A packet with stream data past it is processed but for
   that data and is not acknowledged. The peer sees a loss: it slows down and
   sends the data again. ACKs, resets and flow control still count, which they do
   not if the socket is not read. One packet past it is taken in 50 ms (up to
@@ -1464,12 +1467,13 @@ each 15 MiB), so two more calls let the application keep them all within one sum
 Tests, in `tests::receive_budget`:
 `what_is_unread_is_told_by_stream_and_the_window_follows_the_reader`,
 `a_connections_window_shrinks_and_comes_back_no_larger_than_the_first`,
-`data_past_what_is_allowed_is_not_acknowledged_and_comes_again`.
+`data_past_what_is_allowed_is_not_acknowledged_and_comes_again`,
+`a_reader_goes_on_past_what_is_allowed`.
 
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (466 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (474 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

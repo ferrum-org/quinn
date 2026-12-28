@@ -1278,18 +1278,27 @@ impl StreamsState {
     /// XRAY-PATCH 66: see [`crate::Connection::allow_receiving`].
     pub(crate) fn refuses(&mut self, frame: &frame::Stream, now: Instant) -> bool {
         const TAKES_ONE_IN: Duration = Duration::from_millis(50);
+        const READS_WITHIN: Duration = Duration::from_millis(500);
+        const FOR_A_READER: u64 = 256 << 10;
         if self.may_receive > 0 || frame.data.is_empty() {
             return false;
         }
-        let (read, fills_to) = match self.recv.get(&frame.id) {
+        let end = frame.offset + frame.data.len() as u64;
+        let (read, takes_to) = match self.recv.get(&frame.id) {
             Some(Some(rs)) => match rs.as_open_recv().filter(|rs| !rs.stopped) {
-                Some(rs) => (rs.assembler.bytes_read(), rs.fills_to),
+                Some(rs) => {
+                    let read = rs.assembler.bytes_read();
+                    let left = |since| now.saturating_duration_since(since);
+                    let reads = (rs.earned.unread_since()).is_none_or(|at| left(at) < READS_WITHIN);
+                    let ahead = if reads { read + FOR_A_READER } else { 0 };
+                    (read, rs.fills_to.max(ahead))
+                }
                 None => return false,
             },
             Some(None) => (0, 0),
             None => return false,
         };
-        if frame.offset <= read || frame.offset + frame.data.len() as u64 <= fills_to {
+        if frame.offset <= read || end <= takes_to {
             return false;
         }
         let may_take = |at| now.saturating_duration_since(at) >= TAKES_ONE_IN;

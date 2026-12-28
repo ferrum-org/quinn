@@ -522,7 +522,7 @@ fn what_is_unread_is_told_by_stream_and_the_window_follows_the_reader() {
 #[test]
 fn data_past_what_is_allowed_is_not_acknowledged_and_comes_again() {
     let _guard = subscribe();
-    const ALLOWED: usize = 64 << 10;
+    const ALLOWED: usize = 512 << 10;
     const PACKET: usize = 1500;
     const UPLOAD: usize = 32 << 20;
     let (mut pair, client, server) = pair_on(&Pool::new(0), 1 << 20, 4 << 20);
@@ -586,8 +586,13 @@ fn a_packet_let_in_past_what_is_allowed_is_let_in_whole() {
         write(&mut pair, client, s, 1);
         assert_eq!(read(&mut pair, server, s, usize::MAX), 1);
     }
+    for s in streams {
+        assert_eq!(pair.client_send(client, s).write(&[7; 100]), Ok(100));
+    }
+    pair.drive();
+    pair.time += Duration::from_secs(1);
     pair.server_conn_mut(server).allow_receiving(0);
-    let mut held = 0;
+    let mut held = 300;
     let mut send = |pair: &mut Pair, adds: u64| {
         for s in streams {
             assert_eq!(pair.client_send(client, s).write(&[7; 100]), Ok(100));
@@ -599,8 +604,28 @@ fn a_packet_let_in_past_what_is_allowed_is_let_in_whole() {
         assert_eq!(pair.server_conn_mut(server).unread(now).0, held);
     };
     send(&mut pair, 300);
-    send(&mut pair, 300);
     send(&mut pair, 0);
+}
+
+#[test]
+fn a_reader_goes_on_past_what_is_allowed() {
+    let _guard = subscribe();
+    const UPLOAD: usize = 8 << 20;
+    let (mut pair, client, server) = pair_on(&Pool::new(0), 1 << 20, 4 << 20);
+    pair.latency = Duration::from_millis(20);
+    let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+    write(&mut pair, client, s, 1);
+    assert_eq!(read(&mut pair, server, s, usize::MAX), 1);
+    pair.server_conn_mut(server).allow_receiving(0);
+    let from = pair.time;
+    let (mut sent, mut got) = (0, 0);
+    while got < UPLOAD {
+        sent += (pair.client_send(client, s).write(&[7; 64 << 10])).unwrap_or(0);
+        pair.step();
+        got += read_now(&mut pair, server, s, usize::MAX);
+        let took = pair.time - from;
+        assert!(took < Duration::from_secs(5), "{got} of {sent} in {took:?}");
+    }
 }
 
 #[test]
