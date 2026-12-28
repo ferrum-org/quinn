@@ -1914,6 +1914,7 @@ impl Connection {
                             let overtook = self.spaces[space].overtook(packet);
                             let told = ToldEarly {
                                 sent_in_order: (!overtook).then_some(info.time_sent),
+                                told_by: number,
                                 size,
                             };
                             self.path.last_early_ack = number;
@@ -2665,6 +2666,7 @@ impl Connection {
 
     fn read_crypto(
         &mut self,
+        now: Instant,
         space: SpaceId,
         crypto: &frame::Crypto,
         payload_len: usize,
@@ -2698,7 +2700,7 @@ impl Connection {
             && self.nginx_server()
             && end <= self.spaces[space].crypto_stream.bytes_read()
         {
-            self.repeat_handshake_flight();
+            self.repeat_handshake_flight(now);
         }
         let repeated = space == SpaceId::Handshake && self.side.is_client();
         let space = &mut self.spaces[space];
@@ -2725,13 +2727,14 @@ impl Connection {
         Ok(())
     }
 
-    fn repeat_handshake_flight(&mut self) {
+    fn repeat_handshake_flight(&mut self, now: Instant) {
         for id in [SpaceId::Initial, SpaceId::Handshake] {
             for info in mem::take(&mut self.spaces[id].sent_packets).into_values() {
                 self.remove_in_flight(&info);
                 self.spaces[id].pending |= info.retransmits;
             }
         }
+        self.set_loss_detection_timer(now);
     }
 
     fn write_crypto(&mut self) {
@@ -3346,10 +3349,10 @@ impl Connection {
 
             // Process frames
             match frame {
-                Frame::Ping if self.shakes_hands_as_nginx() => self.repeat_handshake_flight(),
+                Frame::Ping if self.shakes_hands_as_nginx() => self.repeat_handshake_flight(now),
                 Frame::Padding | Frame::Ping => {}
                 Frame::Crypto(frame) => {
-                    self.read_crypto(packet.header.space(), &frame, payload_len)?;
+                    self.read_crypto(now, packet.header.space(), &frame, payload_len)?;
                 }
                 Frame::Ack(ack) => {
                     self.on_ack_received(now, packet.header.space(), 0, true, ack)?;
@@ -3459,7 +3462,7 @@ impl Connection {
             }
             match frame {
                 Frame::Crypto(frame) => {
-                    self.read_crypto(SpaceId::Data, &frame, payload_len)?;
+                    self.read_crypto(now, SpaceId::Data, &frame, payload_len)?;
                 }
                 Frame::Stream(frame) if !is_let_in && self.streams.refuses(&frame, now) => {
                     is_refused = true;

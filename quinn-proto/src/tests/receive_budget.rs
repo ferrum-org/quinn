@@ -867,3 +867,28 @@ fn what_uploads_keep_is_told_until_the_peer_has_it() {
     pair.drive();
     assert_eq!(pair.client_conn_mut(client).unacknowledged(), 0);
 }
+
+#[test]
+fn a_stream_that_read_only_a_request_head_gets_no_more_window() {
+    let _guard = subscribe();
+    const HEAD: usize = 1 << 10;
+    let (mut pair, client, server) = raised_pair(Duration::from_millis(300));
+    let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+    for _ in 0..4 {
+        write(&mut pair, client, s, 32 << 20);
+        read(&mut pair, server, s, usize::MAX);
+    }
+    pair.client_send(client, s).finish().unwrap();
+    pair.drive();
+    read(&mut pair, server, s, usize::MAX);
+    let next = pair.client_streams(client).open(Dir::Uni).unwrap();
+    assert_eq!(write(&mut pair, client, next, HEAD), HEAD);
+    assert_eq!(read(&mut pair, server, next, usize::MAX), HEAD);
+    let data = vec![7; 60 << 10];
+    assert_eq!(pair.client_send(client, next).write(&data), Ok(data.len()));
+    pair.drive_client();
+    pair.server.inbound.pop_front().unwrap();
+    pair.drive();
+    let sent = HEAD + data.len() + write(&mut pair, client, next, 4 << 20);
+    assert_eq!(sent, FIRST);
+}
