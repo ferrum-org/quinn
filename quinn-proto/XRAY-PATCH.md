@@ -993,10 +993,59 @@ HTTP/3 connections take from the one its HTTP/2 connections do.
   one that is read less than that, and it would wait for ever.
 - A stream is charged its growth or its unread bytes, whichever is more. All of
   it goes back when the stream is read, stopped, reset or dropped.
+- What came past a lost piece of a stream stays counted until the piece comes. A
+  peer that never sends it again held its part of the budget for as long as the
+  connection lived, so the application may ask which streams wait
+  (`Connection::held_past_gaps`): those that have missed a piece for that long, with
+  the memory or the credit each holds, whichever is more. The time runs from when the
+  first data not read yet came, and starts anew only once all
+  that had come by then is read: a peer that sends the missing bytes one by one gains
+  nothing. A stream with data nobody reads is not among them. quinn's
+  `Connection::give_up` ends one from outside: STOP_SENDING, RESET_STREAM and
+  both halves find themselves closed. No window depends on this. Test:
+  `a_stream_is_told_past_a_gap_only_while_its_next_byte_is_missing`.
+- `ReceiveAccount::holds` tells the memory of all unread data as it changes: the
+  buffers, their unused ends, what a small piece keeps of a larger buffer, and the
+  records of the pieces (`Assembler::memory`), promised windows and the first 64 KiB of
+  a stream included. Never less than the allocator was asked for, whatever the size
+  and the overlap of the pieces, and up to twice that for pieces of a few bytes. What
+  the allocator adds by rounding up is not in it. A piece of 2 bytes weighs about 170. A connection sums it up and tells it in steps of 16 KiB, up
+  to 32 KiB too much and never too little: told for every packet it cost an upload
+  1.7% of its CPU.
+  Test: `memory_is_what_the_buffers_take`.
+- What the transport parameters promise cannot be refused by credit: a client may fill
+  `initial_max_data` on every connection whatever the budget has left. So a STREAM
+  frame its reader does not wait for is dropped once what the stream holds has stood
+  for `ReceiveAccount::patience` (zero: from any stream), and its packet is not
+  acknowledged: the peer sends it again, no stream breaks and no
+  byte is lost. The account is asked when a stream tells more, and at every frame only
+  after it has named a patience. The next byte of a stream that is being read, what was read before and
+  the rest of the packet are taken as ever. The peer takes it for loss and slows down,
+  so who only repairs a loss must not meet it: with a patience of zero for all who held
+  2 MiB an upload at 600 ms and 3% loss fell from 4.9 to 0.3 Mbit/s and broke; its
+  longest wait for a lost piece is 2 to 4 s.
+  Nor may who holds next to nothing meet a patience of zero: of each flight only the
+  first packet was taken, the timer of the peer grew, and in 12% of the runs the upload
+  stood still for good.
+  Tests: `a_full_account_leaves_what_nobody_waits_for_to_the_peer_and_loses_nothing`,
+  `an_account_with_patience_refuses_only_streams_that_stand`.
+- A compaction gives every span a buffer of its own. One buffer for all the spans of a
+  compaction lived as long as the last of them, 13 times what was counted; one of 4 KiB
+  for the small ones was not counted either, 89 KB where 18 were. A piece whose start
+  others covered is copied once it keeps more than it has. Tests:
+  `a_span_that_compactions_keep_does_not_keep_the_buffers_of_others`,
+  `small_spans_left_by_a_compaction_do_not_keep_a_buffer_uncounted`,
+  `a_piece_cut_by_those_before_it_does_not_keep_its_buffer_uncounted`.
+- A stream stopped or reset gives back the records of its pieces too, and one read to
+  the end all but 64 of them. `clear()` kept their room, 1.75 MB after 16,000 pieces, and
+  it was counted as nothing until the peer ended the stream. Test:
+  `what_is_dropped_takes_no_memory`.
+- CRYPTO data is copied out of its packets and may have 256 gaps. No account counts it,
+  the window of 16 KiB is open for as long as the connection is, and a piece of one byte
+  kept its packet: 2.4 MB for a connection. More gaps than that end the connection with
+  CRYPTO_BUFFER_EXCEEDED. Test: `what_no_account_counts_takes_little_whatever_its_gaps`.
 - An ordered read after an unordered one fails and leaves the stream. It took the
   stream away before, and what it held was never given back.
-- Not bounded by the budget: what the transport parameters promise. A client may
-  fill `initial_max_data` on every connection whatever is left.
 
 Tests: `tests::receive_budget`.
 
@@ -1481,8 +1530,8 @@ of them were read (§33), as without an account, and take from the account only 
 they hold unread. So do all streams that the transport parameters promise the whole
 window, a client's own. Their windows follow the rule without an account. The rest
 earn theirs, so 64 uploads that stop after the first bytes hold 16 windows, not 64.
-The account is not asked about a stream that holds no more than its own (§47), nor
-about a stream with a whole window while the peer has three quarters of the
+With such windows the account is not asked about a stream that holds no more than its own
+(§47), nor about a stream with a whole window while the peer has three quarters of the
 connection's window left: then one frame counts all its stream holds, and up to a
 quarter of the window stays uncounted. Counting at each frame cost a Hysteria client
 1.5% more instructions on a download. A read that gave nothing looks at no window.
@@ -1505,7 +1554,7 @@ Tests: `connection::assembler::test::slices_and_copies_of_one_stream_mix`,
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (479 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (488 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

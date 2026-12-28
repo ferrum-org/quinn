@@ -394,7 +394,8 @@ impl StreamsState {
             }
             // XRAY-PATCH 67: what is the stream's own the account need not hear of.
             let is_own = |lender: &Lender| rs.held() <= lender.start();
-            if is_next && rs.final_offset_unknown() && self.lender.as_ref().is_some_and(is_own) {
+            let is_untold = self.whole_windows > 0 && is_next && rs.final_offset_unknown();
+            if is_untold && self.lender.as_ref().is_some_and(is_own) {
                 if !rs.has_whole_window {
                     rs.earned.arrived(self.received_at);
                 }
@@ -402,11 +403,14 @@ impl StreamsState {
                 return Ok(self.is_credit_due());
             }
             rs.look_at_reader(self.received_at);
-            let covered = self.lender.as_ref().map(|lender| {
+            let covered = self.lender.as_mut().map(|lender| {
                 if is_next {
                     rs.earned.arrived(self.received_at);
                 }
-                let covered = rs.hold(lender, new_bytes);
+                let covered = rs.hold(lender, new_bytes, self.received_at);
+                if rs.weigh(lender) {
+                    lender.ask_patience();
+                }
                 if rs.is_short() && !mem::replace(&mut rs.awaits_room, true) {
                     self.awaiting_room.push(id);
                 }
@@ -1294,7 +1298,7 @@ impl StreamsState {
         while let Some(id) = self.awaiting_room.last() {
             let waiting = self.recv.get_mut(id).and_then(|rs| rs.as_mut());
             if let Some(rs) = waiting.and_then(|rs| rs.as_open_recv_mut()) {
-                covered += rs.hold(lender, 0);
+                covered += rs.hold(lender, 0, None);
                 if rs.is_short() {
                     break;
                 }
@@ -1348,6 +1352,37 @@ impl StreamsState {
             .max_by_key(|&(_, held, since, _)| u128::from(held) * (now - since).as_millis())
             .map(|(id, ..)| id)
             .ok_or_else(|| unread().map(|(.., until)| until).min())
+    }
+
+    /// XRAY-PATCH 47: whether the memory of the application has no room for `frame`,
+    /// which would only be held.
+    pub(crate) fn has_no_room_for(&mut self, frame: &frame::Stream) -> bool {
+        let Some(patience) = self.lender.as_mut().and_then(Lender::patience) else {
+            return false;
+        };
+        let stands = |rs: &Recv| {
+            patience.is_zero()
+                || (Instant::now().checked_sub(patience)).is_some_and(|at| rs.has_stood_since(at))
+        };
+        match self.recv.get(&frame.id) {
+            Some(Some(rs)) => {
+                (rs.as_open_recv()).is_some_and(|rs| !rs.is_wanted(frame) && stands(rs))
+            }
+            Some(None) => patience.is_zero() && frame.offset > 0,
+            None => false,
+        }
+    }
+
+    pub(crate) fn held_past_gaps_since(
+        &self,
+        then: Instant,
+    ) -> impl Iterator<Item = (StreamId, u64)> + '_ {
+        (self.recv.iter())
+            .filter(|(id, _)| id.dir() == Dir::Bi)
+            .filter_map(move |(&id, rs)| {
+                let rs = rs.as_ref()?.as_open_recv()?;
+                Some((id, rs.held_past_gap_since(then)?))
+            })
     }
 
     /// XRAY-PATCH: auto-tunes `rs`'s window. quic-go's `EnsureMinimumWindowSize`

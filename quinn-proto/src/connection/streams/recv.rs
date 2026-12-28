@@ -154,7 +154,7 @@ impl Recv {
         let read_credits = held - self.loan.covered(held);
         self.stopped = true;
         self.assembler.clear();
-        self.loan.close(0);
+        self.loan.release();
         // This may send a spurious STOP_SENDING if we've already received all data, but it's a bit
         // fiddly to distinguish that from the case where we've received a FIN but are missing some
         // data that the peer might still be trying to retransmit, in which case a STOP_SENDING is
@@ -202,14 +202,27 @@ impl Recv {
 
     /// XRAY-PATCH 47: the unread bytes the connection's window still answers for
     /// drop by the returned number once the account does.
-    pub(super) fn hold(&mut self, lender: &Lender, new_bytes: u64) -> u64 {
+    pub(super) fn hold(&mut self, lender: &Lender, new_bytes: u64, at: Option<Instant>) -> u64 {
         let held = self.held();
+        (self.earned).holds(self.assembler.bytes_read(), self.end, at);
         let covered = self.loan.covered(held - new_bytes);
         self.loan.hold(lender, held);
         if !self.final_offset_unknown() {
             self.loan.close(held);
         }
         self.loan.covered(held) - covered
+    }
+
+    pub(super) fn weigh(&mut self, lender: &Lender) -> bool {
+        self.loan.weigh(lender, self.assembler.memory() as u64)
+    }
+
+    /// XRAY-PATCH 47: whether the reader waits for `frame`, so that it is not held.
+    pub(super) fn is_wanted(&self, frame: &frame::Stream) -> bool {
+        let read = self.assembler.bytes_read();
+        let end = frame.offset + frame.data.len() as u64;
+        let is_next = frame.offset <= read && !self.assembler.has_next();
+        self.stopped || !self.is_receiving() || end <= read || is_next
     }
 
     /// XRAY-PATCH 47: what the account answers for of the unread bytes.
@@ -284,6 +297,16 @@ impl Recv {
     pub(super) fn announced_max(&self, stream_receive_window: u64) -> u64 {
         (self.assembler.bytes_read() + self.window(stream_receive_window))
             .max(self.sent_max_stream_data)
+    }
+
+    pub(super) fn held_past_gap_since(&self, then: Instant) -> Option<u64> {
+        let waits = self.has_stood_since(then) && !self.assembler.has_next();
+        waits.then(|| self.loan.taken())
+    }
+
+    pub(super) fn has_stood_since(&self, then: Instant) -> bool {
+        self.earned
+            .has_stood_since(self.assembler.bytes_read(), then)
     }
 
     pub(super) fn held(&self) -> u64 {
@@ -383,7 +406,7 @@ impl Recv {
         // reset streams during read, but it's unclear if there's any benefit to retaining data for
         // reset streams.
         self.assembler.clear();
-        self.loan.close(0);
+        self.loan.release();
         Ok(true)
     }
 
@@ -520,6 +543,7 @@ impl<'a> Chunks<'a> {
                 } else {
                     rs.earned.ran_dry();
                     rs.unread_since = None;
+                    (rs.earned).holds(rs.assembler.bytes_read(), rs.end, None);
                     // We don't need a distinct `ChunksState` variant for a blocked stream because
                     // retrying a read harmlessly re-traces our steps back to returning
                     // `Err(Blocked)` again. The buffers can't refill and the stream's own state
@@ -582,6 +606,9 @@ impl<'a> Chunks<'a> {
             self.pending.max_data |= raised;
             should_transmit |= announce | raised;
             rs.settle();
+            if let Some(lender) = &self.streams.lender {
+                rs.weigh(lender);
+            }
             covered = rs.covered();
             if self.read > 0 && rs.unread_since.is_some() {
                 rs.unread_since = (rs.held() > 0).then(Instant::now);
