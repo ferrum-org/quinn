@@ -1272,7 +1272,13 @@ impl StreamsState {
     /// XRAY-PATCH 66: see [`crate::Connection::allow_receiving`].
     pub(crate) fn refuses(&mut self, frame: &frame::Stream, now: Instant) -> bool {
         const TAKES_ONE_IN: Duration = Duration::from_millis(50);
-        if self.may_receive > 0 || frame.data.is_empty() {
+        let is_awaited = match self.recv.get(&frame.id) {
+            Some(Some(rs)) => (rs.as_open_recv())
+                .is_none_or(|rs| rs.stopped || frame.offset <= rs.assembler.bytes_read()),
+            Some(None) => frame.offset == 0,
+            None => true,
+        };
+        if self.may_receive > 0 || frame.data.is_empty() || is_awaited {
             return false;
         }
         if (self.took_past_it).is_none_or(|at| now.saturating_duration_since(at) >= TAKES_ONE_IN) {

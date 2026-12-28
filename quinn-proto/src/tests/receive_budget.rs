@@ -530,6 +530,32 @@ fn data_past_what_is_allowed_is_not_acknowledged_and_comes_again() {
 }
 
 #[test]
+fn a_packet_let_in_past_what_is_allowed_is_let_in_whole() {
+    let _guard = subscribe();
+    let (mut pair, client, server) = pair_on(&Pool::new(0), 1 << 20, 4 << 20);
+    let streams = [0; 3].map(|_| pair.client_streams(client).open(Dir::Uni).unwrap());
+    for s in streams {
+        write(&mut pair, client, s, 1);
+        assert_eq!(read(&mut pair, server, s, usize::MAX), 1);
+    }
+    pair.server_conn_mut(server).allow_receiving(0);
+    let mut held = 0;
+    let mut send = |pair: &mut Pair, adds: u64| {
+        for s in streams {
+            assert_eq!(pair.client_send(client, s).write(&[7; 100]), Ok(100));
+        }
+        pair.drive_client();
+        pair.drive_server();
+        let now = pair.time;
+        held += adds;
+        assert_eq!(pair.server_conn_mut(server).unread(now).0, held);
+    };
+    send(&mut pair, 300);
+    send(&mut pair, 300);
+    send(&mut pair, 0);
+}
+
+#[test]
 fn a_connections_window_shrinks_and_comes_back_no_larger_than_the_first() {
     let _guard = subscribe();
     const FIRST: usize = 1 << 20;

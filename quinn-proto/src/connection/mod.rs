@@ -1785,9 +1785,9 @@ impl Connection {
 
     /// XRAY-PATCH 66: takes `bytes` more of stream data, then none until the next call; at first
     /// there is no limit. A packet with stream data past them is not acknowledged, as if it were
-    /// lost, so the peer slows down and sends it again. Its other frames count. One such packet
-    /// in 50 ms is taken: a peer that hears of none sends ever less often, and what it has to
-    /// tell about other streams waits too.
+    /// lost, so the peer slows down and sends it again. Its other frames count. A packet
+    /// with the next data of a stream is taken nevertheless, and one other in 50 ms: a peer that
+    /// hears of none sends ever less often, and what it has to tell about other streams waits too.
     pub fn allow_receiving(&mut self, bytes: u64) {
         self.streams.may_receive = bytes;
     }
@@ -3382,6 +3382,7 @@ impl Connection {
             self.on_heard_over_new_path(now);
         }
         let mut is_refused = false;
+        let mut is_let_in = false;
         let mut frames = frame::Iter::new(payload)?;
         while let Some(result) = frames.next() {
             let frame = result?;
@@ -3445,10 +3446,11 @@ impl Connection {
                 Frame::Crypto(frame) => {
                     self.read_crypto(SpaceId::Data, &frame, payload_len)?;
                 }
-                Frame::Stream(frame) if self.streams.refuses(&frame, now) => {
+                Frame::Stream(frame) if !is_let_in && self.streams.refuses(&frame, now) => {
                     is_refused = true;
                 }
                 Frame::Stream(frame) => {
+                    is_let_in |= !frame.data.is_empty();
                     if self.streams.received(frame, payload_len)?.should_transmit() {
                         self.spaces[SpaceId::Data].pending.max_data = true;
                     }
