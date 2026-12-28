@@ -777,6 +777,12 @@ impl Connection {
         conn.inner.credit_left()
     }
 
+    /// XRAY-PATCH 66: see [`proto::Connection::unacknowledged()`]
+    pub fn unacknowledged(&self) -> u64 {
+        let conn = self.0.state.lock("unacknowledged");
+        conn.inner.unacknowledged()
+    }
+
     /// XRAY-PATCH 66: see [`proto::Connection::unread()`]
     pub fn unread(&self) -> (u64, Vec<UnreadStream>) {
         let conn = self.0.state.lock("unread");

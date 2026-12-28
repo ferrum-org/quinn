@@ -553,3 +553,16 @@ fn a_connections_window_shrinks_and_comes_back_no_larger_than_the_first() {
         assert_eq!(full(&mut pair), FIRST);
     }
 }
+
+#[test]
+fn what_uploads_keep_is_told_until_the_peer_has_it() {
+    let _guard = subscribe();
+    let pool = Pool::new(0);
+    let (mut pair, client, _) = pair_on(&pool, 256 << 10, 1 << 20);
+    let stream = pair.client_streams(client).open(Dir::Uni).unwrap();
+    let written = pair.client_send(client, stream).write(&[7; 5000]);
+    assert_eq!(written, Ok(5000));
+    assert_eq!(pair.client_conn_mut(client).unacknowledged(), 5000);
+    pair.drive();
+    assert_eq!(pair.client_conn_mut(client).unacknowledged(), 0);
+}

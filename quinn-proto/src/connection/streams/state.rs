@@ -1291,6 +1291,11 @@ impl StreamsState {
         self.local_max_data.saturating_sub(self.data_recvd)
     }
 
+    /// XRAY-PATCH 66: see [`crate::Connection::unacknowledged`].
+    pub(crate) fn unacknowledged(&self) -> u64 {
+        self.unacked_data
+    }
+
     /// XRAY-PATCH 66: see [`crate::Connection::unread`].
     pub(crate) fn unread(&self, now: Instant) -> (u64, Vec<UnreadStream>) {
         let mut bytes = 0;

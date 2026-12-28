@@ -1797,6 +1797,11 @@ impl Connection {
         self.streams.credit_left()
     }
 
+    /// XRAY-PATCH 66: how much written to streams the peer has not acknowledged, which is kept.
+    pub fn unacknowledged(&self) -> u64 {
+        self.streams.unacknowledged()
+    }
+
     /// XRAY-PATCH 66: how much the connection holds unread, and the streams whose
     /// readers leave some. With a [`TransportConfig::receive_account`] only.
     pub fn unread(&self, now: Instant) -> (u64, Vec<UnreadStream>) {
