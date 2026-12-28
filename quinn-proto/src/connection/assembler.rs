@@ -328,6 +328,16 @@ impl Assembler {
         self.buffered + self.tail.bytes.len()
     }
 
+    /// XRAY-PATCH 66: whether nothing is missing between what was read and `end`.
+    pub(super) fn has_all_to(&mut self, end: u64) -> bool {
+        self.push_tail();
+        let range = |chunk: &Buffer| (chunk.offset, chunk.offset + chunk.bytes.len() as u64);
+        let mut chunks: Vec<_> = self.data.iter().map(range).collect();
+        chunks.sort_unstable();
+        let follow = |to: u64, (from, end)| if from <= to { to.max(end) } else { to };
+        chunks.into_iter().fold(self.bytes_read, follow) >= end
+    }
+
     /// Discard all buffered data
     pub(super) fn clear(&mut self) {
         self.data.clear();

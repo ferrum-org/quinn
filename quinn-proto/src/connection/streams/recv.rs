@@ -9,7 +9,7 @@ use super::state::get_or_insert_recv;
 use super::{ClosedStream, Retransmits, ShouldTransmit, StreamId, StreamsState};
 use crate::connection::assembler::{Assembler, Chunk, IllegalOrderedRead};
 use crate::connection::streams::state::StreamRecv;
-use crate::{Duration, Instant, TIMER_GRANULARITY, TransportError, VarInt, frame};
+use crate::{Dir, Duration, Instant, TIMER_GRANULARITY, TransportError, VarInt, frame};
 
 #[derive(Debug, Default)]
 pub(super) struct Recv {
@@ -278,6 +278,25 @@ impl Recv {
         }
     }
 
+    /// XRAY-PATCH 66: how much more the peer may send.
+    pub(super) fn may_come(&self) -> u64 {
+        match self.can_send_flow_control() {
+            true => self.sent_max_stream_data.saturating_sub(self.end),
+            false => 0,
+        }
+    }
+
+    /// XRAY-PATCH 66: lets go of what there is if more was to come.
+    pub(super) fn forget_unfinished(&mut self) {
+        if (self.final_offset()).is_some_and(|end| self.assembler.has_all_to(end)) {
+            return;
+        }
+        self.assembler.clear();
+        self.fills_to = 0;
+        self.loan.close(0);
+        self.earned.stop_pacing();
+    }
+
     /// Records that a `MAX_STREAM_DATA` announcing a certain window was sent
     ///
     /// This will suppress enqueuing further `MAX_STREAM_DATA` frames unless
@@ -487,7 +506,11 @@ impl<'a> Chunks<'a> {
                     self.streams.stream_recv_freed(self.id, recv);
                     Ok(None)
                 } else {
-                    rs.earned.ran_dry();
+                    if rs.earned.ran_dry() && self.id.dir() == Dir::Bi {
+                        if let Some(lender) = &self.streams.lender {
+                            lender.changed(0);
+                        }
+                    }
                     // We don't need a distinct `ChunksState` variant for a blocked stream because
                     // retrying a read harmlessly re-traces our steps back to returning
                     // `Err(Blocked)` again. The buffers can't refill and the stream's own state
@@ -523,6 +546,9 @@ impl<'a> Chunks<'a> {
         // recorded by `stream_freed` calls in `next`.
         let mut should_transmit = self.streams.queue_max_stream_id(self.pending);
 
+        if let Some(lender) = self.streams.lender.as_ref().filter(|_| self.read > 0) {
+            lender.changed(self.read);
+        }
         let mut covered = 0;
         // If the stream hasn't finished, we may need to issue stream-level flow control credit
         if let ChunksState::Readable(mut rs) = state {

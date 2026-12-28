@@ -1449,8 +1449,9 @@ Several connections promise more together than one does (Chrome's Initial gives
 each 15 MiB), so two more calls let the application keep them all within one sum:
 
 - `limit_receive_window` lowers the connection's window. Credit already given
-  stays, and is not renewed until the reader is back under the new window. The
-  first window is the most it can be raised to again.
+  stays, and is not renewed until the reader is back under the new window. It may
+  raise the window past the first one: a live reader needs credit beside streams
+  whose readers stopped. From the first call on the window does not tune itself.
 - `allow_receiving` says how much more stream data the connection takes at all,
   given credit or not. A stream whose reader took something in the last 500 ms, or waits, still
   gets 256 KiB ahead of it: packets come in bursts, and with each refused but the
@@ -1458,22 +1459,36 @@ each 15 MiB), so two more calls let the application keep them all within one sum
   A packet with stream data past it is processed but for
   that data and is not acknowledged. The peer sees a loss: it slows down and
   sends the data again. ACKs, resets and flow control still count, which they do
-  not if the socket is not read. One packet past it is taken in 50 ms (up to
-  30 KB/s): with nothing acknowledged the peer's PTO doubles up to tens of
+  not if the socket is not read. One packet past it is taken in 50 ms, then after
+  twice the time as long as nobody reads, up to 2 s if a reader waits and 16 s if
+  none does: with nothing acknowledged the peer's PTO doubles up to tens of
   seconds, its window updates wait for that, and uploads on the connection stood
   still for 20 s. What the peer sends in vain is the price, so this is a last
   resort, for credit that cannot be taken back.
 
+An application need not poll for all that: `ReceiveAccount::changed` tells that
+bytes came or were taken, or that a reader began to wait. It is called with the
+connection locked, so it may only wake somebody.
+
+A lost connection keeps what its streams hold for as long as the application
+keeps them. `forget_unfinished` lets go of all but the streams that came whole;
+the readers of the others get the connection's error at once. A `RecvStream`
+dropped after the loss gives back what it held, though others keep the connection.
+
 Tests, in `tests::receive_budget`:
 `what_is_unread_is_told_by_stream_and_the_window_follows_the_reader`,
-`a_connections_window_shrinks_and_comes_back_no_larger_than_the_first`,
+`a_connections_window_shrinks_and_grows_as_told`,
+`a_window_that_was_limited_does_not_tune_itself`,
 `data_past_what_is_allowed_is_not_acknowledged_and_comes_again`,
-`a_reader_goes_on_past_what_is_allowed`.
+`a_reader_goes_on_past_what_is_allowed`,
+`a_peer_with_data_nobody_takes_falls_quiet_and_goes_on_once_someone_does`,
+`a_lost_connection_keeps_what_came_whole_and_nothing_else`; in quinn's `tests`:
+`a_stream_of_a_lost_connection_gives_back_what_it_held`.
 
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (474 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (477 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

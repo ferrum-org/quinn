@@ -15,7 +15,7 @@ use crate::{
 };
 
 mod budget;
-pub use budget::{ReceiveAccount, UnreadStream};
+pub use budget::{ReceiveAccount, Unread, UnreadStream};
 
 mod recv;
 pub use recv::{Chunks, ReadError, ReadableError};
@@ -155,7 +155,11 @@ impl RecvStream<'_> {
         };
         let stream = get_or_insert_recv(initial)(entry.get_mut());
 
+        let kept = stream.kept();
         let (read_credits, stop_sending) = stream.stop()?;
+        if let Some(lender) = &self.state.lender {
+            lender.changed(kept);
+        }
         if stop_sending.should_transmit() {
             self.pending.stop_sending.push(frame::StopSending {
                 id: self.id,

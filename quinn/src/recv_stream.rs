@@ -553,13 +553,16 @@ impl Drop for RecvStream {
         // clean up any previously registered wakers
         conn.blocked_readers.remove(&self.stream);
 
-        if conn.error.is_some() || (self.is_0rtt && conn.check_0rtt().is_err()) {
+        if self.is_0rtt && conn.check_0rtt().is_err() {
             return;
         }
 
         // Ignore ClosedStream errors
+        // XRAY-PATCH 66: a lost connection's stream too, others may still hold the connection.
         let _ = conn.inner.recv_stream(self.stream).stop(0u32.into());
-        conn.wake();
+        if conn.error.is_none() {
+            conn.wake();
+        }
     }
 }
 

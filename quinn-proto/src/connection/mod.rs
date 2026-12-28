@@ -96,7 +96,7 @@ pub use streams::StreamsState;
 use streams::StreamsState;
 pub use streams::{
     Chunks, ClosedStream, FinishError, ReadError, ReadableError, ReceiveAccount, RecvStream,
-    SendStream, ShouldTransmit, StreamEvent, Streams, UnreadStream, WriteError, Written,
+    SendStream, ShouldTransmit, StreamEvent, Streams, Unread, UnreadStream, WriteError, Written,
 };
 
 mod timer;
@@ -1773,8 +1773,9 @@ impl Connection {
         }
     }
 
-    /// XRAY-PATCH 66: the connection's window from now on, the first one at the most. Credit
-    /// the peer has past it stays and is not renewed. Returns whether there is more to announce.
+    /// XRAY-PATCH 66: the connection's window from now on; it does not tune itself any more.
+    /// Credit the peer has past it stays and is not renewed. Returns whether there is more to
+    /// announce.
     pub fn limit_receive_window(&mut self, limit: u64) -> bool {
         let raised = self.streams.limit_receive_window(limit);
         if raised {
@@ -1789,8 +1790,10 @@ impl Connection {
     /// is taken nevertheless if its data is the next of a stream or fills a gap before what was
     /// allowed, which [`Self::unread()`] counts already. So is one other in 50 ms: a peer that
     /// hears of none sends ever less often, and what it has to tell about other streams waits too.
+    /// While nobody reads, the next is let in after twice the time, up to 2 s if a reader waits
+    /// and 16 s if none does.
     pub fn allow_receiving(&mut self, bytes: u64) {
-        self.streams.may_receive = bytes;
+        self.streams.allow_receiving(bytes);
     }
 
     /// XRAY-PATCH 66: how much more the peer may send on all streams together.
@@ -1810,8 +1813,14 @@ impl Connection {
 
     /// XRAY-PATCH 66: how much the connection holds unread, and the streams whose
     /// readers leave some. With a [`TransportConfig::receive_account`] only.
-    pub fn unread(&self, now: Instant) -> (u64, Vec<UnreadStream>) {
+    pub fn unread(&self, now: Instant) -> Unread {
         self.streams.unread(now)
+    }
+
+    /// XRAY-PATCH 66: for a lost connection: lets go of what came on streams that did not
+    /// come whole. Their readers get the error the connection was lost with at once.
+    pub fn forget_unfinished(&mut self) {
+        self.streams.forget_unfinished();
     }
 
     fn on_ack_received(

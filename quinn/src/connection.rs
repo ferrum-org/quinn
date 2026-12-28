@@ -28,8 +28,8 @@ use crate::{
     udp_transmit,
 };
 use proto::{
-    ConnectionError, ConnectionHandle, ConnectionStats, Dir, Side, StreamEvent, StreamId,
-    UnreadStream, congestion::Controller,
+    ConnectionError, ConnectionHandle, ConnectionStats, Dir, Side, StreamEvent, StreamId, Unread,
+    congestion::Controller,
 };
 
 /// In-progress connection attempt future
@@ -790,9 +790,15 @@ impl Connection {
     }
 
     /// XRAY-PATCH 66: see [`proto::Connection::unread()`]
-    pub fn unread(&self) -> (u64, Vec<UnreadStream>) {
+    pub fn unread(&self) -> Unread {
         let conn = self.0.state.lock("unread");
         conn.inner.unread(Instant::now())
+    }
+
+    /// XRAY-PATCH 66: see [`proto::Connection::forget_unfinished()`]
+    pub fn forget_unfinished(&self) {
+        let mut conn = self.0.state.lock("forget_unfinished");
+        conn.inner.forget_unfinished();
     }
 
     /// XRAY-PATCH 66: [`RecvStream::stop`] for one who does not have the stream; its

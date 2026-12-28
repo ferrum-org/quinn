@@ -33,6 +33,26 @@ pub trait ReceiveAccount: Debug + Send + Sync {
         let _ = (had, wants);
         None
     }
+    /// XRAY-PATCH 66: `bytes` came or were taken, or with 0 a reader has begun to
+    /// wait: [`Connection::unread`] tells something else now.
+    ///
+    /// [`Connection::unread`]: crate::Connection::unread
+    fn changed(&self, bytes: u64) {
+        let _ = bytes;
+    }
+}
+
+/// XRAY-PATCH 66: what a connection holds unread ([`Connection::unread`]).
+///
+/// [`Connection::unread`]: crate::Connection::unread
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Unread {
+    /// All of it.
+    pub bytes: u64,
+    /// The streams whose readers leave some.
+    pub streams: Vec<UnreadStream>,
+    /// Whether the reader of a bidirectional stream waits for data.
+    pub is_awaited: bool,
 }
 
 /// XRAY-PATCH 66: a stream whose reader leaves what there is ([`Connection::unread`]).
@@ -44,6 +64,8 @@ pub struct UnreadStream {
     pub id: StreamId,
     /// Its unread bytes.
     pub held: u64,
+    /// How much more its peer may send on it.
+    pub may_come: u64,
     /// How long its reader has taken nothing.
     pub idle: Duration,
     /// How much it took in the last second.
@@ -99,6 +121,11 @@ pub(super) struct Lender {
 }
 
 impl Lender {
+    /// XRAY-PATCH 66: see [`ReceiveAccount::changed`].
+    pub(super) fn changed(&self, bytes: u64) {
+        self.account.changed(bytes);
+    }
+
     pub(super) fn new(account: Arc<dyn ReceiveAccount>, receive_window: u64) -> Self {
         Self {
             account,
@@ -152,11 +179,12 @@ impl Earned {
     }
 
     /// The reader has read all there was.
-    pub(super) fn ran_dry(&mut self) {
-        self.is_dry = true;
+    pub(super) fn ran_dry(&mut self) -> bool {
+        let was_dry = mem::replace(&mut self.is_dry, true);
         if self.window >= FREELY {
             self.dry_since.get_or_insert_with(Instant::now);
         }
+        !was_dry
     }
 
     /// The socket gave the stream's next data at `at`.
