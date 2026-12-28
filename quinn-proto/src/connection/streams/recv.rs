@@ -31,11 +31,9 @@ pub(super) struct Recv {
     /// XRAY-PATCH 67: it has the stream window without earning it.
     pub(super) has_whole_window: bool,
     pub(super) taker: Option<Taker>,
-    is_slow: bool,
 }
 
 const SETTLED_AFTER: Duration = Duration::from_millis(50);
-const PATIENCE_WITH_SLOW: u32 = 3;
 
 pub(super) struct Taker {
     taken: Box<dyn Fn() -> u64 + Send + Sync>,
@@ -47,10 +45,10 @@ impl Taker {
         Self { taken, seen: None }
     }
 
-    fn look(&mut self, now: Instant) -> Option<bool> {
+    fn has_taken(&mut self, now: Instant) -> bool {
         let taken = (self.taken)();
-        let (_, before) = self.seen.replace((now, taken))?;
-        Some(taken != before)
+        let before = self.seen.replace((now, taken));
+        before.is_none_or(|(_, before)| taken != before)
     }
 }
 
@@ -76,7 +74,6 @@ impl Recv {
             unread_since: None,
             has_whole_window: false,
             taker: None,
-            is_slow: false,
         })
     }
 
@@ -95,7 +92,6 @@ impl Recv {
         self.unread_since = None;
         self.has_whole_window = false;
         self.taker = None;
-        self.is_slow = false;
     }
 
     /// Process a STREAM frame
@@ -298,31 +294,19 @@ impl Recv {
     }
 
     pub(super) fn look_at_reader(&mut self, now: Option<Instant>) {
-        let (Some(taker), Some(now), Some(since)) = (&mut self.taker, now, self.unread_since)
-        else {
+        let (Some(taker), Some(now), Some(since)) = (&self.taker, now, self.unread_since) else {
             return;
         };
         if since + SETTLED_AFTER <= now && taker.seen.is_none_or(|(at, _)| at < since) {
-            taker.look(now);
+            self.ask_reader(now);
         }
     }
 
-    pub(super) fn ask_reader(&mut self, now: Instant, after: Duration) {
-        let patience = self.patience(after);
-        let is_due = (self.unread_since).is_some_and(|since| since + patience <= now);
-        if let Some(taker) = self.taker.as_mut().filter(|_| is_due) {
-            let has_taken = taker.look(now);
-            if has_taken != Some(false) {
-                self.is_slow |= has_taken.is_some();
-                self.unread_since = Some(now);
+    pub(super) fn ask_reader(&mut self, now: Instant) {
+        if let (Some(taker), Some(since)) = (&mut self.taker, &mut self.unread_since) {
+            if taker.has_taken(now) {
+                *since = now;
             }
-        }
-    }
-
-    pub(super) fn patience(&self, after: Duration) -> Duration {
-        match self.is_slow {
-            true => after * PATIENCE_WITH_SLOW,
-            false => after,
         }
     }
 

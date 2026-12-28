@@ -1790,9 +1790,11 @@ impl Connection {
     fn watch_unread(&mut self, now: Instant) {
         if let Some(after) = self.config.stop_unread_after {
             if self.streams.is_short_of_credit() && self.timers.get(Timer::Unread).is_none() {
+                self.streams.ask_readers(now);
+                let looks_again = now + self.idle_timeout.unwrap_or(after) / 2;
                 let next = match self.streams.longest_unread(now, after) {
                     Ok(_) => now,
-                    Err(next) => next.unwrap_or(now + after),
+                    Err(next) => next.unwrap_or(looks_again).min(looks_again),
                 };
                 self.timers.set(Timer::Unread, next);
             }
@@ -1804,7 +1806,7 @@ impl Connection {
             return;
         };
         if self.streams.is_short_of_credit() {
-            self.streams.ask_readers(now, after);
+            self.streams.ask_readers(now);
         }
         while self.streams.is_short_of_credit() {
             let Ok(id) = self.streams.longest_unread(now, after) else {
@@ -1813,6 +1815,9 @@ impl Connection {
             debug!(%id, "stopping a stream nobody reads: the others have no credit left");
             let _ = self.recv_stream(id).stop(0u32.into());
             self.cover_waiting();
+        }
+        if self.side.is_client() && self.streams.is_short_of_credit() {
+            self.ping();
         }
         self.watch_unread(now);
     }

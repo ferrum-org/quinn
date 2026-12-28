@@ -1454,13 +1454,18 @@ The timer runs only while credit is short.
 a relay reads a stream only once its own reader, an app behind a TCP socket, has
 made room, so one that takes 12 KB/s may leave the stream alone for longer than
 the given time. The counter says how much that reader has taken. It is looked at
-50 ms after the stream was last read (a frame has to come for it) and again when the
-stream is about to be stopped (`Recv::look_at_reader`, `Recv::ask_reader`): if it
-moved, or was not looked at before, the stream gets the given time anew, and three
-times as long from then on if it moved: a TCP window over loopback opens by 64 KiB, so
-such a reader may be seen to take something every 5 s only. A slow
+50 ms after the stream was last read (a frame has to come for it), when credit gets
+short and every half of the idle timeout from then on (`Recv::look_at_reader`,
+`Recv::ask_reader`): whenever it moved, or was not looked at before, the given time
+starts anew. So the time has to be longer than such a reader is ever seen to take
+nothing: a TCP window that was shut opens by a sixteenth of the receive buffer, and with
+Linux's 6 MiB that was seen to take up to 57 s at 0.1 Mbit/s and 115 s at 0.05. A slow
 reader may so hold its window of a connection without an account for as long as
 it reads, as it does without this patch.
+
+With no credit left nothing may cross the connection, and it would end by its idle
+timeout, live streams with it, before the given time is over: a client sends a
+PING at each of those looks.
 
 A server's connection that ends, by the idle timeout or by the peer's close, stops
 the uploads that lack their end and were left unread for the idle timeout or for 1 s
@@ -1492,6 +1497,7 @@ a stream keeps slices of the batches, as without an account.
 Tests: `connection::assembler::test::slices_and_copies_of_one_stream_mix`,
 `tests::receive_budget::streams_nobody_reads_are_stopped_one_at_a_time_and_only_for_want_of_credit`,
 `tests::receive_budget::a_reader_that_takes_seldom_is_not_given_up_for_one_that_takes_nothing`,
+`tests::receive_budget::a_connection_whose_credit_is_all_unread_lives_until_a_stream_is_stopped`,
 `tests::receive_budget::a_client_that_is_gone_gives_the_account_its_unread_uploads_back`,
 `tests::receive_budget::a_few_streams_get_the_whole_window_at_once_and_the_rest_earn_it`,
 `tests::receive_budget::unread_data_is_counted_only_once_it_takes_a_quarter_of_the_connections_window`.
@@ -1499,7 +1505,7 @@ Tests: `connection::assembler::test::slices_and_copies_of_one_stream_mix`,
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (478 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (479 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

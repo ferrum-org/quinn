@@ -528,6 +528,7 @@ fn a_reader_that_takes_seldom_is_not_given_up_for_one_that_takes_nothing() {
     };
 
     let (slow, left) = (open(&mut pair, 0), open(&mut pair, 1));
+    pair.time += 4 * AFTER;
     write(&mut pair, client, slow, FULL / 2);
     write(&mut pair, client, left, FULL / 2);
     wait(&mut pair, 11, 0);
@@ -536,11 +537,39 @@ fn a_reader_that_takes_seldom_is_not_given_up_for_one_that_takes_nothing() {
 
     let other = open(&mut pair, 2);
     write(&mut pair, client, other, FULL / 2);
-    wait(&mut pair, 11, 2);
+    wait(&mut pair, 1, 2);
     assert!(!is_stopped(&mut pair, slow));
-    wait(&mut pair, 15, 2);
+    wait(&mut pair, 7, 2);
     assert!(is_stopped(&mut pair, slow));
     assert!(!is_stopped(&mut pair, other));
+}
+
+#[test]
+fn a_connection_whose_credit_is_all_unread_lives_until_a_stream_is_stopped() {
+    let _guard = subscribe();
+    const AFTER: Duration = Duration::from_secs(120);
+    const FULL: usize = 1 << 20;
+    let mut transport = TransportConfig::default();
+    transport
+        .stream_receive_window((FULL as u32).into())
+        .receive_window((FULL as u32).into())
+        .max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()))
+        .stop_unread_after(Some(AFTER));
+    let mut config = client_config();
+    config.transport_config(Arc::new(transport));
+    let mut pair = Pair::default();
+    let (client, server) = pair.connect_with(config);
+    let left = pair.server_streams(server).open(Dir::Uni).unwrap();
+    while pair.server_send(server, left).write(&[0; 1 << 10]).is_ok() {
+        pair.drive();
+    }
+    for _ in 0..AFTER.as_secs() {
+        assert_eq!(pair.server_send(server, left).stopped(), Ok(None));
+        pair.time += Duration::from_secs(1);
+        pair.drive();
+    }
+    assert!(!pair.client_conn_mut(client).is_closed());
+    assert_ne!(pair.server_send(server, left).stopped(), Ok(None));
 }
 
 #[test]

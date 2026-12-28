@@ -1310,10 +1310,10 @@ impl StreamsState {
         self.local_max_data.saturating_sub(self.data_recvd) < self.receive_window / 8
     }
 
-    pub(crate) fn ask_readers(&mut self, now: Instant, after: Duration) {
+    pub(crate) fn ask_readers(&mut self, now: Instant) {
         let open = self.recv.values_mut().flatten();
         for rs in open.filter_map(StreamRecv::as_open_recv_mut) {
-            rs.ask_reader(now, after);
+            rs.ask_reader(now);
         }
     }
 
@@ -1340,7 +1340,7 @@ impl StreamsState {
             self.recv.iter().filter_map(|(&id, rs)| {
                 let rs = rs.as_ref()?.as_open_recv()?;
                 let since = rs.unread_since.filter(|_| rs.held() > 0)?;
-                Some((id, rs.held(), since, since + rs.patience(after)))
+                Some((id, rs.held(), since, since + after))
             })
         };
         unread()
