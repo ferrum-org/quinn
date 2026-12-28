@@ -394,6 +394,7 @@ impl StreamsState {
                 self.on_stream_frame(true, id);
                 return Ok(self.is_credit_due());
             }
+            rs.look_at_reader(self.received_at);
             let covered = self.lender.as_ref().map(|lender| {
                 if is_next {
                     rs.earned.arrived(self.received_at);
@@ -1300,6 +1301,25 @@ impl StreamsState {
     /// XRAY-PATCH 67: whether unread data leaves the peer little to send any other.
     pub(crate) fn is_short_of_credit(&self) -> bool {
         self.local_max_data.saturating_sub(self.data_recvd) < self.receive_window / 8
+    }
+
+    pub(crate) fn ask_readers(&mut self, now: Instant, after: Duration) {
+        let open = self.recv.values_mut().flatten();
+        for rs in open.filter_map(StreamRecv::as_open_recv_mut) {
+            rs.ask_reader(now, after);
+        }
+    }
+
+    pub(crate) fn left_unfinished(&self, now: Instant, left_for: Duration) -> Vec<StreamId> {
+        let is_left = |rs: &Recv| {
+            let is_stale = rs.unread_since.is_some_and(|since| since + left_for <= now);
+            is_stale && rs.held() > 0 && rs.final_offset_unknown()
+        };
+        let open = self.recv.iter().filter_map(|(&id, rs)| {
+            let rs = rs.as_ref()?.as_open_recv()?;
+            is_left(rs).then_some(id)
+        });
+        open.collect()
     }
 
     /// XRAY-PATCH 67: the stream that has held the most for the longest, of those not

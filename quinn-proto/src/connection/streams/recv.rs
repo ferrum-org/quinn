@@ -30,6 +30,32 @@ pub(super) struct Recv {
     pub(super) unread_since: Option<Instant>,
     /// XRAY-PATCH 67: it has the stream window without earning it.
     pub(super) has_whole_window: bool,
+    pub(super) taker: Option<Taker>,
+}
+
+const SETTLED_AFTER: Duration = Duration::from_millis(50);
+
+pub(super) struct Taker {
+    taken: Box<dyn Fn() -> u64 + Send + Sync>,
+    seen: Option<(Instant, u64)>,
+}
+
+impl Taker {
+    pub(super) fn new(taken: Box<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        Self { taken, seen: None }
+    }
+
+    fn look(&mut self, now: Instant) -> Option<bool> {
+        let taken = (self.taken)();
+        let (_, before) = self.seen.replace((now, taken))?;
+        Some(taken != before)
+    }
+}
+
+impl std::fmt::Debug for Taker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Taker").field(&self.seen).finish()
+    }
 }
 
 impl Recv {
@@ -47,6 +73,7 @@ impl Recv {
             awaits_room: false,
             unread_since: None,
             has_whole_window: false,
+            taker: None,
         })
     }
 
@@ -64,6 +91,7 @@ impl Recv {
         self.awaits_room = false;
         self.unread_since = None;
         self.has_whole_window = false;
+        self.taker = None;
     }
 
     /// Process a STREAM frame
@@ -262,6 +290,25 @@ impl Recv {
         match self.is_receiving() && !self.stopped {
             true => self.end - self.assembler.bytes_read(),
             false => 0,
+        }
+    }
+
+    pub(super) fn look_at_reader(&mut self, now: Option<Instant>) {
+        let (Some(taker), Some(now), Some(since)) = (&mut self.taker, now, self.unread_since)
+        else {
+            return;
+        };
+        if since + SETTLED_AFTER <= now && taker.seen.is_none_or(|(at, _)| at < since) {
+            taker.look(now);
+        }
+    }
+
+    pub(super) fn ask_reader(&mut self, now: Instant, after: Duration) {
+        let is_due = self.unread_since.is_some_and(|since| since + after <= now);
+        if let Some(taker) = self.taker.as_mut().filter(|_| is_due) {
+            if taker.look(now) != Some(false) {
+                self.unread_since = Some(now);
+            }
         }
     }
 

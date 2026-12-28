@@ -1476,7 +1476,11 @@ impl Connection {
                         );
                         self.error = Some(ConnectionError::TimedOut);
                     }
-                    _ => self.kill(ConnectionError::TimedOut),
+                    _ => {
+                        let silence = self.idle_timeout.unwrap_or_default();
+                        self.drop_left_uploads(now, silence);
+                        self.kill(ConnectionError::TimedOut)
+                    }
                 },
                 Timer::KeepAlive => {
                     trace!("sending keep-alive");
@@ -1799,6 +1803,9 @@ impl Connection {
         let Some(after) = self.config.stop_unread_after else {
             return;
         };
+        if self.streams.is_short_of_credit() {
+            self.streams.ask_readers(now, after);
+        }
         while self.streams.is_short_of_credit() {
             let Ok(id) = self.streams.longest_unread(now, after) else {
                 break;
@@ -1808,6 +1815,14 @@ impl Connection {
             self.cover_waiting();
         }
         self.watch_unread(now);
+    }
+
+    fn drop_left_uploads(&mut self, now: Instant, left_for: Duration) {
+        if self.side.is_server() && self.config.stop_unread_after.is_some() {
+            for id in self.streams.left_unfinished(now, left_for) {
+                let _ = self.recv_stream(id).stop(0u32.into());
+            }
+        }
     }
 
     fn on_ack_received(
@@ -3717,6 +3732,7 @@ impl Connection {
         self.streams.queue_max_stream_id(pending);
 
         if let Some(reason) = close {
+            self.drop_left_uploads(now, Duration::from_secs(1));
             self.error = Some(reason.into());
             self.state = State::Draining;
             self.close = true;

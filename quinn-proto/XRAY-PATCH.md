@@ -1160,6 +1160,8 @@ controller: at 5% and 100 ms nearly all news comes early, and Hysteria had
 Tests: `tests::a_packet_that_overtakes_others_measures_no_round_trip`,
 `tests::packets_that_change_places_leave_the_least_round_trip`,
 `tests::acks_that_overtook_others_measure_no_round_trip`,
+`tests::what_an_early_ack_told_of_is_not_measured_by_a_later_one`,
+`tests::a_path_that_jitters_is_measured_as_often_as_acks_come_in_order`,
 `tests::an_ack_delay_is_not_taken_off_a_packet_older_than_the_largest`,
 `tests::a_controller_hears_of_packets_whatever_numbers_the_peer_skips`,
 `tests::a_controller_hears_of_packets_as_the_acks_in_order_tell_of_them`,
@@ -1448,14 +1450,30 @@ is more. Its reader gets `ClosedStream`. While there is credit nothing is stoppe
 however long it stands. A reader that waits, past a lost packet too, leaves nothing.
 The timer runs only while credit is short.
 
-`TransportConfig::whole_windows` (0 by default; ferrum's Hysteria server has 16):
+`RecvStream::set_taker` (none by default; ferrum's Hysteria client sets it for TCP):
+a relay reads a stream only once its own reader, an app behind a TCP socket, has
+made room, so one that takes 12 KB/s may leave the stream alone for longer than
+the given time. The counter says how much that reader has taken. It is looked at
+50 ms after the stream was last read (a frame has to come for it) and again when the
+stream is about to be stopped (`Recv::look_at_reader`, `Recv::ask_reader`): if it
+moved, or was not looked at before, the stream gets the given time anew. A slow
+reader may so hold its window of a connection without an account for as long as
+it reads, as it does without this patch.
+
+A server's connection that ends, by the idle timeout or by the peer's close, stops
+the uploads that lack their end and were left unread for the idle timeout or for 1 s
+(`Connection::drop_left_uploads`): nobody will end them, and with the reader stuck at its
+target they kept the account's room until it gave up. What was received whole, and
+what is being read, is still there to read.
+
+`TransportConfig::whole_windows` (0 by default; ferrum's Hysteria has 8 on a server and 16 on a client):
 with an account a stream earns its window by doubling (§47), and an upload that
 starts at 64 KiB falls behind BBR's start: 16 MB at 150 ms took 1010 ms, not 750.
 So that many streams of the peer at a time get the raised stream window once 32 KiB
 of them were read (§33), as without an account, and take from the account only what
 they hold unread. So do all streams that the transport parameters promise the whole
 window, a client's own. Their windows follow the rule without an account. The rest
-earn theirs, so 64 uploads that stop after the first bytes hold 16 windows, not 64.
+earn theirs, so 64 uploads that stop after the first bytes hold that many windows, not 64.
 The account is not asked about a stream that holds no more than its own (§47).
 
 `TransportConfig::copy_unread_past` (0 by default; ferrum's Hysteria has 64 KiB):
@@ -1467,12 +1485,14 @@ a stream keeps slices of the batches, as without an account.
 
 Tests: `connection::assembler::test::slices_and_copies_of_one_stream_mix`,
 `tests::receive_budget::streams_nobody_reads_are_stopped_one_at_a_time_and_only_for_want_of_credit`,
+`tests::receive_budget::a_reader_that_takes_seldom_is_not_given_up_for_one_that_takes_nothing`,
+`tests::receive_budget::a_client_that_is_gone_gives_the_account_its_unread_uploads_back`,
 `tests::receive_budget::a_few_streams_get_the_whole_window_at_once_and_the_rest_earn_it`.
 
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (470 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (477 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

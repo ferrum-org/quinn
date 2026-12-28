@@ -19,7 +19,7 @@ pub use budget::ReceiveAccount;
 
 mod recv;
 pub use recv::{Chunks, ReadError, ReadableError};
-use recv::{Recv, WindowTuning};
+use recv::{Recv, Taker, WindowTuning};
 
 mod send;
 pub(crate) use send::{ByteSlice, BytesArray};
@@ -135,6 +135,15 @@ impl RecvStream<'_> {
     /// `ReadError::IllegalOrderedRead`.
     pub fn read(&mut self, ordered: bool) -> Result<Chunks<'_>, ReadableError> {
         Chunks::new(self.id, ordered, self.state, self.pending)
+    }
+
+    /// XRAY-PATCH 67: `taken` counts what the reader's own reader has taken of the stream so far
+    pub fn set_taker(&mut self, taken: Box<dyn Fn() -> u64 + std::marker::Send + Sync>) {
+        self.state.materialize_remote(self.id);
+        let initial = self.state.initial_recv_max_data(self.id);
+        if let Some(rs) = self.state.recv.get_mut(&self.id) {
+            get_or_insert_recv(initial)(rs).taker = Some(Taker::new(taken));
+        }
     }
 
     /// Stop accepting data on the given receive stream

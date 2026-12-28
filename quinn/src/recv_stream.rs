@@ -283,6 +283,14 @@ impl RecvStream {
         Ok(())
     }
 
+    /// XRAY-PATCH 67: `taken` counts what the reader's own reader has taken of the stream so far
+    pub fn set_taker(&mut self, taken: impl Fn() -> u64 + Send + Sync + 'static) {
+        let mut conn = self.conn.state.lock("RecvStream::set_taker");
+        conn.inner
+            .recv_stream(self.stream)
+            .set_taker(Box::new(taken));
+    }
+
     /// Check if this stream has been opened during 0-RTT.
     ///
     /// In which case any non-idempotent request should be considered dangerous at the application

@@ -491,6 +491,102 @@ fn streams_nobody_reads_are_stopped_one_at_a_time_and_only_for_want_of_credit() 
 }
 
 #[test]
+fn a_reader_that_takes_seldom_is_not_given_up_for_one_that_takes_nothing() {
+    let _guard = subscribe();
+    const AFTER: Duration = Duration::from_secs(5);
+    const FULL: usize = 1 << 20;
+    let mut transport = TransportConfig::default();
+    transport
+        .stream_receive_window((FULL as u32).into())
+        .receive_window((2 * FULL as u32).into())
+        .stop_unread_after(Some(AFTER));
+    let server = ServerConfig {
+        transport: Arc::new(transport),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let (client, server) = pair.connect();
+    let taken = [(); 3].map(|()| Arc::new(AtomicU64::new(0)));
+    let open = |pair: &mut Pair, reader: usize| {
+        let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+        assert_eq!(write(pair, client, s, FULL / 2), FULL / 2);
+        let taken = taken[reader].clone();
+        let taken = Box::new(move || taken.load(Relaxed));
+        pair.server_recv(server, s).set_taker(taken);
+        s
+    };
+    let is_stopped = |pair: &mut Pair, s| pair.client_send(client, s).stopped() != Ok(None);
+    let wait = |pair: &mut Pair, seconds: u64, reader: usize| {
+        for second in 0..seconds {
+            if second % 4 == 0 {
+                taken[reader].fetch_add(1, Relaxed);
+            }
+            pair.time += Duration::from_secs(1);
+            pair.client_conn_mut(client).ping();
+            pair.drive();
+        }
+    };
+
+    let (slow, left) = (open(&mut pair, 0), open(&mut pair, 1));
+    write(&mut pair, client, slow, FULL / 2);
+    write(&mut pair, client, left, FULL / 2);
+    wait(&mut pair, 11, 0);
+    assert!(is_stopped(&mut pair, left));
+    assert!(!is_stopped(&mut pair, slow));
+
+    let other = open(&mut pair, 2);
+    write(&mut pair, client, other, FULL / 2);
+    wait(&mut pair, 11, 2);
+    assert!(is_stopped(&mut pair, slow));
+    assert!(!is_stopped(&mut pair, other));
+}
+
+#[test]
+fn a_client_that_is_gone_gives_the_account_its_unread_uploads_back() {
+    let _guard = subscribe();
+    const FULL: usize = 1 << 20;
+    for says_goodbye in [false, true] {
+        let pool = Pool::new(64 << 20);
+        let mut transport = TransportConfig::default();
+        transport
+            .stream_receive_window((FULL as u32).into())
+            .receive_account(Some(Arc::new(pool.clone())))
+            .stop_unread_after(Some(Duration::from_secs(120)))
+            .whole_windows(16);
+        let server = ServerConfig {
+            transport: Arc::new(transport),
+            ..server_config()
+        };
+        let mut pair = Pair::new(Default::default(), server);
+        let (client, server) = pair.connect();
+        let left = pair.client_streams(client).open(Dir::Uni).unwrap();
+        assert_eq!(write(&mut pair, client, left, 2 * FULL), FULL);
+        let whole = pair.client_streams(client).open(Dir::Uni).unwrap();
+        assert_eq!(write(&mut pair, client, whole, FULL / 2), FULL / 2);
+        pair.client_send(client, whole).finish().unwrap();
+        pair.drive();
+        let held = || (pool.size - pool.free()) as usize;
+        assert_eq!(held(), FULL - FIRST + FULL / 2 - FIRST);
+
+        pair.time += Duration::from_secs(2);
+        if says_goodbye {
+            pair.client.connections.get_mut(&client).unwrap().close(
+                pair.time,
+                VarInt(0),
+                Bytes::new(),
+            );
+            pair.drive();
+        } else {
+            pair.time += Duration::from_secs(60);
+            pair.drive_server();
+        }
+        assert!(pair.server_conn_mut(server).is_closed());
+        assert_eq!(held(), FULL / 2 - FIRST);
+        assert_eq!(read(&mut pair, server, whole, usize::MAX), FULL / 2);
+    }
+}
+
+#[test]
 fn a_few_streams_get_the_whole_window_at_once_and_the_rest_earn_it() {
     let _guard = subscribe();
     const WHOLE: usize = 2 << 20;
