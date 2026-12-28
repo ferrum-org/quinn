@@ -2626,7 +2626,6 @@ impl Connection {
         &mut self,
         space: SpaceId,
         crypto: &frame::Crypto,
-        payload_len: usize,
     ) -> Result<(), TransportError> {
         let expected = if !self.state.is_handshake() {
             SpaceId::Data
@@ -2671,8 +2670,8 @@ impl Connection {
 
         space
             .crypto_stream
-            .insert(crypto.offset, crypto.data.clone(), payload_len)
-            .map_err(|_| TransportError::INTERNAL_ERROR("too many gaps in crypto stream buffer"))?;
+            .insert_uncounted(crypto.offset, &crypto.data)
+            .map_err(|_| TransportError::CRYPTO_BUFFER_EXCEEDED("too many gaps"))?;
 
         while let Some(chunk) = space.crypto_stream.read(usize::MAX, true) {
             trace!("consumed {} CRYPTO bytes", chunk.bytes.len());
@@ -3289,7 +3288,6 @@ impl Connection {
         packet: Packet,
     ) -> Result<(), TransportError> {
         debug_assert_ne!(packet.header.space(), SpaceId::Data);
-        let payload_len = packet.payload.len();
         let mut ack_eliciting = false;
         for result in frame::Iter::new(packet.payload.freeze())? {
             let frame = result?;
@@ -3308,7 +3306,7 @@ impl Connection {
                 Frame::Ping if self.shakes_hands_as_nginx() => self.repeat_handshake_flight(),
                 Frame::Padding | Frame::Ping => {}
                 Frame::Crypto(frame) => {
-                    self.read_crypto(packet.header.space(), &frame, payload_len)?;
+                    self.read_crypto(packet.header.space(), &frame)?;
                 }
                 Frame::Ack(ack) => {
                     self.on_ack_received(now, packet.header.space(), 0, true, ack)?;
@@ -3417,7 +3415,7 @@ impl Connection {
             }
             match frame {
                 Frame::Crypto(frame) => {
-                    self.read_crypto(SpaceId::Data, &frame, payload_len)?;
+                    self.read_crypto(SpaceId::Data, &frame)?;
                 }
                 // XRAY-PATCH 47
                 Frame::Stream(frame) if self.streams.has_no_room_for(&frame) => is_lost = true,

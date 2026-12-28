@@ -62,10 +62,7 @@ impl Assembler {
 
     /// Reset to the initial state
     pub(super) fn reinit(&mut self) {
-        let old_data = mem::take(&mut self.data);
         *self = Self::default();
-        self.data = old_data;
-        self.data.clear();
     }
 
     pub(super) fn ensure_ordering(&mut self, ordered: bool) -> Result<(), IllegalOrderedRead> {
@@ -90,7 +87,8 @@ impl Assembler {
 
     /// The memory the unread data takes.
     pub(super) fn memory(&self) -> usize {
-        let chunks = self.data.capacity() * mem::size_of::<Buffer>() + self.data.len() * SHARED;
+        let buffers = self.data.len() + (self.tail.size > 0) as usize;
+        let chunks = self.data.capacity() * mem::size_of::<Buffer>() + buffers * SHARED;
         self.buffered + self.pinned + self.tail.size + chunks
     }
 
@@ -114,6 +112,7 @@ impl Assembler {
         }
         if self.data.is_empty() && self.tail.bytes.is_empty() {
             self.tail.release();
+            self.data.shrink_to(KEPT_EMPTY);
         }
         loop {
             let mut chunk = self.data.peek_mut()?;
@@ -136,7 +135,9 @@ impl Assembler {
                 if start > 0 {
                     chunk.bytes.advance(start);
                     chunk.offset += start as u64;
+                    chunk.pinned += start as u32;
                     self.buffered -= start;
+                    self.pinned += start;
                 }
             }
 
@@ -144,7 +145,9 @@ impl Assembler {
                 self.bytes_read += max_length as u64;
                 let offset = chunk.offset;
                 chunk.offset += max_length as u64;
+                chunk.pinned += max_length as u32;
                 self.buffered -= max_length;
+                self.pinned += max_length;
                 Chunk::new(offset, chunk.bytes.split_to(max_length))
             } else {
                 self.bytes_read += chunk.bytes.len() as u64;
@@ -177,31 +180,16 @@ impl Assembler {
             self.buffered += size;
         }
         self.allocated = self.buffered;
-        // XRAY-PATCH 47: a span that later compactions keep has a buffer of its own, not to
-        // keep that of the others.
-        let mut small = BytesMut::new();
+        // XRAY-PATCH 47: each span has a buffer of its own, not to keep that of the others.
         let mut span: Vec<Buffer> = Vec::new();
         let mut size = 0;
-        let mut merge = |span: &mut Vec<Buffer>, size: &mut usize| {
+        let merge = |span: &mut Vec<Buffer>, size: &mut usize| {
             let first = span.first()?.offset;
-            let size = mem::take(size);
-            let mut own = BytesMut::new();
-            let buffer = match size >= min_chunk_size {
-                true => &mut own,
-                false => &mut small,
-            };
-            if buffer.capacity() < size {
-                let least = if size >= min_chunk_size {
-                    0
-                } else {
-                    SMALL_SPANS
-                };
-                *buffer = BytesMut::with_capacity(size.max(least));
-            }
+            let mut buffer = BytesMut::with_capacity(mem::take(size));
             for chunk in span.drain(..) {
                 buffer.extend_from_slice(&chunk.bytes);
             }
-            Some(Buffer::new_defragmented(first, buffer.split().freeze()))
+            Some(Buffer::new_defragmented(first, buffer.freeze()))
         };
         for chunk in buffers.into_iter().rev() {
             // bytes might be empty after try_mark_defragment
@@ -307,6 +295,18 @@ impl Assembler {
         self.compact(1, 5)
     }
 
+    /// XRAY-PATCH 47: `insert_copy` for a short stream that no account counts.
+    pub(super) fn insert_uncounted(&mut self, at: u64, bytes: &[u8]) -> Result<(), TooManyChunks> {
+        self.insert_copy(at, bytes)?;
+        if self.data.len() > 2 * MAX_UNCOUNTED_CHUNKS {
+            self.defragment();
+            if self.data.len() > MAX_UNCOUNTED_CHUNKS {
+                return Err(TooManyChunks);
+            }
+        }
+        Ok(())
+    }
+
     fn push_tail(&mut self, pinned: usize) {
         if self.tail.bytes.is_empty() {
             return;
@@ -363,7 +363,10 @@ impl Assembler {
 
     /// Discard all buffered data
     pub(super) fn clear(&mut self) {
-        self.data.clear();
+        self.data = BinaryHeap::new();
+        if let State::Unordered { recvd } = &mut self.state {
+            *recvd = RangeSet::new();
+        }
         self.tail.release();
         self.buffered = 0;
         self.allocated = 0;
@@ -435,9 +438,12 @@ impl Buffer {
             return;
         }
         self.bytes.advance(duplicate);
+        self.pinned += duplicate as u32;
         // Make sure that fragmented buffers with high utilization become defragmented and
         // defragmented buffers remain defragmented
         self.defragmented = self.defragmented || self.bytes.len() * 6 / 5 >= self.allocation_size;
+        // XRAY-PATCH 47: one cut again and again is copied before it keeps more than its bytes.
+        self.defragmented &= self.pinned as usize <= self.bytes.len();
         if self.defragmented {
             // Make sure that defragmented buffers do not contribute to over-allocation
             self.allocation_size = self.bytes.len();
@@ -499,11 +505,14 @@ pub(crate) struct TooManyChunks;
 /// if compaction cannot get the count back down to this.
 const MAX_CHUNKS: usize = 16 * 1024;
 
+/// XRAY-PATCH 47: the most distinct spans of a stream that no account counts.
+const MAX_UNCOUNTED_CHUNKS: usize = 256;
+
 /// XRAY-PATCH 47: what `Bytes` keeps on the heap beside a buffer.
 const SHARED: usize = 48;
 
-/// XRAY-PATCH 47: the least buffer for spans that the next compaction copies again.
-const SMALL_SPANS: usize = 4096;
+/// XRAY-PATCH 47: for how many chunks a stream with nothing unread keeps room.
+const KEPT_EMPTY: usize = 64;
 
 /// XRAY-PATCH 47: the most a buffer of a stream's own holds.
 const MAX_TAIL: usize = 32 * 1024;
@@ -1061,14 +1070,96 @@ mod test {
                     while x.read(usize::MAX, true).is_some() {}
                 }
                 let (heap, memory) = ((HEAP.get() - before) as usize, x.memory());
-                assert!(heap <= memory * 51 / 50 + 512, "{size}: {heap} {memory}");
+                assert!(heap <= memory, "{size}: {heap} {memory}");
                 assert!(memory <= heap * 2 + 2048, "{size}: {heap} {memory}");
                 most = most.max(memory);
             }
             assert!(most > 100 << 10, "{size}: {most}");
             x.clear();
-            assert_eq!(x.memory(), x.data.capacity() * mem::size_of::<Buffer>());
+            assert_eq!(x.memory(), 0);
         }
+    }
+
+    #[test]
+    fn a_piece_cut_by_those_before_it_does_not_keep_its_buffer_uncounted() {
+        const PIECE: u64 = 32 << 10;
+        const LEFT: u64 = 200;
+        let bytes = vec![7; PIECE as usize];
+        let mut x = Assembler::new();
+        let before = HEAP.get();
+        let start = 400 * LEFT;
+        for piece in 0..300 {
+            x.insert_copy(start - piece * LEFT, &bytes).unwrap();
+        }
+        let (heap, memory) = ((HEAP.get() - before) as usize, x.memory());
+        assert!(heap <= memory, "{heap} {memory}");
+        assert!(heap < 1 << 20, "{heap}");
+    }
+
+    #[test]
+    fn small_spans_left_by_a_compaction_do_not_keep_a_buffer_uncounted() {
+        let before = HEAP.get();
+        let streams: Vec<_> = (0..50)
+            .map(|_| {
+                let mut x = Assembler::new();
+                for _ in 0..3000 {
+                    x.insert_copy(1, &[7; 100]).unwrap();
+                }
+                x.defragment();
+                x
+            })
+            .collect();
+        let heap = (HEAP.get() - before) as usize;
+        let own = streams.capacity() * mem::size_of::<Assembler>();
+        let memory: usize = streams.iter().map(Assembler::memory).sum();
+        assert!(heap <= memory + own, "{heap} {memory} {own}");
+    }
+
+    #[test]
+    fn what_is_dropped_takes_no_memory() {
+        let filled = || {
+            let mut x = Assembler::new();
+            for piece in 0..16_000 {
+                x.insert_copy(1 + 2 * piece, &[7]).unwrap();
+            }
+            x
+        };
+        for (what, drop) in [
+            ("clear", Assembler::clear as fn(&mut Assembler)),
+            ("reinit", Assembler::reinit),
+        ] {
+            let before = HEAP.get();
+            let mut x = filled();
+            drop(&mut x);
+            assert_eq!((HEAP.get() - before, x.memory()), (0, 0), "{what}");
+        }
+        let before = HEAP.get();
+        let mut x = filled();
+        x.ensure_ordering(false).unwrap();
+        x.clear();
+        assert_eq!(HEAP.get() - before, 0, "unordered");
+    }
+
+    #[test]
+    fn what_no_account_counts_takes_little_whatever_its_gaps() {
+        const LEN: u64 = 16 << 10;
+        let before = HEAP.get();
+        let mut most = 0;
+        let mut fill = |gap: u64| {
+            let mut x = Assembler::new();
+            for k in 0..3 * LEN {
+                let at = 1 + (LEN - 1 - k % LEN) / gap * gap;
+                x.insert_uncounted(at, &[7])?;
+                most = most.max(HEAP.get() - before);
+            }
+            x.insert_uncounted(0, &[7])?;
+            let chunks = std::iter::from_fn(|| x.read(usize::MAX, true));
+            Ok::<_, TooManyChunks>(chunks.map(|chunk| chunk.bytes.len()).sum::<usize>())
+        };
+        assert_matches!(fill(2), Err(TooManyChunks));
+        assert_matches!(fill(100), Ok(2));
+        assert_matches!(fill(1), Ok(len) if len as u64 == LEN + 1);
+        assert!(most < 128 << 10, "{most}");
     }
 
     #[test]

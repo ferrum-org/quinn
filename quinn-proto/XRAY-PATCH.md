@@ -994,8 +994,9 @@ HTTP/3 connections take from the one its HTTP/2 connections do.
 - `ReceiveAccount::holds` tells the memory of all unread data as it changes: the
   buffers, their unused ends, what a small piece keeps of a larger buffer, and the
   records of the pieces (`Assembler::memory`), promised windows and the first 64 KiB of
-  a stream included. Within 2% of what the allocator was asked for. A piece of
-  2 bytes weighs about 170. A connection sums it up and tells it in steps of 16 KiB, up
+  a stream included. Never less than the allocator was asked for, whatever the size
+  and the overlap of the pieces, and up to twice that for pieces of a few bytes. What
+  the allocator adds by rounding up is not in it. A piece of 2 bytes weighs about 170. A connection sums it up and tells it in steps of 16 KiB, up
   to 32 KiB too much and never too little: told for every packet it cost an upload
   1.7% of its CPU.
   Test: `memory_is_what_the_buffers_take`.
@@ -1015,9 +1016,21 @@ HTTP/3 connections take from the one its HTTP/2 connections do.
   stood still for good.
   Tests: `a_full_account_leaves_what_nobody_waits_for_to_the_peer_and_loses_nothing`,
   `an_account_with_patience_refuses_only_streams_that_stand`.
-- A compaction gives a span that later ones keep a buffer of its own. One buffer for all
-  the spans of a compaction lived as long as the last of them, 13 times what was counted.
-  Test: `a_span_that_compactions_keep_does_not_keep_the_buffers_of_others`.
+- A compaction gives every span a buffer of its own. One buffer for all the spans of a
+  compaction lived as long as the last of them, 13 times what was counted; one of 4 KiB
+  for the small ones was not counted either, 89 KB where 18 were. A piece whose start
+  others covered is copied once it keeps more than it has. Tests:
+  `a_span_that_compactions_keep_does_not_keep_the_buffers_of_others`,
+  `small_spans_left_by_a_compaction_do_not_keep_a_buffer_uncounted`,
+  `a_piece_cut_by_those_before_it_does_not_keep_its_buffer_uncounted`.
+- A stream stopped or reset gives back the records of its pieces too, and one read to
+  the end all but 64 of them. `clear()` kept their room, 1.75 MB after 16,000 pieces, and
+  it was counted as nothing until the peer ended the stream. Test:
+  `what_is_dropped_takes_no_memory`.
+- CRYPTO data is copied out of its packets and may have 256 gaps. No account counts it,
+  the window of 16 KiB is open for as long as the connection is, and a piece of one byte
+  kept its packet: 2.4 MB for a connection. More gaps than that end the connection with
+  CRYPTO_BUFFER_EXCEEDED. Test: `what_no_account_counts_takes_little_whatever_its_gaps`.
 - An ordered read after an unordered one fails and leaves the stream. It took the
   stream away before, and what it held was never given back.
 
