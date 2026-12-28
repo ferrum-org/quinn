@@ -37,6 +37,7 @@ pub struct TransportConfig {
     pub(crate) receive_account: Option<Arc<dyn ReceiveAccount>>,
     pub(crate) stop_unread_after: Option<Duration>,
     pub(crate) whole_windows: usize,
+    pub(crate) copy_unread_past: u64,
     pub(crate) send_window: u64,
     pub(crate) send_fairness: bool,
     pub(crate) stream_packet_boundary: Option<u64>,
@@ -194,6 +195,13 @@ impl TransportConfig {
     /// only as they earn it (0 by default).
     pub fn whole_windows(&mut self, value: usize) -> &mut Self {
         self.whole_windows = value;
+        self
+    }
+
+    /// XRAY-PATCH 67: with a [`Self::receive_account`], how much a stream holds unread
+    /// before what arrives is copied out of the receive batches (0 by default: all is).
+    pub fn copy_unread_past(&mut self, value: u64) -> &mut Self {
+        self.copy_unread_past = value;
         self
     }
 
@@ -526,6 +534,7 @@ impl Default for TransportConfig {
             receive_account: None,
             stop_unread_after: None,
             whole_windows: 0,
+            copy_unread_past: 0,
             send_window: (8 * STREAM_RWND).into(),
             send_fairness: true,
             stream_packet_boundary: None,
@@ -579,6 +588,7 @@ impl fmt::Debug for TransportConfig {
             receive_account,
             stop_unread_after,
             whole_windows,
+            copy_unread_past,
             send_window,
             send_fairness,
             stream_packet_boundary,
@@ -622,6 +632,7 @@ impl fmt::Debug for TransportConfig {
             .field("receive_account", receive_account)
             .field("stop_unread_after", stop_unread_after)
             .field("whole_windows", whole_windows)
+            .field("copy_unread_past", copy_unread_past)
             .field("send_window", send_window)
             .field("send_fairness", send_fairness)
             .field("stream_packet_boundary", stream_packet_boundary)

@@ -163,6 +163,8 @@ pub struct StreamsState {
     pub(super) lender: Option<Lender>,
     /// XRAY-PATCH 67: [`TransportConfig::whole_windows`](crate::TransportConfig::whole_windows).
     pub(crate) whole_windows: usize,
+    /// XRAY-PATCH 67: [`TransportConfig::copy_unread_past`](crate::TransportConfig::copy_unread_past).
+    pub(crate) copy_unread_past: u64,
     /// The window the last stream read to its end had earned.
     earned_window: u64,
     /// How far past their own the windows of the next streams may be: what the
@@ -241,6 +243,7 @@ impl StreamsState {
             tuning: WindowTuning::default(),
             lender: None,
             whole_windows: 0,
+            copy_unread_past: 0,
             earned_window: 0,
             legacy: 0,
             awaiting_room: Vec::new(),
@@ -366,12 +369,13 @@ impl StreamsState {
         }
 
         let is_next = frame.offset <= rs.assembler.bytes_read();
+        let is_copied = self.lender.is_some() && rs.held() >= self.copy_unread_past;
         let (new_bytes, closed) = rs.ingest(
             frame,
             payload_len,
             self.data_recvd,
             self.local_max_data,
-            self.lender.is_some(),
+            is_copied,
         )?;
         self.data_recvd = self.data_recvd.saturating_add(new_bytes);
 

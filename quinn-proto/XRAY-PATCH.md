@@ -1450,13 +1450,20 @@ of them were read (§33), as without an account, and take from the account only 
 they hold unread. The rest earn theirs, so 64 uploads that stop after the first
 bytes hold eight windows, not 64.
 
-Tests: `tests::receive_budget::streams_nobody_reads_are_stopped_one_at_a_time_and_only_for_want_of_credit`,
+`TransportConfig::copy_unread_past` (0 by default; ferrum's Hysteria has 64 KiB):
+an account's data is copied out of the receive batches, so that what is counted is
+what is held (§47). For a reader that keeps up that is a copy for nothing, 3 to 5%
+of the instructions of a Hysteria server that takes uploads. Up to that much unread
+a stream keeps slices of the batches, as without an account.
+
+Tests: `connection::assembler::test::slices_and_copies_of_one_stream_mix`,
+`tests::receive_budget::streams_nobody_reads_are_stopped_one_at_a_time_and_only_for_want_of_credit`,
 `tests::receive_budget::a_few_streams_get_the_whole_window_at_once_and_the_rest_earn_it`.
 
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (468 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (469 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

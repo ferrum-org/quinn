@@ -957,6 +957,39 @@ mod test {
     }
 
     #[test]
+    fn slices_and_copies_of_one_stream_mix() {
+        let source: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        for order in 1..5 {
+            for copied in 0..64u32 {
+                let mut x = Assembler::new();
+                let mut read = Vec::new();
+                let frames: Vec<usize> = (0..source.len()).step_by(1000).collect();
+                for (group, frames) in frames.chunks(order).enumerate() {
+                    for &at in frames.iter().rev().chain(&frames[..1]) {
+                        let bytes = &source[at.saturating_sub(100)..at + 1000];
+                        let offset = at.saturating_sub(100) as u64;
+                        match copied >> ((at / 1000) % 6) & 1 {
+                            1 => x.insert_copy(offset, bytes).unwrap(),
+                            _ => (x.insert(offset, Bytes::copy_from_slice(bytes), bytes.len()))
+                                .unwrap(),
+                        }
+                    }
+                    if group % 3 == 0 {
+                        while let Some(chunk) = x.read(700, true) {
+                            read.extend_from_slice(&chunk.bytes);
+                        }
+                    }
+                }
+                while let Some(chunk) = x.read(usize::MAX, true) {
+                    read.extend_from_slice(&chunk.bytes);
+                }
+                assert!(read == source, "{order} {copied:b}");
+                assert_eq!((x.buffered, x.allocated), (0, 0));
+            }
+        }
+    }
+
+    #[test]
     fn a_read_without_a_tail_allocates_nothing() {
         let mut x = Assembler::new();
         for n in 0..8 {

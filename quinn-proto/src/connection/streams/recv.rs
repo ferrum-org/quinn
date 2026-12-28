@@ -75,7 +75,7 @@ impl Recv {
         payload_len: usize,
         received: u64,
         max_data: u64,
-        counted: bool,
+        is_copied: bool,
     ) -> Result<(u64, bool), TransportError> {
         let end = frame.offset + frame.data.len() as u64;
         if end >= 2u64.pow(62) {
@@ -105,7 +105,7 @@ impl Recv {
         // Don't bother storing data or releasing stream-level flow control credit if the stream's
         // already stopped
         if !self.stopped {
-            let inserted = match counted {
+            let inserted = match is_copied {
                 true => self.assembler.insert_copy(frame.offset, &frame.data),
                 false => (self.assembler).insert(frame.offset, frame.data, payload_len),
             };
