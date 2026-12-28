@@ -224,3 +224,47 @@ impl Drop for Loan {
         self.close(0);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LONG: Duration = Duration::from_secs(10);
+    const SMALL: u64 = 64 << 10;
+
+    fn long_in_use(window: u64) -> Earned {
+        Earned {
+            window,
+            since: Some(Instant::now() - LONG),
+            pause: LONG,
+            waited: LONG,
+            ..Earned::default()
+        }
+    }
+
+    #[test]
+    fn a_window_is_judged_by_its_own_time_bytes_and_pauses() {
+        let read_whole = |window| {
+            let mut earned = long_in_use(window);
+            earned.read(window, 0, window, Duration::ZERO);
+            assert_eq!(earned.window(), window);
+            earned
+        };
+        let mut earned = read_whole(SMALL);
+        earned.read(SMALL / 2, 0, SMALL, Duration::ZERO);
+        assert_eq!(earned.window(), SMALL);
+        earned.since = Some(Instant::now() - 2 * READ_WITHIN);
+        earned.read(1, 0, SMALL, Duration::ZERO);
+        assert_eq!(earned.window(), SMALL / 2);
+
+        let mut earned = read_whole(FREELY);
+        earned.read(FREELY, 0, FREELY, Duration::ZERO);
+        assert_eq!(earned.window(), FREELY);
+
+        let mut earned = long_in_use(SMALL);
+        earned.pause = Duration::ZERO;
+        earned.grow_past_gap(SMALL);
+        earned.read(1, 0, FREELY, Duration::ZERO);
+        assert_eq!(earned.window(), FREELY);
+    }
+}
