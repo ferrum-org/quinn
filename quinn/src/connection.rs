@@ -777,6 +777,12 @@ impl Connection {
         conn.inner.credit_left()
     }
 
+    /// XRAY-PATCH 66: see [`proto::Connection::send_credit_left()`]
+    pub fn send_credit_left(&self) -> u64 {
+        let conn = self.0.state.lock("send_credit_left");
+        conn.inner.send_credit_left()
+    }
+
     /// XRAY-PATCH 66: see [`proto::Connection::unacknowledged()`]
     pub fn unacknowledged(&self) -> u64 {
         let conn = self.0.state.lock("unacknowledged");

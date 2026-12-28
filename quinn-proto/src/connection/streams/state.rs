@@ -1307,6 +1307,11 @@ impl StreamsState {
         self.local_max_data.saturating_sub(self.data_recvd)
     }
 
+    /// XRAY-PATCH 66: see [`crate::Connection::send_credit_left`].
+    pub(crate) fn send_credit_left(&self) -> u64 {
+        self.max_data - self.data_sent
+    }
+
     /// XRAY-PATCH 66: see [`crate::Connection::unacknowledged`].
     pub(crate) fn unacknowledged(&self) -> u64 {
         self.unacked_data

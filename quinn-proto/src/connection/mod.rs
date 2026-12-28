@@ -1798,6 +1798,11 @@ impl Connection {
         self.streams.credit_left()
     }
 
+    /// XRAY-PATCH 66: how much more may be sent on all streams together.
+    pub fn send_credit_left(&self) -> u64 {
+        self.streams.send_credit_left()
+    }
+
     /// XRAY-PATCH 66: how much written to streams the peer has not acknowledged, which is kept.
     pub fn unacknowledged(&self) -> u64 {
         self.streams.unacknowledged()

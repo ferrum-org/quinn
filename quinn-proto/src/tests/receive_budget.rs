@@ -645,8 +645,11 @@ fn what_uploads_keep_is_told_until_the_peer_has_it() {
     let pool = Pool::new(0);
     let (mut pair, client, _) = pair_on(&pool, 256 << 10, 1 << 20);
     let stream = pair.client_streams(client).open(Dir::Uni).unwrap();
+    let left = pair.client_conn_mut(client).send_credit_left();
     let written = pair.client_send(client, stream).write(&[7; 5000]);
     assert_eq!(written, Ok(5000));
+    let now_left = pair.client_conn_mut(client).send_credit_left();
+    assert_eq!(left - now_left, 5000);
     assert_eq!(pair.client_conn_mut(client).unacknowledged(), 5000);
     pair.drive();
     assert_eq!(pair.client_conn_mut(client).unacknowledged(), 0);
