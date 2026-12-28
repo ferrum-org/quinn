@@ -1443,7 +1443,8 @@ extension has 50 MB for everything) needs four things:
 - To count what uploads keep in the same memory: `unacknowledged`.
 - To choose what to stop when that is not enough. `unread` tells what each stream
   holds, how long its reader has taken nothing and how much it takes a second. A
-  reader that waits for data, past a lost packet too, is not listed.
+  reader that waits for data, past a lost packet too, is not listed; what such
+  readers of bidirectional streams have read so far is `awaited_after`.
 
 Several connections promise more together than one does (Chrome's Initial gives
 each 15 MiB), so two more calls let the application keep them all within one sum:

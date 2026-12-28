@@ -776,9 +776,12 @@ fn packets_with_data_nobody_takes(is_another_awaited: bool) -> u64 {
     pair.latency = Duration::from_millis(20);
     if is_another_awaited {
         let s = pair.client_streams(client).open(Dir::Bi).unwrap();
-        write(&mut pair, client, s, 1);
-        assert_eq!(read(&mut pair, server, s, usize::MAX), 1);
+        write(&mut pair, client, s, 9);
+        assert_eq!(read(&mut pair, server, s, usize::MAX), 9);
     }
+    let now = pair.time;
+    let awaited_after = pair.server_conn_mut(server).unread(now).awaited_after;
+    assert_eq!(awaited_after, is_another_awaited.then_some(9));
     let s = pair.client_streams(client).open(Dir::Uni).unwrap();
     write(&mut pair, client, s, 1);
     assert_eq!(read(&mut pair, server, s, usize::MAX), 1);

@@ -1334,7 +1334,7 @@ impl StreamsState {
         let may_take = |at| now.saturating_duration_since(at) >= self.refusing_for;
         if self.took_past_it.is_none_or(may_take) {
             self.took_past_it = Some(now);
-            let most = match self.is_awaited() {
+            let most = match self.awaited_after().is_some() {
                 true => TAKES_ONE_IN_WHILE_AWAITED,
                 false => TAKES_ONE_IN_AT_LEAST,
             };
@@ -1366,7 +1366,7 @@ impl StreamsState {
     /// XRAY-PATCH 66: see [`crate::Connection::unread`].
     pub(crate) fn unread(&self, now: Instant) -> Unread {
         let mut unread = Unread {
-            is_awaited: self.is_awaited(),
+            awaited_after: self.awaited_after(),
             ..Unread::default()
         };
         for (&id, rs) in &self.recv {
@@ -1388,12 +1388,14 @@ impl StreamsState {
         unread
     }
 
-    fn is_awaited(&self) -> bool {
+    fn awaited_after(&self) -> Option<u64> {
         let is_dry = |rs: &Recv| rs.earned.is_dry() && rs.is_receiving() && !rs.stopped;
         (self.recv.iter())
             .filter(|(id, _)| id.dir() == Dir::Bi)
             .filter_map(|(_, rs)| rs.as_ref()?.as_open_recv())
-            .any(is_dry)
+            .filter(|rs| is_dry(rs))
+            .map(|rs| rs.assembler.bytes_read())
+            .reduce(|read, more| read + more)
     }
 
     /// XRAY-PATCH: auto-tunes `rs`'s window. quic-go's `EnsureMinimumWindowSize`

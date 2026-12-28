@@ -51,8 +51,9 @@ pub struct Unread {
     pub bytes: u64,
     /// The streams whose readers leave some.
     pub streams: Vec<UnreadStream>,
-    /// Whether the reader of a bidirectional stream waits for data.
-    pub is_awaited: bool,
+    /// What the readers of bidirectional streams who wait for data have read of them so far,
+    /// `None` if nobody waits.
+    pub awaited_after: Option<u64>,
 }
 
 /// XRAY-PATCH 66: a stream whose reader leaves what there is ([`Connection::unread`]).
