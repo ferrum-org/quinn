@@ -1786,8 +1786,9 @@ impl Connection {
     /// XRAY-PATCH 66: takes `bytes` more of stream data, then none until the next call; at first
     /// there is no limit. A packet with stream data past them is not acknowledged, as if it were
     /// lost, so the peer slows down and sends it again. Its other frames count. A packet
-    /// with the next data of a stream is taken nevertheless, and one other in 50 ms: a peer that
-    /// hears of none sends ever less often, and what it has to tell about other streams waits too.
+    /// is taken nevertheless if its data is the next of a stream or comes before what has arrived,
+    /// which [`Self::unread()`] counts without gaps. So is one other in 50 ms: a peer that hears of
+    /// none sends ever less often, and what it has to tell about other streams waits too.
     pub fn allow_receiving(&mut self, bytes: u64) {
         self.streams.may_receive = bytes;
     }

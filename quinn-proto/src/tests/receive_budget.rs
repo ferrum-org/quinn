@@ -95,6 +95,12 @@ fn write(pair: &mut Pair, client: ConnectionHandle, s: StreamId, most: usize) ->
 }
 
 fn read(pair: &mut Pair, server: ConnectionHandle, s: StreamId, most: usize) -> usize {
+    let read = read_now(pair, server, s, most);
+    pair.drive();
+    read
+}
+
+fn read_now(pair: &mut Pair, server: ConnectionHandle, s: StreamId, most: usize) -> usize {
     let mut left = most;
     let mut recv = pair.server_recv(server, s);
     if let Ok(mut chunks) = recv.read(true) {
@@ -106,7 +112,6 @@ fn read(pair: &mut Pair, server: ConnectionHandle, s: StreamId, most: usize) -> 
         }
         let _ = chunks.finalize();
     }
-    pair.drive();
     most - left
 }
 
@@ -553,6 +558,39 @@ fn a_packet_let_in_past_what_is_allowed_is_let_in_whole() {
     send(&mut pair, 300);
     send(&mut pair, 300);
     send(&mut pair, 0);
+}
+
+#[test]
+fn what_was_lost_before_data_that_arrived_is_let_in_past_what_is_allowed() {
+    let _guard = subscribe();
+    const LOST: usize = 64;
+    let (mut pair, client, server) = pair_on(&Pool::new(0), 1 << 20, 4 << 20);
+    pair.latency = Duration::from_millis(50);
+    let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+    write(&mut pair, client, s, 256 << 10);
+    assert_eq!(read(&mut pair, server, s, usize::MAX), 256 << 10);
+    let mut sent = 0;
+    for _ in 0..LOST {
+        sent += pair.client_send(client, s).write(&[7; 1000]).unwrap();
+        pair.drive_client();
+        pair.time += Duration::from_millis(1);
+    }
+    assert!(pair.server.inbound.len() >= LOST / 2);
+    pair.server.inbound.clear();
+    sent += pair.client_send(client, s).write(&[7; 1000]).unwrap();
+    pair.drive_client();
+    pair.server_conn_mut(server).allow_receiving(1000);
+    let from = pair.time;
+    let mut got = 0;
+    while got < sent {
+        pair.step();
+        got += read_now(&mut pair, server, s, usize::MAX);
+        let took = pair.time - from;
+        assert!(
+            took < Duration::from_millis(500),
+            "{got} of {sent} in {took:?}"
+        );
+    }
 }
 
 #[test]
