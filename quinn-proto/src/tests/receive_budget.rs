@@ -730,6 +730,27 @@ fn a_packet_let_in_far_ahead_does_not_count_the_gap_before_it() {
 }
 
 #[test]
+fn a_slow_reader_gives_a_little_credit_long_before_its_first_window_is_read() {
+    let _guard = subscribe();
+    const FIRST: usize = 4 << 20;
+    const LITTLE: usize = 32 << 10;
+    let pool = Pool {
+        paced_from: Some(16 << 10),
+        ..Pool::new(0)
+    };
+    let (mut pair, client, server) = pair_on(&pool, FIRST as u32, 8 << 20);
+    let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+    assert_eq!(write(&mut pair, client, s, 2 * FIRST), FIRST);
+    let mut more = Vec::new();
+    for _ in 0..8 {
+        read(&mut pair, server, s, 128 << 10);
+        pair.drive();
+        more.push(write(&mut pair, client, s, FIRST));
+    }
+    assert_eq!(more, [0, 0, 0, LITTLE, 0, 0, 0, LITTLE]);
+}
+
+#[test]
 fn a_connections_window_shrinks_and_grows_as_told() {
     let _guard = subscribe();
     const FIRST: usize = 1 << 20;

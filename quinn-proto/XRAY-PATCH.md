@@ -1494,6 +1494,10 @@ extension has 50 MB for everything) needs four things:
   past the first one follows its reader: it asks for what the reader took in a
   second, twice, no more than the first, and gets what the account says. The
   account knows what all streams were promised that way, so it can part its room.
+  Until the reader is that close to the end of the first window it would get no credit,
+  a minute and a half at 60 KB/s with Chrome's 6 MiB, and nginx closes a stream that could
+  not be written to for 60 s (`send_timeout`). So 32 KiB more are given for every 512 KiB
+  read. Test: `a_slow_reader_gives_a_little_credit_long_before_its_first_window_is_read`.
 - To see that the connection is out of credit: `credit_left`.
 - To count what uploads keep in the same memory: `unacknowledged`.
 - To choose what to stop when that is not enough. `unread` tells what each stream
@@ -1545,7 +1549,7 @@ Tests, in `tests::receive_budget`:
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (481 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (491 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

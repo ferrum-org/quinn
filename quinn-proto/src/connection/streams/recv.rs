@@ -20,6 +20,7 @@ pub(super) struct Recv {
     pub(super) end: u64,
     /// XRAY-PATCH 66: what comes before this is taken whatever is allowed.
     pub(super) fills_to: u64,
+    announced_after: u64,
     pub(super) stopped: bool,
     /// XRAY-PATCH: the auto-tuned window, 0 until it grows past the configured one.
     window: u64,
@@ -30,6 +31,9 @@ pub(super) struct Recv {
     pub(super) awaits_room: bool,
 }
 
+const READ_FOR_A_LITTLE_CREDIT: u64 = 512 << 10;
+const A_LITTLE_CREDIT: u64 = 32 << 10;
+
 impl Recv {
     pub(super) fn new(initial_max_data: u64) -> Box<Self> {
         Box::new(Self {
@@ -38,6 +42,7 @@ impl Recv {
             sent_max_stream_data: initial_max_data,
             end: 0,
             fills_to: 0,
+            announced_after: 0,
             stopped: false,
             window: 0,
             tuning: WindowTuning::default(),
@@ -252,8 +257,8 @@ impl Recv {
             return None;
         }
         let window = self.window(most);
-        let max = self.assembler.bytes_read() + window;
-        Some(max.saturating_sub(self.sent_max_stream_data) >= window / 8)
+        let more = self.announced_max(most) - self.sent_max_stream_data;
+        Some(more >= window / 8 || more > 0 && self.has_read_much_unannounced())
     }
 
     /// The stream's window: XRAY-PATCH 47: what it earned and was lent of it,
@@ -271,8 +276,17 @@ impl Recv {
 
     /// The limit a `MAX_STREAM_DATA` frame announces.
     pub(super) fn announced_max(&self, stream_receive_window: u64) -> u64 {
+        let due = match self.has_read_much_unannounced() {
+            true => A_LITTLE_CREDIT,
+            false => 0,
+        };
         (self.assembler.bytes_read() + self.window(stream_receive_window))
-            .max(self.sent_max_stream_data)
+            .max(self.sent_max_stream_data + due)
+    }
+
+    fn has_read_much_unannounced(&self) -> bool {
+        let read = self.assembler.bytes_read() - self.announced_after;
+        self.earned.paced().is_some() && read >= READ_FOR_A_LITTLE_CREDIT
     }
 
     pub(super) fn held_past_gap_since(&self, then: Instant) -> Option<u64> {
@@ -328,6 +342,7 @@ impl Recv {
     pub(super) fn record_sent_max_stream_data(&mut self, sent_value: u64) {
         if sent_value > self.sent_max_stream_data {
             self.sent_max_stream_data = sent_value;
+            self.announced_after = self.assembler.bytes_read();
         }
     }
 
