@@ -9,7 +9,7 @@ use super::state::get_or_insert_recv;
 use super::{ClosedStream, Retransmits, ShouldTransmit, StreamId, StreamsState};
 use crate::connection::assembler::{Assembler, Chunk, IllegalOrderedRead};
 use crate::connection::streams::state::StreamRecv;
-use crate::{Dir, Duration, Instant, TIMER_GRANULARITY, TransportError, VarInt, frame};
+use crate::{Duration, Instant, TIMER_GRANULARITY, TransportError, VarInt, frame};
 
 #[derive(Debug, Default)]
 pub(super) struct Recv {
@@ -18,9 +18,6 @@ pub(super) struct Recv {
     pub(super) assembler: Assembler,
     sent_max_stream_data: u64,
     pub(super) end: u64,
-    /// XRAY-PATCH 66: what comes before this is taken whatever is allowed.
-    pub(super) fills_to: u64,
-    announced_after: u64,
     pub(super) stopped: bool,
     /// XRAY-PATCH: the auto-tuned window, 0 until it grows past the configured one.
     window: u64,
@@ -29,10 +26,37 @@ pub(super) struct Recv {
     loan: Loan,
     pub(super) earned: Earned,
     pub(super) awaits_room: bool,
+    /// XRAY-PATCH 67: since when the reader has left what there is, `None` while it waits.
+    pub(super) unread_since: Option<Instant>,
+    /// XRAY-PATCH 67: it has the stream window without earning it.
+    pub(super) has_whole_window: bool,
+    pub(super) taker: Option<Taker>,
 }
 
-const READ_FOR_A_LITTLE_CREDIT: u64 = 512 << 10;
-const A_LITTLE_CREDIT: u64 = 32 << 10;
+const SETTLED_AFTER: Duration = Duration::from_millis(50);
+
+pub(super) struct Taker {
+    taken: Box<dyn Fn() -> u64 + Send + Sync>,
+    seen: Option<(Instant, u64)>,
+}
+
+impl Taker {
+    pub(super) fn new(taken: Box<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        Self { taken, seen: None }
+    }
+
+    fn has_taken(&mut self, now: Instant) -> bool {
+        let taken = (self.taken)();
+        let before = self.seen.replace((now, taken));
+        before.is_none_or(|(_, before)| taken != before)
+    }
+}
+
+impl std::fmt::Debug for Taker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Taker").field(&self.seen).finish()
+    }
+}
 
 impl Recv {
     pub(super) fn new(initial_max_data: u64) -> Box<Self> {
@@ -41,14 +65,15 @@ impl Recv {
             assembler: Assembler::new(),
             sent_max_stream_data: initial_max_data,
             end: 0,
-            fills_to: 0,
-            announced_after: 0,
             stopped: false,
             window: 0,
             tuning: WindowTuning::default(),
             loan: Loan::default(),
             earned: Earned::default(),
             awaits_room: false,
+            unread_since: None,
+            has_whole_window: false,
+            taker: None,
         })
     }
 
@@ -58,14 +83,15 @@ impl Recv {
         self.assembler.reinit();
         self.sent_max_stream_data = initial_max_data;
         self.end = 0;
-        self.fills_to = 0;
-        self.announced_after = 0;
         self.stopped = false;
         self.window = 0;
         self.tuning = WindowTuning::default();
         self.loan = Loan::default();
         self.earned = Earned::default();
         self.awaits_room = false;
+        self.unread_since = None;
+        self.has_whole_window = false;
+        self.taker = None;
     }
 
     /// Process a STREAM frame
@@ -77,7 +103,7 @@ impl Recv {
         payload_len: usize,
         received: u64,
         max_data: u64,
-        counted: bool,
+        is_copied: bool,
     ) -> Result<(u64, bool), TransportError> {
         let end = frame.offset + frame.data.len() as u64;
         if end >= 2u64.pow(62) {
@@ -107,7 +133,7 @@ impl Recv {
         // Don't bother storing data or releasing stream-level flow control credit if the stream's
         // already stopped
         if !self.stopped {
-            let inserted = match counted {
+            let inserted = match is_copied {
                 true => self.assembler.insert_copy(frame.offset, &frame.data),
                 false => (self.assembler).insert(frame.offset, frame.data, payload_len),
             };
@@ -129,7 +155,6 @@ impl Recv {
         self.stopped = true;
         self.assembler.clear();
         self.loan.release();
-        self.earned.stop_pacing();
         // This may send a spurious STOP_SENDING if we've already received all data, but it's a bit
         // fiddly to distinguish that from the case where we've received a FIN but are missing some
         // data that the peer might still be trying to retransmit, in which case a STOP_SENDING is
@@ -184,7 +209,6 @@ impl Recv {
         self.loan.hold(lender, held);
         if !self.final_offset_unknown() {
             self.loan.close(held);
-            self.earned.stop_pacing();
         }
         self.loan.covered(held) - covered
     }
@@ -251,22 +275,11 @@ impl Recv {
         window.saturating_sub(promised) >= window / 8
     }
 
-    /// XRAY-PATCH 66: whether to announce the window that follows the reader; `None`:
-    /// it does not.
-    pub(super) fn follow_reader(&mut self, lender: &Lender, most: u64) -> Option<bool> {
-        if !self.earned.follow_reader(lender, most) {
-            return None;
-        }
-        let window = self.window(most);
-        let more = self.announced_max(most) - self.sent_max_stream_data;
-        Some(more >= window / 8 || more > 0 && self.has_read_much_unannounced())
-    }
-
     /// The stream's window: XRAY-PATCH 47: what it earned and was lent of it,
     /// if its connection has an account.
     pub(super) fn window(&self, stream_receive_window: u64) -> u64 {
-        if let Some(paced) = self.earned.paced() {
-            return paced;
+        if self.has_whole_window {
+            return stream_receive_window.max(self.window);
         }
         match (self.loan.window(), self.earned.first()) {
             (Some(lent), first) => self.earned.window().min(lent.max(first)),
@@ -275,19 +288,15 @@ impl Recv {
         }
     }
 
-    /// The limit a `MAX_STREAM_DATA` frame announces.
-    pub(super) fn announced_max(&self, stream_receive_window: u64) -> u64 {
-        let due = match self.has_read_much_unannounced() {
-            true => A_LITTLE_CREDIT,
-            false => 0,
-        };
-        (self.assembler.bytes_read() + self.window(stream_receive_window))
-            .max(self.sent_max_stream_data + due)
+    /// XRAY-PATCH 67: whether the peer has only the `first` credit yet.
+    pub(super) fn is_at_first_window(&self, first: u64) -> bool {
+        self.sent_max_stream_data == first && !self.has_whole_window
     }
 
-    fn has_read_much_unannounced(&self) -> bool {
-        let read = self.assembler.bytes_read() - self.announced_after;
-        self.earned.paced().is_some() && read >= READ_FOR_A_LITTLE_CREDIT
+    /// The limit a `MAX_STREAM_DATA` frame announces.
+    pub(super) fn announced_max(&self, stream_receive_window: u64) -> u64 {
+        (self.assembler.bytes_read() + self.window(stream_receive_window))
+            .max(self.sent_max_stream_data)
     }
 
     pub(super) fn held_past_gap_since(&self, then: Instant) -> Option<u64> {
@@ -300,23 +309,7 @@ impl Recv {
             .has_stood_since(self.assembler.bytes_read(), then)
     }
 
-    pub(super) fn held(&self) -> u64 {
-        match self.is_receiving() && !self.stopped {
-            true => self.end - self.assembler.bytes_read(),
-            false => 0,
-        }
-    }
-
-    /// XRAY-PATCH 66: what is buffered, with the gaps that are to be filled whatever is allowed.
-    pub(super) fn kept(&self) -> u64 {
-        match self.is_receiving() && !self.stopped {
-            true => (self.fills_to.saturating_sub(self.assembler.bytes_read()))
-                .max(self.assembler.buffered() as u64),
-            false => 0,
-        }
-    }
-
-    /// XRAY-PATCH 66: how much more the peer may send.
+    /// XRAY-PATCH 66: how much more the peer may send on the stream.
     pub(super) fn may_come(&self) -> u64 {
         match self.can_send_flow_control() {
             true => self.sent_max_stream_data.saturating_sub(self.end),
@@ -324,15 +317,28 @@ impl Recv {
         }
     }
 
-    /// XRAY-PATCH 66: lets go of what there is if more was to come.
-    pub(super) fn forget_unfinished(&mut self) {
-        if (self.final_offset()).is_some_and(|end| self.assembler.has_all_to(end)) {
-            return;
+    pub(super) fn held(&self) -> u64 {
+        match self.is_receiving() && !self.stopped {
+            true => self.end - self.assembler.bytes_read(),
+            false => 0,
         }
-        self.assembler.clear();
-        self.fills_to = 0;
-        self.loan.close(0);
-        self.earned.stop_pacing();
+    }
+
+    pub(super) fn look_at_reader(&mut self, now: Option<Instant>) {
+        let (Some(taker), Some(now), Some(since)) = (&self.taker, now, self.unread_since) else {
+            return;
+        };
+        if since + SETTLED_AFTER <= now && taker.seen.is_none_or(|(at, _)| at < since) {
+            self.ask_reader(now);
+        }
+    }
+
+    pub(super) fn ask_reader(&mut self, now: Instant) {
+        if let (Some(taker), Some(since)) = (&mut self.taker, &mut self.unread_since) {
+            if taker.has_taken(now) {
+                *since = now;
+            }
+        }
     }
 
     /// Records that a `MAX_STREAM_DATA` announcing a certain window was sent
@@ -343,7 +349,6 @@ impl Recv {
     pub(super) fn record_sent_max_stream_data(&mut self, sent_value: u64) {
         if sent_value > self.sent_max_stream_data {
             self.sent_max_stream_data = sent_value;
-            self.announced_after = self.assembler.bytes_read();
         }
     }
 
@@ -410,7 +415,6 @@ impl Recv {
         // reset streams.
         self.assembler.clear();
         self.loan.release();
-        self.earned.stop_pacing();
         Ok(true)
     }
 
@@ -545,11 +549,8 @@ impl<'a> Chunks<'a> {
                     self.streams.stream_recv_freed(self.id, recv);
                     Ok(None)
                 } else {
-                    if rs.earned.ran_dry() && self.id.dir() == Dir::Bi {
-                        if let Some(lender) = &self.streams.lender {
-                            lender.changed(0);
-                        }
-                    }
+                    rs.earned.ran_dry();
+                    rs.unread_since = None;
                     (rs.earned).holds(rs.assembler.bytes_read(), rs.end, None);
                     // We don't need a distinct `ChunksState` variant for a blocked stream because
                     // retrying a read harmlessly re-traces our steps back to returning
@@ -586,13 +587,18 @@ impl<'a> Chunks<'a> {
         // recorded by `stream_freed` calls in `next`.
         let mut should_transmit = self.streams.queue_max_stream_id(self.pending);
 
-        if let Some(lender) = self.streams.lender.as_ref().filter(|_| self.read > 0) {
-            lender.changed(self.read);
-        }
         let mut covered = 0;
         // If the stream hasn't finished, we may need to issue stream-level flow control credit
         if let ChunksState::Readable(mut rs) = state {
-            let (announce, raised) = match self.streams.lender.is_some() {
+            // XRAY-PATCH 67: a read that gave nothing changes no window.
+            if self.read == 0 && self.streams.whole_windows > 0 {
+                let rs = Some(StreamRecv::Open(rs));
+                self.streams.recv.insert(self.id, rs);
+                return ShouldTransmit(should_transmit);
+            }
+            let is_lent =
+                self.streams.lender.is_some() && !self.streams.gives_whole_window(&mut rs, self.id);
+            let (announce, raised) = match is_lent {
                 true => self.streams.lend_window(&mut rs, self.id, self.read),
                 false => {
                     let (_, due) = rs.max_stream_data(self.streams.stream_receive_window);
@@ -612,6 +618,9 @@ impl<'a> Chunks<'a> {
                 rs.weigh(lender);
             }
             covered = rs.covered();
+            if self.read > 0 && rs.unread_since.is_some() {
+                rs.unread_since = (rs.held() > 0).then(Instant::now);
+            }
             // Return the stream to storage for future use
             self.streams
                 .recv

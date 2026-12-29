@@ -1290,47 +1290,6 @@ async fn recv_stream_cancel_stop_drop() {
     );
 }
 
-/// XRAY-PATCH 66: a stream dropped after its connection was lost gives its memory back though
-/// another handle still holds the connection.
-#[tokio::test]
-async fn a_stream_of_a_lost_connection_gives_back_what_it_held() {
-    let _guard = subscribe();
-    let mut transport = TransportConfig::default();
-    transport.receive_account(Some(Arc::new(NoMemory)));
-    let endpoint = endpoint_with_config(transport);
-    let addr = endpoint.local_addr().unwrap();
-    let (client, server) = join!(
-        async { endpoint.connect(addr, "localhost").unwrap().await.unwrap() },
-        async { endpoint.accept().await.unwrap().await.unwrap() },
-    );
-    let mut send = client.open_uni().await.unwrap();
-    send.write_all(&[7; 10_000]).await.unwrap();
-    let recv = server.accept_uni().await.unwrap();
-    while server.unread().bytes < 10_000 {
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    server.close(0u32.into(), b"");
-    assert_eq!(server.unread().bytes, 10_000);
-    drop(recv);
-    assert_eq!(server.unread().bytes, 0);
-}
-
-#[derive(Debug)]
-struct NoMemory;
-
-impl proto::ReceiveAccount for NoMemory {
-    fn growth(&self, _: u64) -> u64 {
-        0
-    }
-    fn take_growth(&self, _: u64) -> u64 {
-        0
-    }
-    fn take_unread(&self, _: u64) -> u64 {
-        0
-    }
-    fn give(&self, _: u64) {}
-}
-
 #[derive(Default)]
 struct WakeCounter {
     wakes: AtomicUsize,

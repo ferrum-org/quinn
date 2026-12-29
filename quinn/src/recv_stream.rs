@@ -283,6 +283,14 @@ impl RecvStream {
         Ok(())
     }
 
+    /// XRAY-PATCH 67: `taken` counts what the reader's own reader has taken of the stream so far
+    pub fn set_taker(&mut self, taken: impl Fn() -> u64 + Send + Sync + 'static) {
+        let mut conn = self.conn.state.lock("RecvStream::set_taker");
+        conn.inner
+            .recv_stream(self.stream)
+            .set_taker(Box::new(taken));
+    }
+
     /// Check if this stream has been opened during 0-RTT.
     ///
     /// In which case any non-idempotent request should be considered dangerous at the application
@@ -553,16 +561,13 @@ impl Drop for RecvStream {
         // clean up any previously registered wakers
         conn.blocked_readers.remove(&self.stream);
 
-        if self.is_0rtt && conn.check_0rtt().is_err() {
+        if conn.error.is_some() || (self.is_0rtt && conn.check_0rtt().is_err()) {
             return;
         }
 
         // Ignore ClosedStream errors
-        // XRAY-PATCH 66: a lost connection's stream too, others may still hold the connection.
         let _ = conn.inner.recv_stream(self.stream).stop(0u32.into());
-        if conn.error.is_none() {
-            conn.wake();
-        }
+        conn.wake();
     }
 }
 

@@ -23,10 +23,12 @@ pub(crate) enum Timer {
     /// XRAY-PATCH §17: when quic-go's MTU search sends its next probe
     MtuProbe = 9,
     PathWatch = 10,
+    /// XRAY-PATCH 67: when to stop the stream that keeps the credit of the others unread
+    Unread = 11,
 }
 
 impl Timer {
-    pub(crate) const VALUES: [Self; 11] = [
+    pub(crate) const VALUES: [Self; 12] = [
         Self::LossDetection,
         Self::Idle,
         Self::Close,
@@ -38,13 +40,14 @@ impl Timer {
         Self::MaxAckDelay,
         Self::MtuProbe,
         Self::PathWatch,
+        Self::Unread,
     ];
 }
 
 /// A table of data associated with each distinct kind of `Timer`
 #[derive(Debug, Copy, Clone, Default)]
 pub(crate) struct TimerTable {
-    data: [Option<Instant>; 11],
+    data: [Option<Instant>; 12],
 }
 
 impl TimerTable {

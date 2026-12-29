@@ -15,11 +15,11 @@ use crate::{
 };
 
 mod budget;
-pub use budget::{ReceiveAccount, Unread, UnreadStream};
+pub use budget::ReceiveAccount;
 
 mod recv;
 pub use recv::{Chunks, ReadError, ReadableError};
-use recv::{Recv, WindowTuning};
+use recv::{Recv, Taker, WindowTuning};
 
 mod send;
 pub(crate) use send::{ByteSlice, BytesArray};
@@ -91,11 +91,6 @@ impl<'a> Streams<'a> {
         self.state
     }
 
-    /// XRAY-PATCH 66: how many more streams the peer lets us open.
-    pub fn left(&self, dir: Dir) -> u64 {
-        self.state.max[dir as usize].saturating_sub(self.state.next[dir as usize])
-    }
-
     /// The number of streams that may have unacknowledged data.
     pub fn send_streams(&self) -> usize {
         self.state.send_streams
@@ -142,6 +137,15 @@ impl RecvStream<'_> {
         Chunks::new(self.id, ordered, self.state, self.pending)
     }
 
+    /// XRAY-PATCH 67: `taken` counts what the reader's own reader has taken of the stream so far
+    pub fn set_taker(&mut self, taken: Box<dyn Fn() -> u64 + std::marker::Send + Sync>) {
+        self.state.materialize_remote(self.id);
+        let initial = self.state.initial_recv_max_data(self.id);
+        if let Some(rs) = self.state.recv.get_mut(&self.id) {
+            get_or_insert_recv(initial)(rs).taker = Some(Taker::new(taken));
+        }
+    }
+
     /// Stop accepting data on the given receive stream
     ///
     /// Discards unread data and notifies the peer to stop transmitting. Once stopped, further
@@ -155,11 +159,7 @@ impl RecvStream<'_> {
         };
         let stream = get_or_insert_recv(initial)(entry.get_mut());
 
-        let kept = stream.kept();
         let (read_credits, stop_sending) = stream.stop()?;
-        if let Some(lender) = &self.state.lender {
-            lender.changed(kept);
-        }
         if stop_sending.should_transmit() {
             self.pending.stop_sending.push(frame::StopSending {
                 id: self.id,

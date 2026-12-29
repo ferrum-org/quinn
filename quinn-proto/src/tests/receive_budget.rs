@@ -6,13 +6,11 @@ use std::sync::{
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 use super::*;
-use crate::{ReceiveAccount, Unread};
+use crate::ReceiveAccount;
 
 #[derive(Debug, Clone)]
 struct Pool {
     size: u64,
-    paced_from: Option<u64>,
-    promised: Arc<AtomicU64>,
     used: Arc<AtomicU64>,
     held: Arc<AtomicI64>,
     patience: Arc<Mutex<Option<Duration>>>,
@@ -24,8 +22,6 @@ impl Pool {
     fn new(size: u64) -> Self {
         Self {
             size,
-            paced_from: None,
-            promised: Default::default(),
             used: Default::default(),
             held: Default::default(),
             patience: Default::default(),
@@ -56,15 +52,6 @@ impl ReceiveAccount for Pool {
         assert!(self.used.fetch_sub(bytes, SeqCst) >= bytes);
     }
 
-    fn promise(&self, had: u64, wants: u64) -> Option<u64> {
-        let promised = match wants {
-            0 => 0,
-            wants => wants.max(self.paced_from?),
-        };
-        self.promised.fetch_add(promised.wrapping_sub(had), SeqCst);
-        Some(promised)
-    }
-
     fn holds(&self, by: i64) {
         assert!(self.held.fetch_add(by, SeqCst) + by >= 0);
     }
@@ -92,26 +79,6 @@ fn pair_on(
     };
     let mut pair = Pair::new(Default::default(), server);
     let (client, server) = pair.connect();
-    (pair, client, server)
-}
-
-fn pair_that_never_idles_out() -> (Pair, ConnectionHandle, ConnectionHandle) {
-    let mut client = TransportConfig::default();
-    client.max_idle_timeout(None);
-    let client = Arc::new(client);
-    let mut server = TransportConfig::default();
-    server
-        .stream_receive_window((1u32 << 20).into())
-        .max_idle_timeout(None)
-        .receive_account(Some(Arc::new(Pool::new(0))));
-    let server = ServerConfig {
-        transport: Arc::new(server),
-        ..server_config()
-    };
-    let mut pair = Pair::new(Default::default(), server);
-    let mut config = client_config();
-    config.transport_config(client);
-    let (client, server) = pair.connect_with(config);
     (pair, client, server)
 }
 
@@ -502,425 +469,254 @@ fn a_stream_opened_beside_one_that_grew_past_a_lost_packet_inherits_its_window()
 }
 
 #[test]
-fn what_is_unread_is_told_by_stream_and_the_window_follows_the_reader() {
+fn streams_nobody_reads_are_stopped_one_at_a_time_and_only_for_want_of_credit() {
     let _guard = subscribe();
-    const FIRST: usize = 256 << 10;
-    const PART: usize = 60 << 10;
-    let pool = Pool {
-        paced_from: Some(16 << 10),
-        ..Pool::new(0)
-    };
-    let (mut pair, client, server) = pair_on(&pool, FIRST as u32, 1 << 20);
-    let [idle, stopped, slow, live] =
-        std::array::from_fn(|_| pair.client_streams(client).open(Dir::Uni).unwrap());
-    write(&mut pair, client, idle, 1);
-    assert_eq!(read(&mut pair, server, idle, usize::MAX), 1);
-    assert_eq!(write(&mut pair, client, stopped, 2 * FIRST), FIRST);
-    assert_eq!(write(&mut pair, client, slow, 2 * FIRST), FIRST);
-    read(&mut pair, server, slow, FIRST - 4 * PART);
-
-    let now = Instant::now();
-    let Unread {
-        bytes, mut streams, ..
-    } = pair.server_conn_mut(server).unread(now);
-    streams.sort_by_key(|stream| stream.per_second);
-    assert_eq!(bytes as usize, FIRST + 4 * PART);
-    let left = pair.server_conn_mut(server).credit_left();
-    assert_eq!(left, (1 << 20) - bytes);
-    let told = streams
-        .iter()
-        .map(|stream| (stream.id, stream.held as usize));
-    assert!(told.eq([(stopped, FIRST), (slow, 4 * PART)]));
-    let taken = streams.iter().map(|stream| stream.per_second as usize);
-    assert!(taken.eq([0, FIRST - 4 * PART]));
-
-    for part in 1..=4 {
-        std::thread::sleep(Duration::from_millis(1050));
-        for _ in 0..2 {
-            assert_eq!(read(&mut pair, server, slow, PART / 2), PART / 2);
-        }
-        let mut streams = pair.server_conn_mut(server).unread(Instant::now()).streams;
-        streams.sort_by_key(|stream| stream.idle_before);
-        let before = streams.iter().map(|stream| stream.idle_before.as_secs());
-        assert!(before.eq([0, 1].into_iter().take(if part < 4 { 2 } else { 1 })));
-    }
-    let window = write(&mut pair, client, slow, FIRST);
-    assert!((PART..=2 * PART).contains(&window), "{window}");
-    for _ in 0..8 {
-        assert!(write(&mut pair, client, live, FIRST) >= FIRST / 2);
-        read(&mut pair, server, live, usize::MAX);
-    }
-
-    pair.server_recv(server, stopped).stop(VarInt(9)).unwrap();
-    pair.drive();
-    let streams = pair.server_conn_mut(server).unread(Instant::now()).streams;
-    assert!(streams.iter().map(|stream| stream.id).eq([slow]));
-    assert_matches!(
-        pair.client_send(client, stopped).write(b"more"),
-        Err(WriteError::Stopped(VarInt(9)))
-    );
-    assert!(pool.promised.load(SeqCst) > 0);
-    for stream in [idle, slow, live] {
-        pair.server_recv(server, stream).stop(VarInt(9)).unwrap();
-    }
-    assert_eq!(pool.promised.load(SeqCst), 0);
-}
-
-#[test]
-fn data_past_what_is_allowed_is_not_acknowledged_and_comes_again() {
-    let _guard = subscribe();
-    const ALLOWED: usize = 512 << 10;
-    const PACKET: usize = 1500;
-    const UPLOAD: usize = 32 << 20;
-    let (mut pair, client, server) = pair_on(&Pool::new(0), 1 << 20, 4 << 20);
-    let bulk = pair.client_streams(client).open(Dir::Uni).unwrap();
-    write(&mut pair, client, bulk, 1);
-    assert_eq!(read(&mut pair, server, bulk, usize::MAX), 1);
-
-    let from = pair.time;
-    pair.server_conn_mut(server).allow_receiving(ALLOWED as u64);
-    let mut sent = 0;
-    for _ in 0..32 {
-        sent += (pair.client_send(client, bulk).write(&[7; 32 << 10])).unwrap_or(0);
-        pair.drive_bounded();
-    }
-    assert!(sent > ALLOWED + 4 * PACKET);
-    let held = |pair: &mut Pair| {
-        let now = pair.time;
-        let held = pair.server_conn_mut(server).unread(now).bytes;
-        let past_it = (now - from).as_millis() as usize / 50 + 2;
-        assert!(held as usize <= ALLOWED + past_it * PACKET, "{held}");
-        held as usize
-    };
-    assert!(held(&mut pair) >= ALLOWED);
-
-    let back = pair.server_streams(server).open(Dir::Uni).unwrap();
-    let from = pair.time;
-    let mut got = 0;
-    while got < UPLOAD {
-        let _ = (pair.server_send(server, back)).write(&[7; 64 << 10]);
-        pair.step();
-        let mut recv = pair.client_recv(client, back);
-        let Ok(mut chunks) = recv.read(true) else {
-            continue;
-        };
-        while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
-            got += chunk.bytes.len();
-        }
-        let _ = chunks.finalize();
-        let _ = pair
-            .client_send(client, bulk)
-            .write(&[7; 32 << 10])
-            .map(|n| sent += n);
-        let took = pair.time - from;
-        assert!(took < Duration::from_secs(10), "{got} in {took:?}");
-    }
-    held(&mut pair);
-    assert!(!pair.client_conn_mut(client).is_closed());
-
-    pair.server_conn_mut(server).allow_receiving(u64::MAX);
-    pair.drive();
-    let whole = read(&mut pair, server, bulk, usize::MAX);
-    assert_eq!(whole, sent);
-}
-
-#[test]
-fn a_packet_let_in_past_what_is_allowed_is_let_in_whole() {
-    let _guard = subscribe();
-    let (mut pair, client, server) = pair_on(&Pool::new(0), 1 << 20, 4 << 20);
-    let streams = [0; 3].map(|_| pair.client_streams(client).open(Dir::Uni).unwrap());
-    for s in streams {
-        write(&mut pair, client, s, 1);
-        assert_eq!(read(&mut pair, server, s, usize::MAX), 1);
-    }
-    for s in streams {
-        assert_eq!(pair.client_send(client, s).write(&[7; 100]), Ok(100));
-    }
-    pair.drive();
-    pair.time += Duration::from_secs(1);
-    pair.server_conn_mut(server).allow_receiving(0);
-    let mut held = 300;
-    let mut send = |pair: &mut Pair, adds: u64| {
-        for s in streams {
-            assert_eq!(pair.client_send(client, s).write(&[7; 100]), Ok(100));
-        }
-        pair.drive_client();
-        pair.drive_server();
-        let now = pair.time;
-        held += adds;
-        assert_eq!(pair.server_conn_mut(server).unread(now).bytes, held);
-    };
-    send(&mut pair, 300);
-    send(&mut pair, 0);
-}
-
-#[test]
-fn a_reader_goes_on_past_what_is_allowed() {
-    let _guard = subscribe();
-    const UPLOAD: usize = 8 << 20;
-    let (mut pair, client, server) = pair_on(&Pool::new(0), 1 << 20, 4 << 20);
-    pair.latency = Duration::from_millis(20);
-    let s = pair.client_streams(client).open(Dir::Uni).unwrap();
-    write(&mut pair, client, s, 1);
-    assert_eq!(read(&mut pair, server, s, usize::MAX), 1);
-    pair.server_conn_mut(server).allow_receiving(0);
-    let from = pair.time;
-    let (mut sent, mut got) = (0, 0);
-    while got < UPLOAD {
-        sent += (pair.client_send(client, s).write(&[7; 64 << 10])).unwrap_or(0);
-        pair.step();
-        got += take(&mut pair, server, s, usize::MAX);
-        let took = pair.time - from;
-        assert!(took < Duration::from_secs(5), "{got} of {sent} in {took:?}");
-    }
-}
-
-#[test]
-fn what_was_lost_before_data_that_arrived_is_let_in_past_what_is_allowed() {
-    let _guard = subscribe();
-    const LOST: usize = 64;
-    let (mut pair, client, server) = pair_on(&Pool::new(0), 1 << 20, 4 << 20);
-    pair.latency = Duration::from_millis(50);
-    let s = pair.client_streams(client).open(Dir::Uni).unwrap();
-    write(&mut pair, client, s, 256 << 10);
-    assert_eq!(read(&mut pair, server, s, usize::MAX), 256 << 10);
-    let mut sent = 0;
-    for _ in 0..LOST {
-        sent += pair.client_send(client, s).write(&[7; 1000]).unwrap();
-        pair.drive_client();
-        pair.time += Duration::from_millis(1);
-    }
-    assert!(pair.server.inbound.len() >= LOST / 2);
-    pair.server.inbound.clear();
-    sent += pair.client_send(client, s).write(&[7; 1000]).unwrap();
-    pair.drive_client();
-    pair.server_conn_mut(server).allow_receiving(1000);
-    let from = pair.time;
-    let mut got = 0;
-    while got < sent {
-        pair.step();
-        got += take(&mut pair, server, s, usize::MAX);
-        let took = pair.time - from;
-        assert!(
-            took < Duration::from_millis(500),
-            "{got} of {sent} in {took:?}"
-        );
-    }
-}
-
-#[test]
-fn a_packet_let_in_far_ahead_does_not_count_the_gap_before_it() {
-    let _guard = subscribe();
-    let (mut pair, client, server) = pair_on(&Pool::new(0), 1 << 20, 4 << 20);
-    let s = pair.client_streams(client).open(Dir::Uni).unwrap();
-    write(&mut pair, client, s, 1);
-    assert_eq!(read(&mut pair, server, s, usize::MAX), 1);
-    assert_eq!(pair.client_send(client, s).write(&[7; 8000]), Ok(8000));
-    pair.drive_client();
-    assert!(pair.server.inbound.len() > 4);
-    pair.server.inbound.clear();
-    pair.time += Duration::from_millis(1);
-    assert_eq!(pair.client_send(client, s).write(&[7; 100]), Ok(100));
-    pair.drive_client();
-    assert_eq!(pair.server.inbound.len(), 1);
-    pair.server_conn_mut(server).allow_receiving(0);
-    pair.drive_server();
-    let now = pair.time;
-    assert_eq!(pair.server_conn_mut(server).unread(now).bytes, 100);
-}
-
-#[test]
-fn a_slow_reader_gives_a_little_credit_long_before_its_first_window_is_read() {
-    let _guard = subscribe();
-    const FIRST: usize = 4 << 20;
-    const LITTLE: usize = 32 << 10;
-    let pool = Pool {
-        paced_from: Some(16 << 10),
-        ..Pool::new(0)
-    };
-    let (mut pair, client, server) = pair_on(&pool, FIRST as u32, 8 << 20);
-    for _ in 0..2 {
-        let s = pair.server_streams(server).open(Dir::Bi).unwrap();
-        pair.server_send(server, s).write(b"request").unwrap();
-        pair.drive();
-        assert_eq!(write(&mut pair, client, s, 2 * FIRST), FIRST);
-        let mut more = Vec::new();
-        for _ in 0..8 {
-            read(&mut pair, server, s, 128 << 10);
-            pair.drive();
-            more.push(write(&mut pair, client, s, FIRST));
-        }
-        assert_eq!(more, [0, 0, 0, LITTLE, 0, 0, 0, LITTLE]);
-        pair.server_recv(server, s).stop(VarInt(9)).unwrap();
-        pair.server_send(server, s).finish().unwrap();
-        pair.drive();
-        let _ = pair.client_send(client, s).reset(VarInt(9));
-        pair.drive();
-    }
-}
-
-#[test]
-fn a_connections_window_shrinks_and_grows_as_told() {
-    let _guard = subscribe();
-    const FIRST: usize = 1 << 20;
-    const LIMIT: usize = 256 << 10;
-    let (mut pair, client, server) = pair_on(&Pool::new(0), FIRST as u32, FIRST as u32);
-    let s = pair.client_streams(client).open(Dir::Uni).unwrap();
-    let full = |pair: &mut Pair| {
-        let wrote = write(pair, client, s, 4 * FIRST);
-        assert_eq!(read(pair, server, s, usize::MAX), wrote);
-        wrote
-    };
-    pair.server_conn_mut(server)
-        .limit_receive_window(LIMIT as u64);
-    assert_eq!(full(&mut pair), FIRST);
-    for _ in 0..3 {
-        assert_eq!(full(&mut pair), LIMIT);
-    }
-    for window in [FIRST, 2 * FIRST] {
-        (pair.server_conn_mut(server)).limit_receive_window(window as u64);
-        pair.drive();
-        for _ in 0..3 {
-            assert_eq!(full(&mut pair), FIRST);
-        }
-        assert_eq!(pair.server_conn_mut(server).credit_left() as usize, window);
-    }
-}
-
-#[test]
-fn a_window_that_was_limited_does_not_tune_itself() {
-    let _guard = subscribe();
-    const FIRST: u32 = 1 << 20;
-    const LIMIT: usize = 256 << 10;
+    const AFTER: Duration = Duration::from_secs(5);
+    const FULL: usize = 1 << 20;
     let mut transport = TransportConfig::default();
     transport
-        .stream_receive_window((4 * FIRST).into())
-        .receive_window(FIRST.into())
-        .max_receive_window((2 * FIRST).into())
-        .receive_account(Some(Arc::new(Pool::new(0))));
+        .stream_receive_window((FULL as u32).into())
+        .receive_window((2 * FULL as u32).into())
+        .stop_unread_after(Some(AFTER));
     let server = ServerConfig {
         transport: Arc::new(transport),
         ..server_config()
     };
     let mut pair = Pair::new(Default::default(), server);
     let (client, server) = pair.connect();
-    pair.latency = Duration::from_millis(20);
-    let s = pair.client_streams(client).open(Dir::Uni).unwrap();
-    let full = |pair: &mut Pair| {
-        let wrote = write(pair, client, s, 8 * FIRST as usize);
-        assert_eq!(read(pair, server, s, usize::MAX), wrote);
-        wrote
+    let open = |pair: &mut Pair| pair.client_streams(client).open(Dir::Uni).unwrap();
+    let is_stopped = |pair: &mut Pair, s| pair.client_send(client, s).stopped() != Ok(None);
+
+    let first = open(&mut pair);
+    assert_eq!(write(&mut pair, client, first, 2 * FULL), FULL);
+    pair.time += 4 * AFTER;
+    pair.drive();
+    assert!(!is_stopped(&mut pair, first), "there was credit left");
+
+    let second = open(&mut pair);
+    assert_eq!(write(&mut pair, client, second, 2 * FULL), FULL);
+    pair.drive();
+    assert!(is_stopped(&mut pair, first));
+
+    let third = open(&mut pair);
+    assert_eq!(write(&mut pair, client, third, 2 * FULL), FULL);
+    let live = open(&mut pair);
+    assert_eq!(write(&mut pair, client, live, FULL), 0);
+    pair.time += AFTER - Duration::from_secs(1);
+    pair.drive();
+    assert!(!is_stopped(&mut pair, second), "it was full for 4 s only");
+    pair.time += Duration::from_secs(1);
+    pair.drive();
+    assert!(is_stopped(&mut pair, second));
+    assert!(!is_stopped(&mut pair, third));
+    assert_eq!(write(&mut pair, client, live, FULL / 2), FULL / 2);
+    assert_eq!(read(&mut pair, server, live, usize::MAX), FULL / 2);
+    assert_eq!(read(&mut pair, server, third, usize::MAX), FULL);
+}
+
+#[test]
+fn an_unread_stream_leaves_others_the_credit_it_was_not_promised() {
+    let _guard = subscribe();
+    const STANDS: Duration = Duration::from_secs(1);
+    const FULL: usize = 1 << 20;
+    let mut transport = TransportConfig::default();
+    transport
+        .stream_receive_window((FULL as u32).into())
+        .receive_window((3 * FULL as u32).into());
+    let server = ServerConfig {
+        transport: Arc::new(transport),
+        ..server_config()
     };
-    full(&mut pair);
-    for _ in 0..4 {
-        (pair.server_conn_mut(server)).limit_receive_window(LIMIT as u64);
-        for _ in 0..8 {
-            full(&mut pair);
+    let mut pair = Pair::new(Default::default(), server);
+    let (client, server) = pair.connect();
+    let left = |pair: &mut Pair| {
+        let now = pair.time;
+        let connection = pair.server_conn_mut(server);
+        connection.credit_beside_unread(now, STANDS) as usize
+    };
+    assert_eq!(left(&mut pair), 3 * FULL);
+    let unread = pair.client_streams(client).open(Dir::Uni).unwrap();
+    assert_eq!(write(&mut pair, client, unread, FULL / 4), FULL / 4);
+    assert_eq!(left(&mut pair), 3 * FULL - FULL / 4);
+    pair.time += 2 * STANDS;
+    assert_eq!(left(&mut pair), 2 * FULL);
+    assert_eq!(read(&mut pair, server, unread, usize::MAX), FULL / 4);
+    assert!(left(&mut pair) > 2 * FULL);
+}
+
+#[test]
+fn a_reader_that_takes_seldom_is_not_given_up_for_one_that_takes_nothing() {
+    let _guard = subscribe();
+    const AFTER: Duration = Duration::from_secs(5);
+    const FULL: usize = 1 << 20;
+    let mut transport = TransportConfig::default();
+    transport
+        .stream_receive_window((FULL as u32).into())
+        .receive_window((2 * FULL as u32).into())
+        .stop_unread_after(Some(AFTER));
+    let server = ServerConfig {
+        transport: Arc::new(transport),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let (client, server) = pair.connect();
+    let taken = [(); 3].map(|()| Arc::new(AtomicU64::new(0)));
+    let open = |pair: &mut Pair, reader: usize| {
+        let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+        assert_eq!(write(pair, client, s, FULL / 2), FULL / 2);
+        let taken = taken[reader].clone();
+        let taken = Box::new(move || taken.load(Relaxed));
+        pair.server_recv(server, s).set_taker(taken);
+        s
+    };
+    let is_stopped = |pair: &mut Pair, s| pair.client_send(client, s).stopped() != Ok(None);
+    let wait = |pair: &mut Pair, seconds: u64, reader: usize| {
+        for second in 0..seconds {
+            if second % 4 == 0 {
+                taken[reader].fetch_add(1, Relaxed);
+            }
+            pair.time += Duration::from_secs(1);
+            pair.client_conn_mut(client).ping();
+            pair.drive();
         }
-        assert_eq!(full(&mut pair), LIMIT);
-        (pair.server_conn_mut(server)).limit_receive_window(2 * LIMIT as u64);
+    };
+
+    let (slow, left) = (open(&mut pair, 0), open(&mut pair, 1));
+    pair.time += 4 * AFTER;
+    write(&mut pair, client, slow, FULL / 2);
+    write(&mut pair, client, left, FULL / 2);
+    wait(&mut pair, 11, 0);
+    assert!(is_stopped(&mut pair, left));
+    assert!(!is_stopped(&mut pair, slow));
+
+    let other = open(&mut pair, 2);
+    write(&mut pair, client, other, FULL / 2);
+    wait(&mut pair, 1, 2);
+    assert!(!is_stopped(&mut pair, slow));
+    wait(&mut pair, 7, 2);
+    assert!(is_stopped(&mut pair, slow));
+    assert!(!is_stopped(&mut pair, other));
+}
+
+#[test]
+fn a_connection_whose_credit_is_all_unread_lives_until_a_stream_is_stopped() {
+    let _guard = subscribe();
+    const AFTER: Duration = Duration::from_secs(120);
+    const FULL: usize = 1 << 20;
+    let mut transport = TransportConfig::default();
+    transport
+        .stream_receive_window((FULL as u32).into())
+        .receive_window((FULL as u32).into())
+        .max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()))
+        .stop_unread_after(Some(AFTER));
+    let mut config = client_config();
+    config.transport_config(Arc::new(transport));
+    let mut pair = Pair::default();
+    let (client, server) = pair.connect_with(config);
+    let left = pair.server_streams(server).open(Dir::Uni).unwrap();
+    let since = pair.time;
+    while pair.server_send(server, left).write(&[0; 1 << 10]).is_ok() {
         pair.drive();
-        assert_eq!(full(&mut pair), 2 * LIMIT);
     }
+    while pair.server_send(server, left).stopped() == Ok(None) {
+        assert!(!pair.client_conn_mut(client).is_closed());
+        assert!(pair.time < since + 2 * AFTER);
+        pair.time += Duration::from_secs(1);
+        pair.drive();
+    }
+    assert!(pair.time >= since + AFTER);
+    assert!(!pair.client_conn_mut(client).is_closed());
 }
 
-fn packets_with_data_nobody_takes(is_another_awaited: bool) -> u64 {
-    const PAUSE: Duration = Duration::from_secs(40);
-    const DATA: usize = 1 << 20;
-    let (mut pair, client, server) = pair_that_never_idles_out();
-    pair.latency = Duration::from_millis(20);
-    if is_another_awaited {
-        let s = pair.client_streams(client).open(Dir::Bi).unwrap();
-        write(&mut pair, client, s, 9);
-        assert_eq!(read(&mut pair, server, s, usize::MAX), 9);
-    }
-    let now = pair.time;
-    let awaited_after = pair.server_conn_mut(server).unread(now).awaited_after;
-    assert_eq!(awaited_after, is_another_awaited.then_some(9));
-    let s = pair.client_streams(client).open(Dir::Uni).unwrap();
-    write(&mut pair, client, s, 1);
-    assert_eq!(read(&mut pair, server, s, usize::MAX), 1);
-    pair.server_conn_mut(server).allow_receiving(0);
-    let mut sent = 0;
-    let mut step = |pair: &mut Pair| {
-        while sent < DATA {
-            let wrote = pair.client_send(client, s).write(&vec![7; DATA - sent]);
-            let Ok(wrote) = wrote else { break };
-            sent += wrote;
+#[test]
+fn a_client_that_is_gone_gives_the_account_its_unread_uploads_back() {
+    let _guard = subscribe();
+    const FULL: usize = 1 << 20;
+    for says_goodbye in [false, true] {
+        let pool = Pool::new(64 << 20);
+        let mut transport = TransportConfig::default();
+        transport
+            .stream_receive_window((FULL as u32).into())
+            .receive_window((2 * FULL as u32).into())
+            .receive_account(Some(Arc::new(pool.clone())))
+            .stop_unread_after(Some(Duration::from_secs(120)))
+            .whole_windows(16);
+        let server = ServerConfig {
+            transport: Arc::new(transport),
+            ..server_config()
+        };
+        let mut pair = Pair::new(Default::default(), server);
+        let (client, server) = pair.connect();
+        let left = pair.client_streams(client).open(Dir::Uni).unwrap();
+        assert_eq!(write(&mut pair, client, left, 2 * FULL), FULL);
+        let whole = pair.client_streams(client).open(Dir::Uni).unwrap();
+        assert_eq!(write(&mut pair, client, whole, FULL / 2), FULL / 2);
+        pair.client_send(client, whole).finish().unwrap();
+        pair.drive();
+        let held = || (pool.size - pool.free()) as usize;
+        assert!(held() >= FULL - FIRST + FULL / 2 - FIRST - 2 * FULL / 4);
+
+        pair.time += Duration::from_secs(2);
+        if says_goodbye {
+            pair.client.connections.get_mut(&client).unwrap().close(
+                pair.time,
+                VarInt(0),
+                Bytes::new(),
+            );
+            pair.drive();
+        } else {
+            pair.time += Duration::from_secs(60);
+            pair.drive_server();
         }
-        assert!(pair.step());
+        assert!(pair.server_conn_mut(server).is_closed());
+        assert_eq!(held(), FULL / 2 - 2 * FULL / 512);
+        assert_eq!(read(&mut pair, server, whole, usize::MAX), FULL / 2);
+    }
+}
+
+#[test]
+fn a_few_streams_get_the_whole_window_at_once_and_the_rest_earn_it() {
+    let _guard = subscribe();
+    const WHOLE: usize = 2 << 20;
+    const CONNECTION: usize = 4 << 20;
+    let pool = Pool::new(64 << 20);
+    let mut transport = TransportConfig::default();
+    transport
+        .stream_receive_window((FIRST as u32).into())
+        .raised_stream_receive_window(Some((WHOLE as u32).into()))
+        .receive_window((CONNECTION as u32).into())
+        .receive_account(Some(Arc::new(pool.clone())))
+        .whole_windows(2);
+    let server = ServerConfig {
+        transport: Arc::new(transport),
+        ..server_config()
     };
-    let from = pair.time;
-    while pair.time - from < PAUSE / 4 {
-        step(&mut pair);
-    }
-    let received = |pair: &mut Pair| pair.server_conn_mut(server).stats().udp_rx.datagrams;
-    let before = received(&mut pair);
-    while pair.time - from < PAUSE {
-        step(&mut pair);
-    }
-    let packets = received(&mut pair) - before;
-    pair.server_conn_mut(server).allow_receiving(u64::MAX);
-    let from = pair.time;
-    let mut got = 0;
-    while got < DATA {
-        step(&mut pair);
-        got += take(&mut pair, server, s, usize::MAX);
-        let took = pair.time - from;
-        assert!(took < PAUSE, "{got} in {took:?}");
-    }
-    packets
-}
+    let mut pair = Pair::new(Default::default(), server);
+    let (client, server) = pair.connect();
+    (pair.server_conn_mut(server)).set_receive_window((CONNECTION as u32).into());
+    let begin = |pair: &mut Pair| {
+        let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+        assert_eq!(write(pair, client, s, 32 << 20), FIRST);
+        assert_eq!(read(pair, server, s, FIRST), FIRST);
+        (s, write(pair, client, s, 32 << 20))
+    };
 
-#[test]
-fn a_peer_with_data_nobody_takes_falls_quiet_and_goes_on_once_someone_does() {
-    let _guard = subscribe();
-    let packets = packets_with_data_nobody_takes(false);
-    assert!(packets < 80, "{packets}");
-    let packets = packets_with_data_nobody_takes(true);
-    assert!((100..400).contains(&packets), "{packets}");
-}
+    let (first, window) = begin(&mut pair);
+    assert_eq!(window, WHOLE);
+    let (_, window) = begin(&mut pair);
+    assert_eq!(window, WHOLE);
+    let held = (pool.size - pool.free()) as usize;
+    let uncounted = CONNECTION / 4;
+    assert!((2 * (WHOLE - FIRST) - uncounted..=2 * WHOLE).contains(&held));
+    let (_, window) = begin(&mut pair);
+    assert_eq!(window, 2 * FIRST);
 
-#[test]
-fn a_lost_connection_keeps_what_came_whole_and_nothing_else() {
-    let _guard = subscribe();
-    const DATA: usize = 100 << 10;
-    let (mut pair, client, server) = pair_on(&Pool::new(0), 1 << 20, 4 << 20);
-    let [whole, unfinished] = [0; 2].map(|_| pair.client_streams(client).open(Dir::Uni).unwrap());
-    for s in [whole, unfinished] {
-        write(&mut pair, client, s, 1);
-        assert_eq!(read(&mut pair, server, s, usize::MAX), 1);
-        write(&mut pair, client, s, DATA);
-    }
-    pair.client_send(client, whole).finish().unwrap();
+    assert_eq!(read(&mut pair, server, first, usize::MAX), WHOLE);
+    pair.client_send(client, first).finish().unwrap();
     pair.drive();
-    let now = pair.time;
-    let unread = |pair: &mut Pair| pair.server_conn_mut(server).unread(now).bytes as usize;
-    assert_eq!(unread(&mut pair), 2 * DATA);
-    let mut streams = pair.server_conn_mut(server).unread(now).streams;
-    streams.sort_by_key(|stream| stream.id);
-    let may_come = streams.iter().map(|stream| stream.may_come as usize);
-    assert!(may_come.eq([0, (1 << 20) - DATA - 1]));
-    pair.server_conn_mut(server).forget_unfinished();
-    assert_eq!(unread(&mut pair), DATA);
-    assert_eq!(read(&mut pair, server, unfinished, usize::MAX), 0);
-    assert_eq!(read(&mut pair, server, whole, usize::MAX), DATA);
-}
-
-#[test]
-fn what_uploads_keep_is_told_until_the_peer_has_it() {
-    let _guard = subscribe();
-    let pool = Pool::new(0);
-    let (mut pair, client, _) = pair_on(&pool, 256 << 10, 1 << 20);
-    let stream = pair.client_streams(client).open(Dir::Uni).unwrap();
-    let left = pair.client_conn_mut(client).send_credit_left();
-    let written = pair.client_send(client, stream).write(&[7; 5000]);
-    assert_eq!(written, Ok(5000));
-    let now_left = pair.client_conn_mut(client).send_credit_left();
-    assert_eq!(left - now_left, 5000);
-    assert_eq!(pair.client_conn_mut(client).unacknowledged(), 5000);
-    pair.drive();
-    assert_eq!(pair.client_conn_mut(client).unacknowledged(), 0);
+    read(&mut pair, server, first, usize::MAX);
+    let (_, window) = begin(&mut pair);
+    assert_eq!(window, WHOLE);
 }
 
 #[test]
@@ -1073,4 +869,39 @@ fn a_stream_that_read_only_a_request_head_gets_no_more_window() {
     pair.drive();
     let sent = HEAD + data.len() + write(&mut pair, client, next, 4 << 20);
     assert_eq!(sent, FIRST);
+}
+
+#[test]
+fn unread_data_is_counted_only_once_it_takes_a_quarter_of_the_connections_window() {
+    let _guard = subscribe();
+    const WHOLE: usize = 2 << 20;
+    const CONNECTION: usize = 8 << 20;
+    let pool = Pool::new(64 << 20);
+    let mut transport = TransportConfig::default();
+    transport
+        .stream_receive_window((WHOLE as u32).into())
+        .receive_window((CONNECTION as u32).into())
+        .receive_account(Some(Arc::new(pool.clone())))
+        .whole_windows(16);
+    let server = ServerConfig {
+        transport: Arc::new(transport),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let (client, server) = pair.connect();
+    let fill = |pair: &mut Pair| {
+        let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+        assert_eq!(write(pair, client, s, 2 * WHOLE), WHOLE);
+        s
+    };
+    let held = || (pool.size - pool.free()) as usize;
+
+    let mut unread = vec![fill(&mut pair)];
+    assert_eq!(held(), 0);
+    unread.extend((0..9).map(|_| fill(&mut pair)));
+    assert!(held() >= 10 * (WHOLE - FIRST) - CONNECTION / 4);
+    for s in unread {
+        assert_eq!(read(&mut pair, server, s, usize::MAX), WHOLE);
+    }
+    assert_eq!(held(), 0);
 }

@@ -28,7 +28,7 @@ use crate::{
     udp_transmit,
 };
 use proto::{
-    ConnectionError, ConnectionHandle, ConnectionStats, Dir, Side, StreamEvent, StreamId, Unread,
+    ConnectionError, ConnectionHandle, ConnectionStats, Dir, Side, StreamEvent, StreamId,
     congestion::Controller,
 };
 
@@ -757,64 +757,11 @@ impl Connection {
         conn.wake();
     }
 
-    /// XRAY-PATCH 66: see [`proto::Connection::limit_receive_window()`]
-    pub fn limit_receive_window(&self, limit: u64) {
-        let mut conn = self.0.state.lock("limit_receive_window");
-        if conn.inner.limit_receive_window(limit) {
-            conn.wake();
-        }
-    }
-
-    /// XRAY-PATCH 66: see [`proto::Connection::allow_receiving()`]
-    pub fn allow_receiving(&self, bytes: u64) {
-        let mut conn = self.0.state.lock("allow_receiving");
-        conn.inner.allow_receiving(bytes);
-    }
-
-    /// XRAY-PATCH 66: see [`proto::Connection::credit_left()`]
-    pub fn credit_left(&self) -> u64 {
-        let conn = self.0.state.lock("credit_left");
-        conn.inner.credit_left()
-    }
-
-    /// XRAY-PATCH 66: see [`proto::Connection::send_credit_left()`]
-    pub fn send_credit_left(&self) -> u64 {
-        let conn = self.0.state.lock("send_credit_left");
-        conn.inner.send_credit_left()
-    }
-
-    /// XRAY-PATCH 66: see [`proto::Connection::unacknowledged()`]
-    pub fn unacknowledged(&self) -> u64 {
-        let conn = self.0.state.lock("unacknowledged");
-        conn.inner.unacknowledged()
-    }
-
-    /// XRAY-PATCH 66: see [`proto::Connection::unread()`]
-    pub fn unread(&self) -> Unread {
-        let conn = self.0.state.lock("unread");
-        conn.inner.unread(Instant::now())
-    }
-
-    /// XRAY-PATCH 66: see [`proto::Connection::forget_unfinished()`]
-    pub fn forget_unfinished(&self) {
-        let mut conn = self.0.state.lock("forget_unfinished");
-        conn.inner.forget_unfinished();
-    }
-
-    /// XRAY-PATCH 66: [`RecvStream::stop`] for one who does not have the stream; its
-    /// reader is told it is closed.
-    pub fn stop_unread(&self, stream: StreamId, error_code: VarInt) {
-        let mut conn = self.0.state.lock("stop_unread");
-        if conn.inner.recv_stream(stream).stop(error_code).is_ok() {
-            wake_stream(stream, &mut conn.blocked_readers);
-            conn.wake();
-        }
-    }
-
-    /// XRAY-PATCH 66: how many more bidirectional streams the peer lets us open.
-    pub fn bi_streams_left(&self) -> u64 {
-        let mut conn = self.0.state.lock("bi_streams_left");
-        conn.inner.streams().left(Dir::Bi)
+    /// See [`proto::Connection::credit_beside_unread()`]
+    pub fn credit_beside_unread(&self, unread_for: Duration) -> u64 {
+        let conn = self.0.state.lock("credit_beside_unread");
+        let now = conn.runtime.now();
+        conn.inner.credit_beside_unread(now, unread_for)
     }
 
     /// See [`proto::Connection::held_past_gaps()`]

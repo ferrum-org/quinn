@@ -295,13 +295,6 @@ impl Assembler {
         self.compact(1, 5)
     }
 
-    /// XRAY-PATCH 66: what comes next leaves a gap, so the last buffer needs no room.
-    pub(super) fn expect_gap(&mut self) {
-        if self.tail.room() > self.tail.bytes.len() / 8 {
-            self.tail.bytes = BytesMut::from(&self.tail.bytes[..]);
-        }
-    }
-
     /// XRAY-PATCH 47: `insert_copy` for a short stream that no account counts.
     pub(super) fn insert_uncounted(&mut self, at: u64, bytes: &[u8]) -> Result<(), TooManyChunks> {
         self.insert_copy(at, bytes)?;
@@ -366,20 +359,6 @@ impl Assembler {
     /// Number of bytes consumed by the application
     pub(super) fn bytes_read(&self) -> u64 {
         self.bytes_read
-    }
-
-    pub(super) fn buffered(&self) -> usize {
-        self.buffered + self.tail.bytes.len()
-    }
-
-    /// XRAY-PATCH 66: whether nothing is missing between what was read and `end`.
-    pub(super) fn has_all_to(&mut self, end: u64) -> bool {
-        self.push_tail(0);
-        let range = |chunk: &Buffer| (chunk.offset, chunk.offset + chunk.bytes.len() as u64);
-        let mut chunks: Vec<_> = self.data.iter().map(range).collect();
-        chunks.sort_unstable();
-        let follow = |to: u64, (from, end)| if from <= to { to.max(end) } else { to };
-        chunks.into_iter().fold(self.bytes_read, follow) >= end
     }
 
     /// Discard all buffered data
@@ -1039,6 +1018,39 @@ mod test {
                 (x.buffered, x.allocated, x.tail.bytes.capacity()),
                 (0, 0, 0)
             );
+        }
+    }
+
+    #[test]
+    fn slices_and_copies_of_one_stream_mix() {
+        let source: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        for order in 1..5 {
+            for copied in 0..64u32 {
+                let mut x = Assembler::new();
+                let mut read = Vec::new();
+                let frames: Vec<usize> = (0..source.len()).step_by(1000).collect();
+                for (group, frames) in frames.chunks(order).enumerate() {
+                    for &at in frames.iter().rev().chain(&frames[..1]) {
+                        let bytes = &source[at.saturating_sub(100)..at + 1000];
+                        let offset = at.saturating_sub(100) as u64;
+                        match copied >> ((at / 1000) % 6) & 1 {
+                            1 => x.insert_copy(offset, bytes).unwrap(),
+                            _ => (x.insert(offset, Bytes::copy_from_slice(bytes), bytes.len()))
+                                .unwrap(),
+                        }
+                    }
+                    if group % 3 == 0 {
+                        while let Some(chunk) = x.read(700, true) {
+                            read.extend_from_slice(&chunk.bytes);
+                        }
+                    }
+                }
+                while let Some(chunk) = x.read(usize::MAX, true) {
+                    read.extend_from_slice(&chunk.bytes);
+                }
+                assert!(read == source, "{order} {copied:b}");
+                assert_eq!((x.buffered, x.allocated), (0, 0));
+            }
         }
     }
 

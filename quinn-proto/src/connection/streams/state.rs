@@ -9,7 +9,7 @@ use bytes::BufMut;
 use rustc_hash::FxHashMap;
 use tracing::{debug, error, trace};
 
-use super::budget::{Lender, ReceiveAccount, Unread, UnreadStream};
+use super::budget::{Lender, ReceiveAccount};
 use super::{
     PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit, StreamEvent,
     StreamHalf, ThinRetransmits, WindowTuning,
@@ -117,10 +117,6 @@ pub struct StreamsState {
     pub(super) max_data: u64,
     /// The initial receive window
     receive_window: u64,
-    is_window_limited: bool,
-    may_receive: u64,
-    took_past_it: Option<Instant>,
-    refusing_for: Duration,
     /// Limit on incoming data, which is transmitted through `MAX_DATA` frames
     local_max_data: u64,
     /// The last value of `MAX_DATA` which had been queued for transmission in
@@ -165,6 +161,10 @@ pub struct StreamsState {
     tuning: WindowTuning,
     /// XRAY-PATCH 47
     pub(super) lender: Option<Lender>,
+    /// XRAY-PATCH 67: [`TransportConfig::whole_windows`](crate::TransportConfig::whole_windows).
+    pub(crate) whole_windows: usize,
+    /// XRAY-PATCH 67: [`TransportConfig::copy_unread_past`](crate::TransportConfig::copy_unread_past).
+    pub(crate) copy_unread_past: u64,
     /// The window the last stream read to its end had earned.
     earned_window: u64,
     /// How far past their own the windows of the next streams may be: what the
@@ -190,11 +190,6 @@ pub struct StreamsState {
 }
 
 const LEGACY_AT_MOST: u64 = 9 << 19;
-
-/// XRAY-PATCH 66: how often a packet past what may be received is let in.
-const TAKES_ONE_IN: Duration = Duration::from_millis(50);
-const TAKES_ONE_IN_WHILE_AWAITED: Duration = Duration::from_secs(2);
-const TAKES_ONE_IN_AT_LEAST: Duration = Duration::from_secs(16);
 
 impl StreamsState {
     #[allow(unreachable_pub)] // fuzzing only
@@ -228,10 +223,6 @@ impl StreamsState {
             connection_blocked: VecDeque::new(),
             max_data: 0,
             receive_window: receive_window.into(),
-            is_window_limited: false,
-            may_receive: u64::MAX,
-            took_past_it: None,
-            refusing_for: TAKES_ONE_IN,
             local_max_data: receive_window.into(),
             sent_max_data: receive_window,
             data_sent: 0,
@@ -251,6 +242,8 @@ impl StreamsState {
             raised_credit_after: 0,
             tuning: WindowTuning::default(),
             lender: None,
+            whole_windows: 0,
+            copy_unread_past: 0,
             earned_window: 0,
             legacy: 0,
             awaiting_room: Vec::new(),
@@ -362,6 +355,7 @@ impl StreamsState {
         })?;
 
         let initial = self.initial_recv_max_data(id);
+        let is_promised_whole = self.whole_windows > 0 && initial == self.stream_receive_window;
         let rs = match self.recv.get_mut(&id).map(get_or_insert_recv(initial)) {
             Some(rs) => rs,
             None => {
@@ -375,24 +369,40 @@ impl StreamsState {
             return Ok(ShouldTransmit(false));
         }
 
-        if self.may_receive > 0 || frame.offset <= rs.fills_to {
-            let end = frame.offset + frame.data.len() as u64;
-            rs.fills_to = rs.fills_to.max(end);
-        }
-        if self.may_receive < u64::MAX {
-            self.may_receive = self.may_receive.saturating_sub(frame.data.len() as u64);
-        }
         let is_next = frame.offset <= rs.assembler.bytes_read();
+        let is_uncounted = self.whole_windows > 0
+            && self.local_max_data.saturating_sub(self.data_recvd) >= self.receive_window / 4 * 3;
+        let is_copied = self.lender.is_some() && rs.held() >= self.copy_unread_past;
         let (new_bytes, closed) = rs.ingest(
             frame,
             payload_len,
             self.data_recvd,
             self.local_max_data,
-            self.lender.is_some(),
+            is_copied,
         )?;
         self.data_recvd = self.data_recvd.saturating_add(new_bytes);
 
         if !rs.stopped {
+            if is_next && rs.unread_since.is_none() {
+                rs.unread_since = self.received_at;
+            }
+            rs.has_whole_window |= is_promised_whole;
+            // XRAY-PATCH 67: nor of what leaves the others room enough.
+            if is_uncounted && rs.has_whole_window && rs.final_offset_unknown() {
+                self.on_stream_frame(true, id);
+                return Ok(ShouldTransmit(false));
+            }
+            // XRAY-PATCH 67: what is the stream's own the account need not hear of.
+            let is_own = |lender: &Lender| rs.held() <= lender.start();
+            let is_untold = self.whole_windows > 0 && is_next && rs.final_offset_unknown();
+            if is_untold && self.lender.as_ref().is_some_and(is_own) {
+                if !rs.has_whole_window {
+                    rs.earned.arrived(self.received_at);
+                }
+                self.on_stream_frame(true, id);
+                return Ok(self.is_credit_due());
+            }
+            rs.look_at_reader(self.received_at);
             let covered = self.lender.as_mut().map(|lender| {
                 if is_next {
                     rs.earned.arrived(self.received_at);
@@ -401,12 +411,11 @@ impl StreamsState {
                 if rs.weigh(lender) {
                     lender.ask_patience();
                 }
-                lender.changed(new_bytes);
                 if rs.is_short() && !mem::replace(&mut rs.awaits_room, true) {
                     self.awaiting_room.push(id);
                 }
                 let may_widen = !is_next
-                    && !rs.earned.is_paced()
+                    && !rs.has_whole_window
                     && rs.can_send_flow_control()
                     && rs.assembler.bytes_read() >= self.raised_credit_after;
                 let most = (self.stream_receive_window).max(self.max_stream_receive_window);
@@ -466,7 +475,7 @@ impl StreamsState {
                 return Ok(ShouldTransmit(false));
             }
         };
-        let (covered, kept) = (rs.covered(), rs.kept());
+        let covered = rs.covered();
 
         // State transition
         if !rs.reset(
@@ -477,9 +486,6 @@ impl StreamsState {
         )? {
             // Redundant reset
             return Ok(ShouldTransmit(false));
-        }
-        if let Some(lender) = &self.lender {
-            lender.changed(kept);
         }
         let bytes_read = rs.assembler.bytes_read();
         let stopped = rs.stopped;
@@ -1128,38 +1134,6 @@ impl StreamsState {
         expanded
     }
 
-    /// XRAY-PATCH 66: see [`crate::Connection::limit_receive_window`].
-    pub(crate) fn limit_receive_window(&mut self, limit: u64) -> bool {
-        self.is_window_limited = true;
-        let owed = self.receive_window_shrink_debt;
-        if limit < self.receive_window {
-            self.receive_window_shrink_debt = owed + self.receive_window - limit;
-        } else {
-            let more = limit - self.receive_window;
-            self.receive_window_shrink_debt = owed.saturating_sub(more);
-            self.local_max_data += more.saturating_sub(owed);
-        }
-        self.receive_window = limit;
-        self.has_credit_to_announce()
-    }
-
-    /// XRAY-PATCH 66: see [`crate::Connection::allow_receiving`].
-    pub(crate) fn allow_receiving(&mut self, bytes: u64) {
-        self.may_receive = bytes;
-        if bytes > 0 {
-            self.refusing_for = TAKES_ONE_IN;
-        }
-    }
-
-    /// XRAY-PATCH 66: see [`crate::Connection::forget_unfinished`].
-    pub(crate) fn forget_unfinished(&mut self) {
-        for rs in self.recv.values_mut().flatten() {
-            if let Some(rs) = rs.as_open_recv_mut().filter(|rs| !rs.stopped) {
-                rs.forget_unfinished();
-            }
-        }
-    }
-
     pub(super) fn insert(&mut self, remote: bool, id: StreamId) {
         let bi = id.dir() == Dir::Bi;
         // bidirectional OR (unidirectional AND NOT remote)
@@ -1236,14 +1210,14 @@ impl StreamsState {
             self.receive_window_shrink_debt -= credits;
         }
 
-        ShouldTransmit(self.has_credit_to_announce())
-    }
-
-    fn has_credit_to_announce(&self) -> bool {
         if self.local_max_data > VarInt::MAX.into_inner() {
-            return false;
+            return ShouldTransmit(false);
         }
 
+        self.is_credit_due()
+    }
+
+    fn is_credit_due(&self) -> ShouldTransmit {
         // Only announce a window update if it's significant enough
         // to make it worthwhile sending a MAX_DATA frame.
         // We use a fraction of the configured connection receive window to make
@@ -1253,7 +1227,7 @@ impl StreamsState {
         // XRAY-PATCH 47: nor may what is left to the peer be less than what is due to it.
         let left = (self.sent_max_data.into_inner()).saturating_sub(self.data_recvd);
         let scarce = self.lender.is_some() && diff > 0 && diff >= left;
-        scarce || diff >= (self.receive_window / 8)
+        ShouldTransmit(scarce || diff >= (self.receive_window / 8))
     }
 
     /// XRAY-PATCH 47: counts `read` bytes of `rs` and lends it the window that
@@ -1270,9 +1244,6 @@ impl StreamsState {
         let Some(lender) = &self.lender else {
             return (false, false);
         };
-        if let Some(announce) = rs.follow_reader(lender, most.min(first)) {
-            return (announce, false);
-        }
         let announce = rs.borrow_window(lender, most);
         (
             announce,
@@ -1280,8 +1251,31 @@ impl StreamsState {
         )
     }
 
+    /// XRAY-PATCH 67: whether `rs` has a window it need not earn.
+    pub(super) fn gives_whole_window(&self, rs: &mut Recv, id: StreamId) -> bool {
+        if self.whole_windows > 0
+            && rs.is_at_first_window(self.initial_recv_max_data(id))
+            && rs.can_send_flow_control()
+            && rs.assembler.bytes_read() >= self.raised_credit_after
+        {
+            rs.has_whole_window = self.has_whole_window_left();
+        }
+        rs.has_whole_window
+    }
+
+    fn has_whole_window_left(&self) -> bool {
+        let is_whole = |rs: &&StreamRecv| {
+            (rs.as_open_recv()).is_some_and(|rs| rs.has_whole_window && rs.can_send_flow_control())
+        };
+        let given = || self.recv.values().flatten().filter(is_whole).count();
+        given() < self.whole_windows
+    }
+
     /// XRAY-PATCH 47: the next stream goes on with the window `rs` had earned.
     pub(super) fn bequeath_window(&mut self, id: StreamId, rs: &Recv) {
+        if rs.has_whole_window {
+            return;
+        }
         let (first, window) = (self.initial_recv_max_data(id), rs.earned.window());
         let left = self.legacy + 2 * window.saturating_sub(first);
         self.legacy = left.min(self.receive_window / 2).min(LEGACY_AT_MOST);
@@ -1293,7 +1287,13 @@ impl StreamsState {
     /// XRAY-PATCH 47: takes the room the account has by now for unread bytes it
     /// had none for; returns the credit due for them.
     pub(crate) fn cover_waiting(&mut self) -> u64 {
-        let Some(lender) = &self.lender else { return 0 };
+        let Some(lender) = self
+            .lender
+            .as_ref()
+            .filter(|_| !self.awaiting_room.is_empty())
+        else {
+            return 0;
+        };
         let mut covered = 0;
         while let Some(id) = self.awaiting_room.last() {
             let waiting = self.recv.get_mut(id).and_then(|rs| rs.as_mut());
@@ -1309,97 +1309,61 @@ impl StreamsState {
         covered
     }
 
-    /// XRAY-PATCH 66: see [`crate::Connection::allow_receiving`].
-    pub(crate) fn refuses(&mut self, frame: &frame::Stream, now: Instant) -> bool {
-        const READS_WITHIN: Duration = Duration::from_millis(500);
-        const FOR_A_READER: u64 = 256 << 10;
-        if self.may_receive > 0 || frame.data.is_empty() {
-            return false;
+    /// XRAY-PATCH 67: whether unread data leaves the peer little to send any other.
+    pub(crate) fn is_short_of_credit(&self) -> bool {
+        self.local_max_data.saturating_sub(self.data_recvd) < self.receive_window / 8
+    }
+
+    /// XRAY-PATCH 66
+    pub(crate) fn credit_beside_unread(&self, now: Instant, unread_for: Duration) -> u64 {
+        let open = self.recv.values().flatten();
+        let left = open.filter_map(StreamRecv::as_open_recv).filter(|rs| {
+            let since = rs.unread_since.filter(|_| rs.held() > 0);
+            since.is_some_and(|since| since + unread_for <= now)
+        });
+        let may_come: u64 = left.map(Recv::may_come).sum();
+        self.local_max_data
+            .saturating_sub(self.data_recvd + may_come)
+    }
+
+    pub(crate) fn ask_readers(&mut self, now: Instant) {
+        let open = self.recv.values_mut().flatten();
+        for rs in open.filter_map(StreamRecv::as_open_recv_mut) {
+            rs.ask_reader(now);
         }
-        let end = frame.offset + frame.data.len() as u64;
-        let (read, takes_to) = match self.recv.get(&frame.id) {
-            Some(Some(rs)) => match rs.as_open_recv().filter(|rs| !rs.stopped) {
-                Some(rs) => {
-                    let read = rs.assembler.bytes_read();
-                    let left = |since| now.saturating_duration_since(since);
-                    let reads = (rs.earned.unread_since()).is_none_or(|at| left(at) < READS_WITHIN);
-                    let ahead = if reads { read + FOR_A_READER } else { 0 };
-                    (read, rs.fills_to.max(ahead))
-                }
-                None => return false,
-            },
-            Some(None) => (0, 0),
-            None => return false,
+    }
+
+    pub(crate) fn left_unfinished(&self, now: Instant, left_for: Duration) -> Vec<StreamId> {
+        let is_left = |rs: &Recv| {
+            let is_stale = rs.unread_since.is_some_and(|since| since + left_for <= now);
+            is_stale && rs.held() > 0 && rs.final_offset_unknown()
         };
-        if frame.offset <= read || end <= takes_to {
-            return false;
-        }
-        let may_take = |at| now.saturating_duration_since(at) >= self.refusing_for;
-        if self.took_past_it.is_none_or(may_take) {
-            self.took_past_it = Some(now);
-            let most = match self.awaited_after().is_some() {
-                true => TAKES_ONE_IN_WHILE_AWAITED,
-                false => TAKES_ONE_IN_AT_LEAST,
-            };
-            self.refusing_for = (2 * self.refusing_for).min(most);
-            return false;
-        }
-        let stream = self.recv.get_mut(&frame.id).and_then(|rs| rs.as_mut());
-        if let Some(rs) = stream.and_then(|rs| rs.as_open_recv_mut()) {
-            rs.assembler.expect_gap();
-        }
-        true
+        let open = self.recv.iter().filter_map(|(&id, rs)| {
+            let rs = rs.as_ref()?.as_open_recv()?;
+            is_left(rs).then_some(id)
+        });
+        open.collect()
     }
 
-    /// XRAY-PATCH 66: see [`crate::Connection::credit_left`].
-    pub(crate) fn credit_left(&self) -> u64 {
-        self.local_max_data.saturating_sub(self.data_recvd)
-    }
-
-    /// XRAY-PATCH 66: see [`crate::Connection::send_credit_left`].
-    pub(crate) fn send_credit_left(&self) -> u64 {
-        self.max_data - self.data_sent
-    }
-
-    /// XRAY-PATCH 66: see [`crate::Connection::unacknowledged`].
-    pub(crate) fn unacknowledged(&self) -> u64 {
-        self.unacked_data
-    }
-
-    /// XRAY-PATCH 66: see [`crate::Connection::unread`].
-    pub(crate) fn unread(&self, now: Instant) -> Unread {
-        let mut unread = Unread {
-            awaited_after: self.awaited_after(),
-            ..Unread::default()
+    /// XRAY-PATCH 67: the stream that has held the most for the longest, of those not
+    /// read for `after`; else when the first of them will be one.
+    pub(crate) fn longest_unread(
+        &self,
+        now: Instant,
+        after: Duration,
+    ) -> Result<StreamId, Option<Instant>> {
+        let unread = || {
+            self.recv.iter().filter_map(|(&id, rs)| {
+                let rs = rs.as_ref()?.as_open_recv()?;
+                let since = rs.unread_since.filter(|_| rs.held() > 0)?;
+                Some((id, rs.held(), since, since + after))
+            })
         };
-        for (&id, rs) in &self.recv {
-            let Some(rs) = rs.as_ref().and_then(|rs| rs.as_open_recv()) else {
-                continue;
-            };
-            let held = rs.kept();
-            unread.bytes += held;
-            if let Some(since) = rs.earned.unread_since().filter(|_| held > 0) {
-                unread.streams.push(UnreadStream {
-                    id,
-                    held,
-                    may_come: rs.may_come(),
-                    idle: now.saturating_duration_since(since),
-                    idle_before: rs.earned.idle_before(),
-                    per_second: rs.earned.per_second(now),
-                });
-            }
-        }
-        unread
-    }
-
-    fn awaited_after(&self) -> Option<u64> {
-        let is_dry = |rs: &Recv| rs.earned.is_dry() && rs.is_receiving() && !rs.stopped;
-        (self.recv.iter())
-            .filter(|(id, _)| id.dir() == Dir::Bi)
-            .filter_map(|(_, rs)| rs.as_ref()?.as_open_recv())
-            .filter(|rs| is_dry(rs))
-            .map(|rs| rs.assembler.bytes_read())
-            .reduce(|read, more| read + more)
+        unread()
+            .filter(|&(.., until)| until <= now)
+            .max_by_key(|&(_, held, since, _)| u128::from(held) * (now - since).as_millis())
+            .map(|(id, ..)| id)
+            .ok_or_else(|| unread().map(|(.., until)| until).min())
     }
 
     /// XRAY-PATCH 47: whether the memory of the application has no room for `frame`,
@@ -1451,7 +1415,7 @@ impl StreamsState {
 
     fn fit_stream_window(&mut self, window: u64) -> bool {
         let wanted = (window + window / 2).min(self.max_receive_window);
-        if wanted <= self.receive_window || self.is_window_limited {
+        if wanted <= self.receive_window {
             return false;
         }
         let now = Instant::now();
@@ -1463,7 +1427,7 @@ impl StreamsState {
     /// XRAY-PATCH: auto-tunes the connection window (bytes read so far are
     /// `local_max_data - receive_window`).
     pub(super) fn tune_receive_window(&mut self) {
-        if self.max_receive_window <= self.receive_window || self.is_window_limited {
+        if self.max_receive_window <= self.receive_window {
             return;
         }
         let read = self.local_max_data.saturating_sub(self.receive_window);

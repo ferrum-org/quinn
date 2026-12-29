@@ -7051,6 +7051,36 @@ fn a_controller_hears_of_packets_as_the_acks_in_order_tell_of_them() {
 }
 
 #[test]
+fn a_path_that_jitters_is_measured_as_often_as_acks_come_in_order() {
+    let _guard = subscribe();
+    let congestion = WideOpen::default();
+    let (mut pair, client) = connect_over_50_ms_with(congestion.clone());
+    let early = |n| if n % 4 > 1 { -3 } else { 0 };
+    send_unevenly(&mut pair, client, 60, |n| if n == 20 { 8 } else { 0 });
+    congestion.heard.lock().unwrap().clear();
+    send_and_answer_unevenly(&mut pair, client, 400, |_| 0, early);
+    let heard = congestion.heard.lock().unwrap();
+    let measured = heard.iter().filter(|(_, in_order)| in_order.is_some());
+    let measured = measured.count();
+    assert!(measured >= 90, "{measured} of {}", heard.len());
+}
+
+#[test]
+fn what_an_early_ack_told_of_is_not_measured_by_a_later_one() {
+    let _guard = subscribe();
+    let congestion = WideOpen::default();
+    let (mut pair, client) = connect_over_50_ms_with(congestion.clone());
+    send_unevenly(&mut pair, client, 60, |n| if n == 20 { 8 } else { 0 });
+    congestion.heard.lock().unwrap().clear();
+    let early = |n| if (100..104).contains(&n) { -50 } else { 0 };
+    let lost = |n| if (104..160).contains(&n) { 400 } else { 0 };
+    send_and_answer_unevenly(&mut pair, client, 300, |_| 0, |n| early(n) + lost(n));
+    let heard = congestion.heard.lock().unwrap();
+    let most = heard.iter().filter_map(|(_, in_order)| *in_order).max();
+    assert!(most < Some(Duration::from_millis(150)), "{most:?}");
+}
+
+#[test]
 fn acks_that_overtook_others_measure_no_round_trip() {
     let _guard = subscribe();
     let (mut pair, client) = connect_over_50_ms();

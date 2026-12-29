@@ -926,7 +926,7 @@ acked past them releases them without going through the range set.
 ## 47. Receive windows out of a shared budget
 
 `connection/streams/budget.rs`, `TransportConfig::receive_account` (off by
-default; Hysteria and MASQUE leave it off). The budget itself belongs to the
+default; MASQUE leaves it off). The budget itself belongs to the
 application, which gives each connection's config its own `ReceiveAccount`, so ferrum's
 HTTP/3 connections take from the one its HTTP/2 connections do.
 
@@ -1209,6 +1209,8 @@ controller: at 5% and 100 ms nearly all news comes early, and Hysteria had
 Tests: `tests::a_packet_that_overtakes_others_measures_no_round_trip`,
 `tests::packets_that_change_places_leave_the_least_round_trip`,
 `tests::acks_that_overtook_others_measure_no_round_trip`,
+`tests::what_an_early_ack_told_of_is_not_measured_by_a_later_one`,
+`tests::a_path_that_jitters_is_measured_as_often_as_acks_come_in_order`,
 `tests::an_ack_delay_is_not_taken_off_a_packet_older_than_the_largest`,
 `tests::a_controller_hears_of_packets_whatever_numbers_the_peer_skips`,
 `tests::a_controller_hears_of_packets_as_the_acks_in_order_tell_of_them`,
@@ -1480,76 +1482,90 @@ fair share, and one in ten to a common queue.
 `send` and `send_datagram_wait` queue with the others and work as before. Tests:
 `connection::datagrams::tests`.
 
-## 66. A client short of memory
+## 66. The credit unread streams leave to others
 
-`Connection::unread` (`streams/state.rs`, `streams/budget.rs` `Pace`), quinn's
-`Connection::stop_unread` and `bi_streams_left`, and `ReceiveAccount::promise`,
-all with a `receive_account` only. Nothing calls them by itself.
+`Connection::credit_beside_unread` (`connection/mod.rs`, `connection/streams/state.rs`,
+`Recv::may_come`; quinn's `Connection::credit_beside_unread`). An application that can
+hold only so many connection windows puts a new request where it can go on. What is
+left of the connection's credit does not tell that: three streams whose readers
+stopped may still get 6 MiB each with Chrome's transport parameters, and fill the 15 MiB
+later. So what a stream not read for the given time may still get is taken off. Nothing
+in quinn calls it. Test:
+`tests::receive_budget::an_unread_stream_leaves_others_the_credit_it_was_not_promised`.
 
-What a browser's transport parameters promise a stream (Chrome's 6 MiB) cannot
-be taken back. An application that cannot hold that for all its streams (an iOS
-extension has 50 MB for everything) needs four things:
+## 67. Unread streams do not keep the last of the connection's credit
 
-- Not to promise it again. If `ReceiveAccount::promise` answers, a stream's window
-  past the first one follows its reader: it asks for what the reader took in a
-  second, twice, no more than the first, and gets what the account says. The
-  account knows what all streams were promised that way, so it can part its room.
-  Until the reader is that close to the end of the first window it would get no credit,
-  a minute and a half at 60 KB/s with Chrome's 6 MiB, and nginx closes a stream that could
-  not be written to for 60 s (`send_timeout`). So 32 KiB more are given for every 512 KiB
-  read. Test: `a_slow_reader_gives_a_little_credit_long_before_its_first_window_is_read`.
-- To see that the connection is out of credit: `credit_left`.
-- To count what uploads keep in the same memory: `unacknowledged`.
-- To choose what to stop when that is not enough. `unread` tells what each stream
-  holds, how long its reader has taken nothing, how long it did the time before (a
-  slow app takes its data in parts, seconds apart) and how much it takes a second. A
-  reader that waits for data, past a lost packet too, is not listed; what such
-  readers of bidirectional streams have read so far is `awaited_after`.
+`TransportConfig::stop_unread_after` (off by default; ferrum's Hysteria sets it),
+`connection/mod.rs` (`watch_unread`, `look_at_readers`, `stop_unread`, `Timer::Unread`),
+`connection/streams/state.rs` (`is_short_of_credit`, `longest_unread`). What a
+browser's transport parameters promise a stream (Chrome: 6 MiB) cannot be taken
+back, and three streams nobody reads fill the 15 MiB of the connection: no other
+stream gets a byte until one of them is read. An account (§47) gives that credit
+back, but only while its budget has room, and an iOS extension has none to lend.
 
-Several connections promise more together than one does (Chrome's Initial gives
-each 15 MiB), so two more calls let the application keep them all within one sum:
+Once the peer has less than an eighth of the connection's window left, a stream
+whose reader has left what there is for the given time is stopped (code 0), the
+one with the most unread bytes times the time first, one at a time until there
+is more. Its reader gets `ClosedStream`. While there is credit nothing is stopped,
+however long it stands. A reader that waits, past a lost packet too, leaves nothing.
+The timer runs only while credit is short.
 
-- `limit_receive_window` lowers the connection's window. Credit already given
-  stays, and is not renewed until the reader is back under the new window. It may
-  raise the window past the first one: a live reader needs credit beside streams
-  whose readers stopped. From the first call on the window does not tune itself.
-- `allow_receiving` says how much more stream data the connection takes at all,
-  given credit or not. A stream whose reader took something in the last 500 ms, or waits, still
-  gets 256 KiB ahead of it: packets come in bursts, and with each refused but the
-  next one its loss would leave a live download a packet a round trip.
-  A packet with stream data past it is processed but for
-  that data and is not acknowledged. The peer sees a loss: it slows down and
-  sends the data again. ACKs, resets and flow control still count, which they do
-  not if the socket is not read. One packet past it is taken in 50 ms, then after
-  twice the time as long as nobody reads, up to 2 s if a reader waits and 16 s if
-  none does: with nothing acknowledged the peer's PTO doubles up to tens of
-  seconds, its window updates wait for that, and uploads on the connection stood
-  still for 20 s. What the peer sends in vain is the price, so this is a last
-  resort, for credit that cannot be taken back.
+`RecvStream::set_taker` (none by default; ferrum's Hysteria client sets it for TCP):
+a relay reads a stream only once its own reader, an app behind a TCP socket, has
+made room, so one that takes 12 KB/s may leave the stream alone for longer than
+the given time. The counter says how much that reader has taken. It is looked at
+50 ms after the stream was last read (a frame has to come for it), when credit gets
+short and every half of the idle timeout from then on (`Recv::look_at_reader`,
+`Recv::ask_reader`): whenever it moved, or was not looked at before, the given time
+starts anew. So the time has to be longer than such a reader is ever seen to take
+nothing: a TCP window that was shut opens by a sixteenth of the receive buffer, and with
+Linux's 6 MiB that was seen to take up to 57 s at 0.1 Mbit/s and 115 s at 0.05. A slow
+reader may so hold its window of a connection without an account for as long as
+it reads, as it does without this patch.
 
-An application need not poll for all that: `ReceiveAccount::changed` tells that
-bytes came or were taken, or that a reader began to wait. It is called with the
-connection locked, so it may only wake somebody.
+With no credit left nothing may cross the connection, and it would end by its idle
+timeout, live streams with it, before the given time is over: a client sends a
+PING at each of those looks.
 
-A lost connection keeps what its streams hold for as long as the application
-keeps them. `forget_unfinished` lets go of all but the streams that came whole;
-the readers of the others get the connection's error at once. A `RecvStream`
-dropped after the loss gives back what it held, though others keep the connection.
+A server's connection that ends, by the idle timeout or by the peer's close, stops
+the uploads that lack their end and were left unread for the idle timeout or for 1 s
+(`Connection::drop_left_uploads`): nobody will end them, and with the reader stuck at its
+target they kept the account's room until it gave up. What was received whole, and
+what is being read, is still there to read.
 
-Tests, in `tests::receive_budget`:
-`what_is_unread_is_told_by_stream_and_the_window_follows_the_reader`,
-`a_connections_window_shrinks_and_grows_as_told`,
-`a_window_that_was_limited_does_not_tune_itself`,
-`data_past_what_is_allowed_is_not_acknowledged_and_comes_again`,
-`a_reader_goes_on_past_what_is_allowed`,
-`a_peer_with_data_nobody_takes_falls_quiet_and_goes_on_once_someone_does`,
-`a_lost_connection_keeps_what_came_whole_and_nothing_else`; in quinn's `tests`:
-`a_stream_of_a_lost_connection_gives_back_what_it_held`.
+`TransportConfig::whole_windows` (0 by default; ferrum's Hysteria has 16):
+with an account a stream earns its window by doubling (§47), and an upload that
+starts at 64 KiB falls behind BBR's start: 16 MB at 150 ms took 1010 ms, not 750.
+So that many streams of the peer at a time get the raised stream window once 32 KiB
+of them were read (§33), as without an account, and take from the account only what
+they hold unread. So do all streams that the transport parameters promise the whole
+window, a client's own. Their windows follow the rule without an account. The rest
+earn theirs, so 64 uploads that stop after the first bytes hold 16 windows, not 64.
+With such windows the account is not asked about a stream that holds no more than its own
+(§47), nor about a stream with a whole window while the peer has three quarters of the
+connection's window left: then one frame counts all its stream holds, and up to a
+quarter of the window stays uncounted. Counting at each frame cost a Hysteria client
+1.5% more instructions on a download. A read that gave nothing looks at no window.
+
+`TransportConfig::copy_unread_past` (0 by default; ferrum's Hysteria has 64 KiB):
+an account's data is copied out of the receive batches, so that what is counted is
+what is held (§47). For a reader that keeps up that is a copy for nothing: with it
+and the count of what each read earned, uploads cost a Hysteria server 3 to 5% more
+instructions. Up to that much unread
+a stream keeps slices of the batches, as without an account.
+
+Tests: `connection::assembler::test::slices_and_copies_of_one_stream_mix`,
+`tests::receive_budget::streams_nobody_reads_are_stopped_one_at_a_time_and_only_for_want_of_credit`,
+`tests::receive_budget::a_reader_that_takes_seldom_is_not_given_up_for_one_that_takes_nothing`,
+`tests::receive_budget::a_connection_whose_credit_is_all_unread_lives_until_a_stream_is_stopped`,
+`tests::receive_budget::a_client_that_is_gone_gives_the_account_its_unread_uploads_back`,
+`tests::receive_budget::a_few_streams_get_the_whole_window_at_once_and_the_rest_earn_it`,
+`tests::receive_budget::unread_data_is_counted_only_once_it_takes_a_quarter_of_the_connections_window`.
 
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (491 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (489 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

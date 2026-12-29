@@ -35,6 +35,9 @@ pub struct TransportConfig {
     pub(crate) max_receive_window: VarInt,
     pub(crate) raised_stream_receive_window: Option<VarInt>,
     pub(crate) receive_account: Option<Arc<dyn ReceiveAccount>>,
+    pub(crate) stop_unread_after: Option<Duration>,
+    pub(crate) whole_windows: usize,
+    pub(crate) copy_unread_past: u64,
     pub(crate) send_window: u64,
     pub(crate) send_fairness: bool,
     pub(crate) stream_packet_boundary: Option<u64>,
@@ -176,6 +179,30 @@ impl TransportConfig {
     /// credit back at once, so streams nobody reads stop no others.
     pub fn receive_account(&mut self, account: Option<Arc<dyn ReceiveAccount>>) -> &mut Self {
         self.receive_account = account;
+        self
+    }
+
+    /// XRAY-PATCH 67: once unread data leaves the peer less than an eighth of the
+    /// connection's window, streams whose reader has taken nothing for `value` are
+    /// stopped, one at a time until there is more. `None`: never.
+    pub fn stop_unread_after(&mut self, value: Option<Duration>) -> &mut Self {
+        self.stop_unread_after = value;
+        self
+    }
+
+    /// XRAY-PATCH 67: with a [`Self::receive_account`], how many streams of the peer
+    /// at a time get the raised stream window as soon as they are read from, not
+    /// only as they earn it. Unless it is 0, the default, streams promised the whole
+    /// window by the transport parameters need not earn it either.
+    pub fn whole_windows(&mut self, value: usize) -> &mut Self {
+        self.whole_windows = value;
+        self
+    }
+
+    /// XRAY-PATCH 67: with a [`Self::receive_account`], how much a stream holds unread
+    /// before what arrives is copied out of the receive batches (0 by default: all is).
+    pub fn copy_unread_past(&mut self, value: u64) -> &mut Self {
+        self.copy_unread_past = value;
         self
     }
 
@@ -506,6 +533,9 @@ impl Default for TransportConfig {
             max_receive_window: VarInt(0),
             raised_stream_receive_window: None,
             receive_account: None,
+            stop_unread_after: None,
+            whole_windows: 0,
+            copy_unread_past: 0,
             send_window: (8 * STREAM_RWND).into(),
             send_fairness: true,
             stream_packet_boundary: None,
@@ -557,6 +587,9 @@ impl fmt::Debug for TransportConfig {
             max_receive_window,
             raised_stream_receive_window,
             receive_account,
+            stop_unread_after,
+            whole_windows,
+            copy_unread_past,
             send_window,
             send_fairness,
             stream_packet_boundary,
@@ -598,6 +631,9 @@ impl fmt::Debug for TransportConfig {
             .field("max_receive_window", max_receive_window)
             .field("raised_stream_receive_window", raised_stream_receive_window)
             .field("receive_account", receive_account)
+            .field("stop_unread_after", stop_unread_after)
+            .field("whole_windows", whole_windows)
+            .field("copy_unread_past", copy_unread_past)
             .field("send_window", send_window)
             .field("send_fairness", send_fairness)
             .field("stream_packet_boundary", stream_packet_boundary)

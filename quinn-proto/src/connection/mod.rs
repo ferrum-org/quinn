@@ -96,7 +96,7 @@ pub use streams::StreamsState;
 use streams::StreamsState;
 pub use streams::{
     Chunks, ClosedStream, FinishError, ReadError, ReadableError, ReceiveAccount, RecvStream,
-    SendStream, ShouldTransmit, StreamEvent, Streams, Unread, UnreadStream, WriteError, Written,
+    SendStream, ShouldTransmit, StreamEvent, Streams, WriteError, Written,
 };
 
 mod timer;
@@ -451,6 +451,8 @@ impl Connection {
         this.streams.stream_packet_boundary = this.config.stream_packet_boundary;
         if let Some(account) = &this.config.receive_account {
             this.streams.lend_from(account.clone());
+            this.streams.whole_windows = this.config.whole_windows;
+            this.streams.copy_unread_past = this.config.copy_unread_past;
         }
         // XRAY-PATCH 33: no auto-tuning until the application raises the limits.
         if this.config.raised_stream_receive_window.is_some() {
@@ -1483,7 +1485,11 @@ impl Connection {
                         );
                         self.error = Some(ConnectionError::TimedOut);
                     }
-                    _ => self.kill(ConnectionError::TimedOut),
+                    _ => {
+                        let silence = self.idle_timeout.unwrap_or_default();
+                        self.drop_left_uploads(now, silence);
+                        self.kill(ConnectionError::TimedOut)
+                    }
                 },
                 Timer::KeepAlive => {
                     trace!("sending keep-alive");
@@ -1515,6 +1521,7 @@ impl Connection {
                 Timer::Pacing => trace!("pacing timer expired"),
                 Timer::MtuProbe => trace!("MTU probe due"),
                 Timer::PathWatch => self.on_path_watch_timeout(now),
+                Timer::Unread => self.stop_unread(now),
                 Timer::PushNewCid => {
                     // Update `retire_prior_to` field in NEW_CONNECTION_ID frame
                     let num_new_cid = self.local_cid_state.on_cid_timeout().into();
@@ -1774,62 +1781,74 @@ impl Connection {
                 self.config.max_receive_window.into(),
             );
         }
-        let raised = self.streams.set_receive_window(receive_window);
-        // XRAY-PATCH 47: and takes what the account has by now for unread data.
+        if self.streams.set_receive_window(receive_window) {
+            self.spaces[SpaceId::Data].pending.max_data = true;
+        }
+        self.cover_waiting();
+    }
+
+    /// XRAY-PATCH 66: how much the peer may send on new streams once those whose reader
+    /// has taken nothing for `unread_for` got all they were promised.
+    pub fn credit_beside_unread(&self, now: Instant, unread_for: Duration) -> u64 {
+        self.streams.credit_beside_unread(now, unread_for)
+    }
+
+    /// XRAY-PATCH 47: takes what the account has by now for unread data.
+    fn cover_waiting(&mut self) {
         let waiting = self.streams.cover_waiting();
-        if raised || self.streams.add_read_credits(waiting).should_transmit() {
+        if self.streams.add_read_credits(waiting).should_transmit() {
             self.spaces[SpaceId::Data].pending.max_data = true;
         }
     }
 
-    /// XRAY-PATCH 66: the connection's window from now on; it does not tune itself any more.
-    /// Credit the peer has past it stays and is not renewed. Returns whether there is more to
-    /// announce.
-    pub fn limit_receive_window(&mut self, limit: u64) -> bool {
-        let raised = self.streams.limit_receive_window(limit);
-        if raised {
-            self.spaces[SpaceId::Data].pending.max_data = true;
+    /// XRAY-PATCH 67: sees to it that unread streams do not keep the credit of the others.
+    #[inline]
+    fn watch_unread(&mut self, now: Instant) {
+        if self.streams.is_short_of_credit() && self.timers.get(Timer::Unread).is_none() {
+            self.look_at_readers(now);
         }
-        raised
     }
 
-    /// XRAY-PATCH 66: takes `bytes` more of stream data, then none until the next call; at first
-    /// there is no limit. A packet with stream data past them is not acknowledged, as if it were
-    /// lost, so the peer slows down and sends it again. Its other frames count. A packet
-    /// is taken nevertheless if its data is the next of a stream or fills a gap before what was
-    /// allowed, which [`Self::unread()`] counts already. So is one other in 50 ms: a peer that
-    /// hears of none sends ever less often, and what it has to tell about other streams waits too.
-    /// While nobody reads, the next is let in after twice the time, up to 2 s if a reader waits
-    /// and 16 s if none does.
-    pub fn allow_receiving(&mut self, bytes: u64) {
-        self.streams.allow_receiving(bytes);
+    #[cold]
+    fn look_at_readers(&mut self, now: Instant) {
+        if let Some(after) = self.config.stop_unread_after {
+            self.streams.ask_readers(now);
+            let looks_again = now + self.idle_timeout.unwrap_or(after) / 2;
+            let next = match self.streams.longest_unread(now, after) {
+                Ok(_) => now,
+                Err(next) => next.unwrap_or(looks_again).min(looks_again),
+            };
+            self.timers.set(Timer::Unread, next);
+        }
     }
 
-    /// XRAY-PATCH 66: how much more the peer may send on all streams together.
-    pub fn credit_left(&self) -> u64 {
-        self.streams.credit_left()
+    fn stop_unread(&mut self, now: Instant) {
+        let Some(after) = self.config.stop_unread_after else {
+            return;
+        };
+        if self.streams.is_short_of_credit() {
+            self.streams.ask_readers(now);
+        }
+        while self.streams.is_short_of_credit() {
+            let Ok(id) = self.streams.longest_unread(now, after) else {
+                break;
+            };
+            debug!(%id, "stopping a stream nobody reads: the others have no credit left");
+            let _ = self.recv_stream(id).stop(0u32.into());
+            self.cover_waiting();
+        }
+        if self.side.is_client() && self.streams.is_short_of_credit() {
+            self.ping();
+        }
+        self.watch_unread(now);
     }
 
-    /// XRAY-PATCH 66: how much more may be sent on all streams together.
-    pub fn send_credit_left(&self) -> u64 {
-        self.streams.send_credit_left()
-    }
-
-    /// XRAY-PATCH 66: how much written to streams the peer has not acknowledged, which is kept.
-    pub fn unacknowledged(&self) -> u64 {
-        self.streams.unacknowledged()
-    }
-
-    /// XRAY-PATCH 66: how much the connection holds unread, and the streams whose
-    /// readers leave some. With a [`TransportConfig::receive_account`] only.
-    pub fn unread(&self, now: Instant) -> Unread {
-        self.streams.unread(now)
-    }
-
-    /// XRAY-PATCH 66: for a lost connection: lets go of what came on streams that did not
-    /// come whole. Their readers get the error the connection was lost with at once.
-    pub fn forget_unfinished(&mut self) {
-        self.streams.forget_unfinished();
+    fn drop_left_uploads(&mut self, now: Instant, left_for: Duration) {
+        if self.side.is_server() && self.config.stop_unread_after.is_some() {
+            for id in self.streams.left_unfinished(now, left_for) {
+                let _ = self.recv_stream(id).stop(0u32.into());
+            }
+        }
     }
 
     fn on_ack_received(
@@ -3407,8 +3426,6 @@ impl Connection {
         if self.over_new_path {
             self.on_heard_over_new_path(now);
         }
-        let mut is_refused = false;
-        let mut is_let_in = false;
         let mut frames = frame::Iter::new(payload)?;
         while let Some(result) = frames.next() {
             let frame = result?;
@@ -3472,16 +3489,13 @@ impl Connection {
                 Frame::Crypto(frame) => {
                     self.read_crypto(now, SpaceId::Data, &frame)?;
                 }
-                Frame::Stream(frame) if !is_let_in && self.streams.refuses(&frame, now) => {
-                    is_refused = true;
-                }
                 // XRAY-PATCH 47
                 Frame::Stream(frame) if self.streams.has_no_room_for(&frame) => is_lost = true,
                 Frame::Stream(frame) => {
-                    is_let_in |= !frame.data.is_empty();
                     if self.streams.received(frame, payload_len)?.should_transmit() {
                         self.spaces[SpaceId::Data].pending.max_data = true;
                     }
+                    self.watch_unread(now);
                     if let Some(id) = self.streams.widened.take() {
                         self.spaces[SpaceId::Data]
                             .pending
@@ -3728,9 +3742,7 @@ impl Connection {
             self.allow_probe();
         }
         let space = &mut self.spaces[SpaceId::Data];
-        if is_refused {
-            space.pending_acks.leave_unacknowledged(number);
-        } else if space
+        if space
             .pending_acks
             .packet_received(now, number, ack_eliciting, &space.dedup)
         {
@@ -3751,6 +3763,7 @@ impl Connection {
         self.streams.queue_max_stream_id(pending);
 
         if let Some(reason) = close {
+            self.drop_left_uploads(now, Duration::from_secs(1));
             self.error = Some(reason.into());
             self.state = State::Draining;
             self.close = true;
@@ -4510,7 +4523,12 @@ impl Connection {
     pub(crate) fn is_idle(&self) -> bool {
         Timer::VALUES
             .iter()
-            .filter(|&&t| !matches!(t, Timer::KeepAlive | Timer::PushNewCid | Timer::KeyDiscard))
+            .filter(|&&t| {
+                !matches!(
+                    t,
+                    Timer::KeepAlive | Timer::PushNewCid | Timer::KeyDiscard | Timer::Unread
+                )
+            })
             .filter_map(|&t| Some((t, self.timers.get(t)?)))
             .min_by_key(|&(_, time)| time)
             .is_none_or(|(timer, _)| timer == Timer::Idle)
