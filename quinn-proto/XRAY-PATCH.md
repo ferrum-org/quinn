@@ -1480,10 +1480,19 @@ fair share, and one in ten to a common queue.
 `send` and `send_datagram_wait` queue with the others and work as before. Tests:
 `connection::datagrams::tests`.
 
+## 68. A stopped stream says so past a full window
+
+`write` looked at the connection's window before it asked whether the stream was
+stopped. A writer that waits is woken by STOP_SENDING once: it found the window
+full, waited again, and was not woken when the window opened, as its own stream
+had no credit left either. A server kept the answer to a closed tab, and the
+connection to its target, until it idled out. The stop is now asked first. Test:
+`a_stop_is_told_past_a_full_connection_window`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
-`cargo test -p quinn-proto --lib` (470 tests). Upstream tests whose expectations the
+`cargo test -p quinn-proto --lib` (480 tests). Upstream tests whose expectations the
 patches change are adjusted, with a comment naming the patch:
 `stop_opens_bidi` and `send_stopped` (§2: the stream is reset at once, freed once
 acknowledged, and still reports `Stopped`),

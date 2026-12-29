@@ -1206,6 +1206,42 @@ fn stop_stream() {
 }
 
 #[test]
+fn a_stop_is_told_past_a_full_connection_window() {
+    let _guard = subscribe();
+    let mut server = server_config();
+    server.transport = Arc::new(TransportConfig {
+        receive_window: VarInt(100),
+        ..TransportConfig::default()
+    });
+    let mut pair = Pair::new(Default::default(), server);
+    let (client_ch, server_ch) = pair.connect();
+
+    let stopped = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let full = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    assert_eq!(pair.client_send(client_ch, stopped).write(b"1"), Ok(1));
+    assert_eq!(pair.client_send(client_ch, full).write(&[0; 200]), Ok(99));
+    assert_eq!(
+        pair.client_send(client_ch, stopped).write(b"2"),
+        Err(WriteError::Blocked)
+    );
+    pair.drive();
+
+    const ERROR: VarInt = VarInt(42);
+    pair.server_recv(server_ch, stopped).stop(ERROR).unwrap();
+    pair.drive_server();
+    pair.drive_client();
+
+    assert_eq!(
+        pair.client_send(client_ch, full).write(b"2"),
+        Err(WriteError::Blocked)
+    );
+    assert_eq!(
+        pair.client_send(client_ch, stopped).write(b"2"),
+        Err(WriteError::Stopped(ERROR))
+    );
+}
+
+#[test]
 fn reject_self_signed_server_cert() {
     let _guard = subscribe();
     let mut pair = Pair::default();
