@@ -59,6 +59,7 @@ impl Recv {
         self.sent_max_stream_data = initial_max_data;
         self.end = 0;
         self.fills_to = 0;
+        self.announced_after = 0;
         self.stopped = false;
         self.window = 0;
         self.tuning = WindowTuning::default();
