@@ -74,6 +74,13 @@ impl Spared {
         self.awaited > 0 && self.memory.awaited.load(Relaxed) > self.memory.left()
     }
 
+    /// Whether the next stream is better off in another connection: this one is crowded,
+    /// or holds more than a stream and one more nobody reads would find no memory.
+    pub(super) fn is_full(&self) -> bool {
+        let window = self.memory.window.load(Relaxed);
+        self.is_crowded() || (self.held > window && self.memory.left() < window)
+    }
+
     /// The credit of a connection with `left` of it, once `read` bytes are no longer held.
     pub(super) fn credit(&mut self, read: u64, left: u64, window: u64) -> u64 {
         self.held -= read;

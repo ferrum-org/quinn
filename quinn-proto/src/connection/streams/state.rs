@@ -1338,8 +1338,8 @@ impl StreamsState {
         }
     }
 
-    pub(crate) fn is_crowded(&self) -> bool {
-        self.spares.as_ref().is_some_and(Spared::is_crowded)
+    pub(crate) fn is_full_of_unread(&self) -> bool {
+        self.spares.as_ref().is_some_and(Spared::is_full)
     }
 
     /// XRAY-PATCH 66: what the streams with much unread may still get.

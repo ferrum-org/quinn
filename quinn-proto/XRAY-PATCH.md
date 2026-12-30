@@ -1484,7 +1484,7 @@ fair share, and one in ten to a common queue.
 
 ## 66. Memory for what a client that can hold little has not read
 
-`UnreadMemory`, `TransportConfig::unread_memory` and `Connection::is_crowded`
+`UnreadMemory`, `TransportConfig::unread_memory` and `Connection::is_full_of_unread`
 (`connection/streams/spared.rs`, `connection/streams/state.rs`,
 `connection/streams/recv.rs`, `connection/mod.rs`; quinn's `Connection` has the last).
 An application that can hold only so much, an iOS extension for one, gives its
@@ -1500,7 +1500,9 @@ waits for nothing. For a connection without an account (§47); off by default.
   with Chrome's transport parameters, 12 MiB with Firefox's. Once all that such streams
   of all connections may still get is more than the memory left, new credit would go to
   them, and there would be none for another connection. Such a connection gets no more
-  than what is read, and `is_crowded` tells to open the next stream elsewhere.
+  than what is read. `is_full_of_unread` tells to open the next stream elsewhere, and so
+  it does before: when a connection holds more than one first window and the memory has
+  no room for another. Streams abandoned one after another would else fill it first.
 - **Window of a stream.** Past its first one, what its reader took in the last two round
   trips, 256 KiB at least and the first window at most: a reader that stops leaves little
   more than the first window already promised. A stream read slowly from a full window
@@ -1519,6 +1521,7 @@ Tests, in `tests::receive_budget`:
 `unread_data_takes_no_credit_while_there_is_memory_for_it`,
 `a_stream_reset_or_stopped_gives_its_memory_back`,
 `streams_with_more_to_come_than_there_is_memory_for_get_no_credit_for_it`,
+`a_connection_is_full_before_one_more_stream_nobody_reads_takes_the_last_memory`,
 `a_connection_out_of_credit_goes_on_once_another_gives_memory_back`,
 `a_stream_read_slowly_gets_back_part_of_what_is_read`,
 `a_stream_left_before_it_was_full_gets_no_more`,

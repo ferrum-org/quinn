@@ -601,20 +601,20 @@ fn streams_with_more_to_come_than_there_is_memory_for_get_no_credit_for_it() {
     let _guard = subscribe();
     let memory = unread_memory(8 * STREAM);
     let (mut pair, client, server) = sparing(&memory, 4 * STREAM);
-    let is_crowded = |pair: &mut Pair| pair.server_conn_mut(server).is_crowded();
+    let is_full = |pair: &mut Pair| pair.server_conn_mut(server).is_full_of_unread();
     let mut stopped = Vec::new();
     for _ in 0..7 {
         stopped.push(open(&mut pair, client));
         write(&mut pair, client, *stopped.last().unwrap(), STREAM / 8);
         pair.drive();
     }
-    assert!(!is_crowded(&mut pair));
+    assert!(!is_full(&mut pair));
     for _ in 0..3 {
         stopped.push(open(&mut pair, client));
         write(&mut pair, client, *stopped.last().unwrap(), STREAM / 8);
         pair.drive();
     }
-    assert!(is_crowded(&mut pair));
+    assert!(is_full(&mut pair));
     let more: usize = (stopped.iter())
         .map(|&s| write(&mut pair, client, s, STREAM))
         .sum();
@@ -623,8 +623,25 @@ fn streams_with_more_to_come_than_there_is_memory_for_get_no_credit_for_it() {
         read(&mut pair, server, *s, usize::MAX);
     }
     pair.drive();
-    assert!(!is_crowded(&mut pair));
+    assert!(!is_full(&mut pair));
     assert_eq!(write(&mut pair, client, stopped[0], 2 * STREAM), STREAM);
+}
+
+#[test]
+fn a_connection_is_full_before_one_more_stream_nobody_reads_takes_the_last_memory() {
+    let _guard = subscribe();
+    let memory = unread_memory(4 * STREAM);
+    let (mut pair, client, server) = sparing(&memory, 4 * STREAM);
+    let (mut other, other_client, other_server) = sparing(&memory, 4 * STREAM);
+    let s = open(&mut other, other_client);
+    assert_eq!(write(&mut other, other_client, s, STREAM), STREAM);
+    for is_full in [false, false, true] {
+        let s = open(&mut pair, client);
+        assert_eq!(write(&mut pair, client, s, STREAM * 7 / 8), STREAM * 7 / 8);
+        pair.drive();
+        assert_eq!(pair.server_conn_mut(server).is_full_of_unread(), is_full);
+    }
+    assert!(!other.server_conn_mut(other_server).is_full_of_unread());
 }
 
 #[test]

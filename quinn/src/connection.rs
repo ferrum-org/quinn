@@ -757,9 +757,10 @@ impl Connection {
         conn.wake();
     }
 
-    /// See [`proto::Connection::is_crowded()`]
-    pub fn is_crowded(&self) -> bool {
-        self.0.state.lock("is_crowded").inner.is_crowded()
+    /// See [`proto::Connection::is_full_of_unread()`]
+    pub fn is_full_of_unread(&self) -> bool {
+        let state = self.0.state.lock("is_full_of_unread");
+        state.inner.is_full_of_unread()
     }
 
     /// See [`proto::Connection::held_past_gaps()`]

@@ -1793,10 +1793,11 @@ impl Connection {
         self.cover_waiting();
     }
 
-    /// XRAY-PATCH 66: whether streams with much unread would take all the
-    /// [`TransportConfig::unread_memory`](crate::TransportConfig::unread_memory) left.
-    pub fn is_crowded(&self) -> bool {
-        self.streams.is_crowded()
+    /// XRAY-PATCH 66: whether streams nobody reads would take all the
+    /// [`TransportConfig::unread_memory`](crate::TransportConfig::unread_memory) left, the
+    /// next one included.
+    pub fn is_full_of_unread(&self) -> bool {
+        self.streams.is_full_of_unread()
     }
 
     /// XRAY-PATCH 47: takes what the account has by now for unread data.
