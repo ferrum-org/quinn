@@ -95,8 +95,8 @@ pub use streams::StreamsState;
 #[cfg(not(fuzzing))]
 use streams::StreamsState;
 pub use streams::{
-    Chunks, ClosedStream, FinishError, ReadError, ReadableError, ReceiveAccount, RecvStream,
-    SendStream, ShouldTransmit, StreamEvent, Streams, WriteError, Written,
+    Chunks, ClosedStream, FinishError, ReadError, ReadableError, Receivable, ReceiveAccount,
+    RecvStream, SendStream, ShouldTransmit, StreamEvent, Streams, WriteError, Written,
 };
 
 mod timer;
@@ -454,6 +454,7 @@ impl Connection {
             this.streams.whole_windows = this.config.whole_windows;
             this.streams.copy_unread_past = this.config.copy_unread_past;
         }
+        this.streams.spares_windows = this.config.spares_windows;
         // XRAY-PATCH 33: no auto-tuning until the application raises the limits.
         if this.config.raised_stream_receive_window.is_some() {
             this.streams.max_stream_receive_window = 0;
@@ -1787,10 +1788,18 @@ impl Connection {
         self.cover_waiting();
     }
 
-    /// XRAY-PATCH 66: how much the peer may send on new streams once those whose reader
-    /// has taken nothing for `unread_for` got all they were promised.
-    pub fn credit_beside_unread(&self, now: Instant, unread_for: Duration) -> u64 {
-        self.streams.credit_beside_unread(now, unread_for)
+    /// XRAY-PATCH 66: what is unread and what else the peer may send.
+    pub fn receivable(&self) -> Receivable {
+        self.streams.receivable()
+    }
+
+    /// XRAY-PATCH 66: stops the stream that has held the most for the longest, of those
+    /// whose reader has taken nothing for `after`, though the connection has credit.
+    pub fn stop_longest_unread(&mut self, now: Instant, after: Duration) -> Option<StreamId> {
+        self.streams.ask_readers(now);
+        let id = self.streams.longest_unread(now, after).ok()?;
+        let _ = self.recv_stream(id).stop(0u32.into());
+        Some(id)
     }
 
     /// XRAY-PATCH 47: takes what the account has by now for unread data.

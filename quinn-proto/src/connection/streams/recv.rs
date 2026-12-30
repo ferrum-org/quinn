@@ -34,6 +34,7 @@ pub(super) struct Recv {
 }
 
 const SETTLED_AFTER: Duration = Duration::from_millis(50);
+const LEAST_SPARED: u64 = 32 << 10;
 
 pub(super) struct Taker {
     taken: Box<dyn Fn() -> u64 + Send + Sync>,
@@ -315,6 +316,18 @@ impl Recv {
             true => self.sent_max_stream_data.saturating_sub(self.end),
             false => 0,
         }
+    }
+
+    /// XRAY-PATCH 66: `window` without eight times what is unread, but a quarter of what
+    /// is read is always given back; returns whether to announce it.
+    pub(super) fn spare_window(&mut self, window: u64) -> bool {
+        let read = self.assembler.bytes_read();
+        let least = (window + read / 4).saturating_sub(read);
+        let left = window.saturating_sub(8 * self.held());
+        self.window = left.max(least);
+        let more = (read + self.window).saturating_sub(self.sent_max_stream_data);
+        let enough = if left > 0 { window / 8 } else { LEAST_SPARED };
+        self.can_send_flow_control() && more >= enough
     }
 
     pub(super) fn held(&self) -> u64 {
@@ -600,6 +613,9 @@ impl<'a> Chunks<'a> {
                 self.streams.lender.is_some() && !self.streams.gives_whole_window(&mut rs, self.id);
             let (announce, raised) = match is_lent {
                 true => self.streams.lend_window(&mut rs, self.id, self.read),
+                false if self.streams.spares_windows => {
+                    (rs.spare_window(self.streams.stream_receive_window), false)
+                }
                 false => {
                     let (_, due) = rs.max_stream_data(self.streams.stream_receive_window);
                     let due =

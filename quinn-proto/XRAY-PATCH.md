@@ -1482,16 +1482,44 @@ fair share, and one in ten to a common queue.
 `send` and `send_datagram_wait` queue with the others and work as before. Tests:
 `connection::datagrams::tests`.
 
-## 66. The credit unread streams leave to others
+## 66. Windows of a client that can hold little
 
-`Connection::credit_beside_unread` (`connection/mod.rs`, `connection/streams/state.rs`,
-`Recv::may_come`; quinn's `Connection::credit_beside_unread`). An application that can
-hold only so many connection windows puts a new request where it can go on. What is
-left of the connection's credit does not tell that: three streams whose readers
-stopped may still get 6 MiB each with Chrome's transport parameters, and fill the 15 MiB
-later. So what a stream not read for the given time may still get is taken off. Nothing
-in quinn calls it. Test:
-`tests::receive_budget::an_unread_stream_leaves_others_the_credit_it_was_not_promised`.
+`Connection::receivable`, `Connection::stop_longest_unread` and
+`TransportConfig::spare_windows` (`connection/mod.rs`, `connection/streams/state.rs`,
+`connection/streams/recv.rs`; quinn's `Connection` has the first two). An application
+that can hold only so many connection windows, an iOS extension for one, has to put a
+new request where it can go on and to count what the others may still fill. The
+connection's credit tells neither: three streams whose readers stopped may still get
+6 MiB each with Chrome's transport parameters, and fill its 15 MiB later. `receivable`
+tells the bytes unread, the credit, and what streams with something unread, and with
+much unread, may still get of it.
+
+With `spare_windows` (off by default, for a connection without an account, §47):
+
+- A stream's window is its first one without eight times what is unread, so a slow
+  reader keeps little of the connection's credit once it has read its first window. A
+  quarter of what it reads is always given back, 32 KiB at a time: a server closes a
+  stream that gets nothing for its `send_timeout`, 60 s in nginx.
+- As with an account, MAX_DATA goes out once what the peer has left is no more than what
+  is due to it, at a read and when data comes. By eighths of the window alone, the
+  answers of a connection full of unread bytes waited for a whole eighth to be read, and
+  a stream nobody reads that took the last credit left the others waiting for good.
+
+`stop_longest_unread` stops, as §67 does, the stream that would be the first to go, but
+when the application asks and though the connection still has credit: it is another
+connection that has none left.
+
+`set_receive_window` that raises a window first cancels what an earlier shrink has yet
+to take back. It gave the whole difference anew, so a window that went down and up grew
+the credit each time.
+
+Tests, in `tests::receive_budget`:
+`a_connection_tells_what_it_holds_and_may_still_get`,
+`a_stream_with_much_unread_gets_a_quarter_of_what_is_read`,
+`the_last_credit_of_a_connection_is_renewed_at_every_read`,
+`a_stream_nobody_reads_does_not_hide_the_credit_due_to_another`,
+`the_longest_unread_stream_is_stopped_on_demand_and_no_sooner`,
+`a_window_that_is_yet_to_shrink_gives_no_credit_when_it_grows_back`.
 
 ## 67. Unread streams do not keep the last of the connection's credit
 

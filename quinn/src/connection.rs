@@ -757,11 +757,21 @@ impl Connection {
         conn.wake();
     }
 
-    /// See [`proto::Connection::credit_beside_unread()`]
-    pub fn credit_beside_unread(&self, unread_for: Duration) -> u64 {
-        let conn = self.0.state.lock("credit_beside_unread");
+    /// See [`proto::Connection::receivable()`]
+    pub fn receivable(&self) -> proto::Receivable {
+        self.0.state.lock("receivable").inner.receivable()
+    }
+
+    /// See [`proto::Connection::stop_longest_unread()`]
+    pub fn stop_longest_unread(&self, after: Duration) -> bool {
+        let mut conn = self.0.state.lock("stop_longest_unread");
         let now = conn.runtime.now();
-        conn.inner.credit_beside_unread(now, unread_for)
+        let stopped = conn.inner.stop_longest_unread(now, after);
+        if let Some(id) = stopped {
+            wake_stream(id, &mut conn.blocked_readers);
+            conn.wake();
+        }
+        stopped.is_some()
     }
 
     /// See [`proto::Connection::held_past_gaps()`]

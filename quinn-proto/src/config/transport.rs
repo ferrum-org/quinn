@@ -36,6 +36,7 @@ pub struct TransportConfig {
     pub(crate) raised_stream_receive_window: Option<VarInt>,
     pub(crate) receive_account: Option<Arc<dyn ReceiveAccount>>,
     pub(crate) stop_unread_after: Option<Duration>,
+    pub(crate) spares_windows: bool,
     pub(crate) whole_windows: usize,
     pub(crate) copy_unread_past: u64,
     pub(crate) send_window: u64,
@@ -187,6 +188,14 @@ impl TransportConfig {
     /// stopped, one at a time until there is more. `None`: never.
     pub fn stop_unread_after(&mut self, value: Option<Duration>) -> &mut Self {
         self.stop_unread_after = value;
+        self
+    }
+
+    /// XRAY-PATCH 66: without a [`Self::receive_account`], a stream whose reader leaves
+    /// much unread gets little new credit, and the connection's last credit is renewed
+    /// as soon as there is some.
+    pub fn spare_windows(&mut self, value: bool) -> &mut Self {
+        self.spares_windows = value;
         self
     }
 
@@ -534,6 +543,7 @@ impl Default for TransportConfig {
             raised_stream_receive_window: None,
             receive_account: None,
             stop_unread_after: None,
+            spares_windows: false,
             whole_windows: 0,
             copy_unread_past: 0,
             send_window: (8 * STREAM_RWND).into(),
@@ -588,6 +598,7 @@ impl fmt::Debug for TransportConfig {
             raised_stream_receive_window,
             receive_account,
             stop_unread_after,
+            spares_windows,
             whole_windows,
             copy_unread_past,
             send_window,
@@ -632,6 +643,7 @@ impl fmt::Debug for TransportConfig {
             .field("raised_stream_receive_window", raised_stream_receive_window)
             .field("receive_account", receive_account)
             .field("stop_unread_after", stop_unread_after)
+            .field("spares_windows", spares_windows)
             .field("whole_windows", whole_windows)
             .field("copy_unread_past", copy_unread_past)
             .field("send_window", send_window)
