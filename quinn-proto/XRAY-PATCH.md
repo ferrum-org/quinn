@@ -1482,44 +1482,48 @@ fair share, and one in ten to a common queue.
 `send` and `send_datagram_wait` queue with the others and work as before. Tests:
 `connection::datagrams::tests`.
 
-## 66. Windows of a client that can hold little
+## 66. Memory for what a client that can hold little has not read
 
-`Connection::receivable`, `Connection::stop_longest_unread` and
-`TransportConfig::spare_windows` (`connection/mod.rs`, `connection/streams/state.rs`,
-`connection/streams/recv.rs`; quinn's `Connection` has the first two). An application
-that can hold only so many connection windows, an iOS extension for one, has to put a
-new request where it can go on and to count what the others may still fill. The
-connection's credit tells neither: three streams whose readers stopped may still get
-6 MiB each with Chrome's transport parameters, and fill its 15 MiB later. `receivable`
-tells the bytes unread, the credit, and what streams with something unread, and with
-much unread, may still get of it.
+`UnreadMemory`, `TransportConfig::unread_memory` and `Connection::is_crowded`
+(`connection/streams/spared.rs`, `connection/streams/state.rs`,
+`connection/streams/recv.rs`, `connection/mod.rs`; quinn's `Connection` has the last).
+An application that can hold only so much, an iOS extension for one, gives its
+connections one `UnreadMemory`. It counts the bytes that came and are not read, not the
+credit promised: promises are mostly never used, and a client that waits until they fit
+waits for nothing. For a connection without an account (§47); off by default.
 
-With `spare_windows` (off by default, for a connection without an account, §47):
+- **Credit of a connection.** While the memory has room, MAX_DATA leaves the peer a whole
+  window past all that came, so data nobody reads stops no other stream. Of the memory
+  left each connection gets an equal part, so the credit shrinks as it fills. What is
+  read gives back up to 1 MiB of credit however full it is: streams that are read go on.
+- **A crowded connection.** Three streams whose readers stopped may still get 6 MiB each
+  with Chrome's transport parameters, 12 MiB with Firefox's. Once all that such streams
+  of all connections may still get is more than the memory left, new credit would go to
+  them, and there would be none for another connection. Such a connection gets no more
+  than what is read, and `is_crowded` tells to open the next stream elsewhere.
+- **Window of a stream.** Past its first one, what its reader took in the last two round
+  trips, 256 KiB at least and the first window at most: a reader that stops leaves little
+  more than the first window already promised. A stream read slowly from a full window
+  gets a quarter of what is read, 32 KiB at a time: a server closes a stream that gets
+  nothing for its `send_timeout`, 60 s in nginx.
+- **Streams nobody reads.** §67 stops them for want of this memory, whichever connection
+  holds it, one at a time, and a connection short of it looks every 100 ms whether
+  another gave some back.
 
-- A stream's window is its first one without eight times what is unread, so a slow
-  reader keeps little of the connection's credit once it has read its first window. A
-  quarter of what it reads is always given back, 32 KiB at a time: a server closes a
-  stream that gets nothing for its `send_timeout`, 60 s in nginx.
-- As with an account, MAX_DATA goes out once what the peer has left is no more than what
-  is due to it, at a read and when data comes. By eighths of the window alone, the
-  answers of a connection full of unread bytes waited for a whole eighth to be read, and
-  a stream nobody reads that took the last credit left the others waiting for good.
+The first window of one more stream comes on top of the size of the memory.
 
-`stop_longest_unread` stops, as §67 does, the stream that would be the first to go, but
-when the application asks and though the connection still has credit: it is another
-connection that has none left.
-
-`set_receive_window` that raises a window first cancels what an earlier shrink has yet
-to take back. It gave the whole difference anew, so a window that went down and up grew
-the credit each time.
+What a peer was promised in the handshake is not taken back: two connections full of
+unread bytes hold two first windows, 50 MiB with Firefox's.
 
 Tests, in `tests::receive_budget`:
-`a_connection_tells_what_it_holds_and_may_still_get`,
-`a_stream_with_much_unread_gets_a_quarter_of_what_is_read`,
-`the_last_credit_of_a_connection_is_renewed_at_every_read`,
-`a_stream_nobody_reads_does_not_hide_the_credit_due_to_another`,
-`the_longest_unread_stream_is_stopped_on_demand_and_no_sooner`,
-`a_window_that_is_yet_to_shrink_gives_no_credit_when_it_grows_back`.
+`unread_data_takes_no_credit_while_there_is_memory_for_it`,
+`a_stream_reset_or_stopped_gives_its_memory_back`,
+`streams_with_more_to_come_than_there_is_memory_for_get_no_credit_for_it`,
+`a_connection_out_of_credit_goes_on_once_another_gives_memory_back`,
+`a_stream_read_slowly_gets_back_part_of_what_is_read`,
+`a_stream_left_before_it_was_full_gets_no_more`,
+`streams_nobody_reads_are_stopped_one_at_a_time_for_want_of_memory_in_any_connection`,
+`a_connection_whose_credit_is_all_unread_lives_until_a_stream_is_stopped`.
 
 ## 67. Unread streams do not keep the last of the connection's credit
 

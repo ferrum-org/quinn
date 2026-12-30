@@ -35,6 +35,10 @@ pub(super) struct Recv {
 
 const SETTLED_AFTER: Duration = Duration::from_millis(50);
 const LEAST_SPARED: u64 = 32 << 10;
+/// XRAY-PATCH 66: a window paced by its reader is what is read in so many round trips.
+const PACED_ROUNDS: f64 = 2.0;
+const LEAST_PACED: u64 = 256 << 10;
+const SHORTEST_ROUND: Duration = Duration::from_millis(20);
 
 pub(super) struct Taker {
     taken: Box<dyn Fn() -> u64 + Send + Sync>,
@@ -310,6 +314,15 @@ impl Recv {
             .has_stood_since(self.assembler.bytes_read(), then)
     }
 
+    /// XRAY-PATCH 66: a window of what is read in a few round trips, `first` at the most,
+    /// but a quarter of what is read is always given back; returns whether to announce it.
+    pub(super) fn spare_window(&mut self, first: u64, now: Instant, rtt: Duration) -> bool {
+        let read = self.assembler.bytes_read();
+        self.window = self.tuning.pace(read, self.window, first, now, rtt);
+        let more = self.announced_max(self.least_spared(first)) - self.sent_max_stream_data;
+        self.can_send_flow_control() && more >= (self.window / 8).max(LEAST_SPARED)
+    }
+
     /// XRAY-PATCH 66: how much more the peer may send on the stream.
     pub(super) fn may_come(&self) -> u64 {
         match self.can_send_flow_control() {
@@ -318,16 +331,13 @@ impl Recv {
         }
     }
 
-    /// XRAY-PATCH 66: `window` without eight times what is unread, but a quarter of what
-    /// is read is always given back; returns whether to announce it.
-    pub(super) fn spare_window(&mut self, window: u64) -> bool {
+    pub(super) fn least_spared(&self, first: u64) -> u64 {
         let read = self.assembler.bytes_read();
-        let least = (window + read / 4).saturating_sub(read);
-        let left = window.saturating_sub(8 * self.held());
-        self.window = left.max(least);
-        let more = (read + self.window).saturating_sub(self.sent_max_stream_data);
-        let enough = if left > 0 { window / 8 } else { LEAST_SPARED };
-        self.can_send_flow_control() && more >= enough
+        let is_full = self.may_come() < LEAST_SPARED;
+        match is_full && self.held() > self.window {
+            true => (first + read / 4).saturating_sub(read),
+            false => 0,
+        }
     }
 
     pub(super) fn held(&self) -> u64 {
@@ -613,9 +623,14 @@ impl<'a> Chunks<'a> {
                 self.streams.lender.is_some() && !self.streams.gives_whole_window(&mut rs, self.id);
             let (announce, raised) = match is_lent {
                 true => self.streams.lend_window(&mut rs, self.id, self.read),
-                false if self.streams.spares_windows => {
-                    (rs.spare_window(self.streams.stream_receive_window), false)
-                }
+                false if self.streams.spares.is_some() => (
+                    rs.spare_window(
+                        self.streams.stream_receive_window,
+                        Instant::now(),
+                        self.streams.rtt,
+                    ),
+                    false,
+                ),
                 false => {
                     let (_, due) = rs.max_stream_data(self.streams.stream_receive_window);
                     let due =
@@ -701,6 +716,23 @@ impl WindowTuning {
         };
         self.restart(now, read);
         grown
+    }
+
+    /// XRAY-PATCH 66
+    fn pace(&mut self, read: u64, window: u64, first: u64, now: Instant, rtt: Duration) -> u64 {
+        let Some(start) = self.epoch_start else {
+            self.restart(now, read);
+            return first;
+        };
+        let round = rtt.max(SHORTEST_ROUND);
+        let took = now.saturating_duration_since(start);
+        if took < round {
+            return window;
+        }
+        let in_round = (read - self.epoch_offset) as f64 * round.as_secs_f64() / took.as_secs_f64();
+        self.restart(now, read);
+        let paced = (in_round * PACED_ROUNDS) as u64;
+        paced.max(window / 2).max(LEAST_PACED).min(first)
     }
 
     pub(super) fn restart(&mut self, now: Instant, read: u64) {

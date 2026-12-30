@@ -757,21 +757,9 @@ impl Connection {
         conn.wake();
     }
 
-    /// See [`proto::Connection::receivable()`]
-    pub fn receivable(&self) -> proto::Receivable {
-        self.0.state.lock("receivable").inner.receivable()
-    }
-
-    /// See [`proto::Connection::stop_longest_unread()`]
-    pub fn stop_longest_unread(&self, after: Duration) -> bool {
-        let mut conn = self.0.state.lock("stop_longest_unread");
-        let now = conn.runtime.now();
-        let stopped = conn.inner.stop_longest_unread(now, after);
-        if let Some(id) = stopped {
-            wake_stream(id, &mut conn.blocked_readers);
-            conn.wake();
-        }
-        stopped.is_some()
+    /// See [`proto::Connection::is_crowded()`]
+    pub fn is_crowded(&self) -> bool {
+        self.0.state.lock("is_crowded").inner.is_crowded()
     }
 
     /// See [`proto::Connection::held_past_gaps()`]

@@ -95,13 +95,17 @@ pub use streams::StreamsState;
 #[cfg(not(fuzzing))]
 use streams::StreamsState;
 pub use streams::{
-    Chunks, ClosedStream, FinishError, ReadError, ReadableError, Receivable, ReceiveAccount,
-    RecvStream, SendStream, ShouldTransmit, StreamEvent, Streams, WriteError, Written,
+    Chunks, ClosedStream, FinishError, ReadError, ReadableError, ReceiveAccount, RecvStream,
+    SendStream, ShouldTransmit, StreamEvent, Streams, UnreadMemory, WriteError, Written,
 };
 
 mod timer;
 use crate::congestion::Controller;
+use streams::Spared;
 use timer::{Timer, TimerTable};
+
+/// XRAY-PATCH 66
+const LOOKS_FOR_MEMORY_EVERY: Duration = Duration::from_millis(100);
 
 /// Protocol state and logic for a single QUIC connection
 ///
@@ -454,7 +458,8 @@ impl Connection {
             this.streams.whole_windows = this.config.whole_windows;
             this.streams.copy_unread_past = this.config.copy_unread_past;
         }
-        this.streams.spares_windows = this.config.spares_windows;
+        this.streams.spares = (this.config.unread_memory.clone())
+            .map(|memory| Spared::new(memory, this.config.stream_receive_window.into()));
         // XRAY-PATCH 33: no auto-tuning until the application raises the limits.
         if this.config.raised_stream_receive_window.is_some() {
             this.streams.max_stream_receive_window = 0;
@@ -1788,18 +1793,10 @@ impl Connection {
         self.cover_waiting();
     }
 
-    /// XRAY-PATCH 66: what is unread and what else the peer may send.
-    pub fn receivable(&self) -> Receivable {
-        self.streams.receivable()
-    }
-
-    /// XRAY-PATCH 66: stops the stream that has held the most for the longest, of those
-    /// whose reader has taken nothing for `after`, though the connection has credit.
-    pub fn stop_longest_unread(&mut self, now: Instant, after: Duration) -> Option<StreamId> {
-        self.streams.ask_readers(now);
-        let id = self.streams.longest_unread(now, after).ok()?;
-        let _ = self.recv_stream(id).stop(0u32.into());
-        Some(id)
+    /// XRAY-PATCH 66: whether streams with much unread would take all the
+    /// [`TransportConfig::unread_memory`](crate::TransportConfig::unread_memory) left.
+    pub fn is_crowded(&self) -> bool {
+        self.streams.is_crowded()
     }
 
     /// XRAY-PATCH 47: takes what the account has by now for unread data.
@@ -1813,7 +1810,13 @@ impl Connection {
     /// XRAY-PATCH 67: sees to it that unread streams do not keep the credit of the others.
     #[inline]
     fn watch_unread(&mut self, now: Instant) {
-        if self.streams.is_short_of_credit() && self.timers.get(Timer::Unread).is_none() {
+        let holds = self
+            .streams
+            .spares
+            .as_ref()
+            .is_some_and(|spared| spared.holds(0));
+        let watches = holds || self.streams.is_short_of_credit();
+        if watches && self.timers.get(Timer::Unread).is_none() {
             self.look_at_readers(now);
         }
     }
@@ -1822,9 +1825,15 @@ impl Connection {
     fn look_at_readers(&mut self, now: Instant) {
         if let Some(after) = self.config.stop_unread_after {
             self.streams.ask_readers(now);
-            let looks_again = now + self.idle_timeout.unwrap_or(after) / 2;
+            let is_short = self.streams.is_short_of_credit();
+            // XRAY-PATCH 66: another connection may give memory back.
+            let looks_again = match self.streams.spares.is_some() && is_short {
+                true => now + LOOKS_FOR_MEMORY_EVERY,
+                false => now + self.idle_timeout.unwrap_or(after) / 2,
+            };
             let next = match self.streams.longest_unread(now, after) {
-                Ok(_) => now,
+                Ok(_) if is_short => now,
+                Ok(_) => looks_again,
                 Err(next) => next.unwrap_or(looks_again).min(looks_again),
             };
             self.timers.set(Timer::Unread, next);
@@ -1846,7 +1855,16 @@ impl Connection {
             let _ = self.recv_stream(id).stop(0u32.into());
             self.cover_waiting();
         }
-        if self.side.is_client() && self.streams.is_short_of_credit() {
+        let mut is_long_silent = true;
+        if self.streams.spares.is_some() {
+            self.cover_waiting();
+            let half = self.idle_timeout.unwrap_or_default() / 2;
+            is_long_silent = self
+                .timers
+                .get(Timer::Idle)
+                .is_some_and(|at| at < now + half);
+        }
+        if self.side.is_client() && self.streams.is_short_of_credit() && is_long_silent {
             self.ping();
         }
         self.watch_unread(now);

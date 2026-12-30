@@ -28,7 +28,11 @@ pub use send::{FinishError, WriteError, Written};
 
 mod state;
 #[allow(unreachable_pub)] // fuzzing only
-pub use state::{Receivable, StreamsState};
+pub use state::StreamsState;
+
+mod spared;
+pub(crate) use spared::Spared;
+pub use spared::UnreadMemory;
 
 /// XRAY-PATCH: how much a stream may hold past the send window.
 const IDLE_STREAM_WRITE: u64 = 16 * 1024;

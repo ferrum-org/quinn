@@ -8,8 +8,8 @@ use qlog::streamer::QlogStreamer;
 #[cfg(feature = "qlog")]
 use crate::QlogStream;
 use crate::{
-    Duration, INITIAL_MTU, MAX_UDP_PAYLOAD, ReceiveAccount, VarInt, VarIntBoundsExceeded,
-    congestion, connection::qlog::QlogSink,
+    Duration, INITIAL_MTU, MAX_UDP_PAYLOAD, ReceiveAccount, UnreadMemory, VarInt,
+    VarIntBoundsExceeded, congestion, connection::qlog::QlogSink,
 };
 
 /// Parameters governing the core QUIC state machine
@@ -36,7 +36,7 @@ pub struct TransportConfig {
     pub(crate) raised_stream_receive_window: Option<VarInt>,
     pub(crate) receive_account: Option<Arc<dyn ReceiveAccount>>,
     pub(crate) stop_unread_after: Option<Duration>,
-    pub(crate) spares_windows: bool,
+    pub(crate) unread_memory: Option<Arc<UnreadMemory>>,
     pub(crate) whole_windows: usize,
     pub(crate) copy_unread_past: u64,
     pub(crate) send_window: u64,
@@ -191,11 +191,12 @@ impl TransportConfig {
         self
     }
 
-    /// XRAY-PATCH 66: without a [`Self::receive_account`], a stream whose reader leaves
-    /// much unread gets little new credit, and the connection's last credit is renewed
-    /// as soon as there is some.
-    pub fn spare_windows(&mut self, value: bool) -> &mut Self {
-        self.spares_windows = value;
+    /// XRAY-PATCH 66: without a [`Self::receive_account`], what the application has not
+    /// read is counted in `value`, with that of other connections. While it has room,
+    /// unread data takes no credit from its connection, later new credit is what is left
+    /// there; a stream gets the window its reader needs, up to the first one.
+    pub fn unread_memory(&mut self, value: Option<Arc<UnreadMemory>>) -> &mut Self {
+        self.unread_memory = value;
         self
     }
 
@@ -543,7 +544,7 @@ impl Default for TransportConfig {
             raised_stream_receive_window: None,
             receive_account: None,
             stop_unread_after: None,
-            spares_windows: false,
+            unread_memory: None,
             whole_windows: 0,
             copy_unread_past: 0,
             send_window: (8 * STREAM_RWND).into(),
@@ -598,7 +599,7 @@ impl fmt::Debug for TransportConfig {
             raised_stream_receive_window,
             receive_account,
             stop_unread_after,
-            spares_windows,
+            unread_memory,
             whole_windows,
             copy_unread_past,
             send_window,
@@ -643,7 +644,7 @@ impl fmt::Debug for TransportConfig {
             .field("raised_stream_receive_window", raised_stream_receive_window)
             .field("receive_account", receive_account)
             .field("stop_unread_after", stop_unread_after)
-            .field("spares_windows", spares_windows)
+            .field("unread_memory", unread_memory)
             .field("whole_windows", whole_windows)
             .field("copy_unread_past", copy_unread_past)
             .field("send_window", send_window)
