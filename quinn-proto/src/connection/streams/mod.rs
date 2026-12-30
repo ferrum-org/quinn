@@ -288,7 +288,8 @@ impl<'a> SendStream<'a> {
             limit = peer_limit.min(IDLE_STREAM_WRITE - own);
         }
 
-        if limit == 0 {
+        // XRAY-PATCH 68: a stopped stream says so whatever the connection's window
+        if limit == 0 && stream.stop_reason.is_none() {
             trace!(
                 stream = %self.id, max_data = self.state.max_data, data_sent = self.state.data_sent,
                 "write blocked by connection-level flow control or send window"

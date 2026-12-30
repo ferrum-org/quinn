@@ -1594,6 +1594,15 @@ Tests: `connection::assembler::test::slices_and_copies_of_one_stream_mix`,
 `tests::receive_budget::a_few_streams_get_the_whole_window_at_once_and_the_rest_earn_it`,
 `tests::receive_budget::unread_data_is_counted_only_once_it_takes_a_quarter_of_the_connections_window`.
 
+## 68. A stopped stream says so past a full window
+
+`write` looked at the connection's window before it asked whether the stream was
+stopped. A writer that waits is woken by STOP_SENDING once: it found the window
+full, waited again, and was not woken when the window opened, as its own stream
+had no credit left either. A server kept the answer to a closed tab, and the
+connection to its target, until it idled out. The stop is now asked first. Test:
+`a_stop_is_told_past_a_full_connection_window`.
+
 ## Running the tests
 
 ferrum's CI does not run this crate's tests. Run them here:
