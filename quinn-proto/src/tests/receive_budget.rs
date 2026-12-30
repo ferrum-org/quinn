@@ -551,7 +551,6 @@ fn a_connection_tells_what_it_holds_and_may_still_get() {
     write(&mut pair, client, control, STREAM / 32);
     let of_much = FULL - FULL / 4;
     let both = Receivable {
-        received: FULL / 4 + FULL / 16,
         unread: FULL / 32 + FULL / 4,
         credit: 3 * FULL - FULL / 4 - FULL / 16,
         may_come: of_much + FULL - FULL / 32,

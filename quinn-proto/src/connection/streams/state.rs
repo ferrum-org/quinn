@@ -70,8 +70,6 @@ impl StreamRecv {
 /// XRAY-PATCH 66: what a connection's streams hold and may still get.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Receivable {
-    /// What has come on all streams so far.
-    pub received: u64,
     /// What has come and is not read.
     pub unread: u64,
     /// What the connection's window lets the peer send yet.
@@ -1347,7 +1345,6 @@ impl StreamsState {
     pub(crate) fn receivable(&self) -> Receivable {
         let window = self.stream_receive_window;
         let mut all = Receivable {
-            received: self.data_recvd,
             credit: self.local_max_data.saturating_sub(self.data_recvd),
             window,
             ..Default::default()
