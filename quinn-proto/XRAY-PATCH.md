@@ -1498,8 +1498,8 @@ waits for nothing. For a connection without an account (§47); off by default.
   read gives back up to 1 MiB of credit however full it is: streams that are read go on.
 - **A crowded connection.** Three streams whose readers stopped may still get 6 MiB each
   with Chrome's transport parameters, 12 MiB with Firefox's. Once all that such streams
-  of all connections may still get is more than the memory left, new credit would go to
-  them, and there would be none for another connection. Such a connection gets no more
+  of all connections may still get would leave little memory (a quarter of its size), new
+  credit would go to them, and there would be none for another connection. Such a connection gets no more
   than what is read. `is_full_of_unread` tells to open the next stream elsewhere, and so
   it does before: when a connection holds more than one first window and the memory has
   no room for another. Streams abandoned one after another would else fill it first.
@@ -1512,7 +1512,8 @@ waits for nothing. For a connection without an account (§47); off by default.
   holds it, one at a time, and a connection short of it looks every 100 ms whether
   another gave some back.
 
-The first window of one more stream comes on top of the size of the memory.
+The first windows of two streams come on top of the size of the memory: that is how much
+Firefox needs more than Chrome for as many abandoned streams.
 
 What a peer was promised in the handshake is not taken back: two connections full of
 unread bytes hold two first windows, 50 MiB with Firefox's.

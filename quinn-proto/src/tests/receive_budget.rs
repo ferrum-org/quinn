@@ -538,7 +538,7 @@ fn sparing(
 }
 
 fn unread_memory(bytes: usize) -> Arc<UnreadMemory> {
-    Arc::new(UnreadMemory::new((bytes - STREAM) as u64))
+    Arc::new(UnreadMemory::new((bytes - 2 * STREAM) as u64))
 }
 
 fn left(memory: &UnreadMemory) -> usize {
@@ -603,18 +603,12 @@ fn streams_with_more_to_come_than_there_is_memory_for_get_no_credit_for_it() {
     let (mut pair, client, server) = sparing(&memory, 4 * STREAM);
     let is_full = |pair: &mut Pair| pair.server_conn_mut(server).is_full_of_unread();
     let mut stopped = Vec::new();
-    for _ in 0..7 {
+    for opened in 1..=7 {
         stopped.push(open(&mut pair, client));
         write(&mut pair, client, *stopped.last().unwrap(), STREAM / 8);
         pair.drive();
+        assert_eq!(is_full(&mut pair), opened == 7, "{opened}");
     }
-    assert!(!is_full(&mut pair));
-    for _ in 0..3 {
-        stopped.push(open(&mut pair, client));
-        write(&mut pair, client, *stopped.last().unwrap(), STREAM / 8);
-        pair.drive();
-    }
-    assert!(is_full(&mut pair));
     let more: usize = (stopped.iter())
         .map(|&s| write(&mut pair, client, s, STREAM))
         .sum();
@@ -787,7 +781,7 @@ fn a_reader_that_takes_seldom_is_not_given_up_for_one_that_takes_nothing() {
 #[test]
 fn a_connection_whose_credit_is_all_unread_lives_until_a_stream_is_stopped() {
     lives_until_a_stream_is_stopped(None);
-    lives_until_a_stream_is_stopped(Some(unread_memory(STREAM)));
+    lives_until_a_stream_is_stopped(Some(unread_memory(2 * STREAM)));
 }
 
 fn lives_until_a_stream_is_stopped(memory: Option<Arc<UnreadMemory>>) {
@@ -805,12 +799,14 @@ fn lives_until_a_stream_is_stopped(memory: Option<Arc<UnreadMemory>>) {
     config.transport_config(Arc::new(transport));
     let mut pair = Pair::default();
     let (client, server) = pair.connect_with(config);
-    let left = pair.server_streams(server).open(Dir::Uni).unwrap();
+    let left = [(); 2].map(|()| pair.server_streams(server).open(Dir::Uni).unwrap());
     let since = pair.time;
-    while pair.server_send(server, left).write(&[0; 1 << 10]).is_ok() {
-        pair.drive();
+    for s in left {
+        while pair.server_send(server, s).write(&[0; 1 << 10]).is_ok() {
+            pair.drive();
+        }
     }
-    while pair.server_send(server, left).stopped() == Ok(None) {
+    while (left.iter()).all(|&s| pair.server_send(server, s).stopped() == Ok(None)) {
         assert!(!pair.client_conn_mut(client).is_closed());
         assert!(pair.time < since + 2 * AFTER);
         pair.time += Duration::from_secs(1);

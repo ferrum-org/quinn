@@ -17,7 +17,7 @@ pub struct UnreadMemory {
 }
 
 impl UnreadMemory {
-    /// Memory for `most` bytes and the first window of one more stream.
+    /// Memory for `most` bytes and the first windows of two streams.
     pub const fn new(most: u64) -> Self {
         Self {
             most,
@@ -30,7 +30,7 @@ impl UnreadMemory {
 
     /// The bytes it has left.
     pub fn left(&self) -> u64 {
-        (self.most + self.window.load(Relaxed)).saturating_sub(self.held.load(Relaxed))
+        (self.most + 2 * self.window.load(Relaxed)).saturating_sub(self.held.load(Relaxed))
     }
 }
 
@@ -69,9 +69,10 @@ impl Spared {
         self.awaited = bytes;
     }
 
-    /// Whether some of that is to come here and there is no memory for all of it.
+    /// Whether some of that is to come here and would leave too little memory for others.
     pub(super) fn is_crowded(&self) -> bool {
-        self.awaited > 0 && self.memory.awaited.load(Relaxed) > self.memory.left()
+        let for_others = self.memory.most / 4;
+        self.awaited > 0 && self.memory.awaited.load(Relaxed) + for_others > self.memory.left()
     }
 
     /// Whether the next stream is better off in another connection: this one is crowded,
