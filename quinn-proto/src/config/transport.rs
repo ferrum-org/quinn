@@ -192,9 +192,9 @@ impl TransportConfig {
     }
 
     /// XRAY-PATCH 66: without a [`Self::receive_account`], what the application has not
-    /// read is counted in `value`, with that of other connections. While it has room,
-    /// unread data takes no credit from its connection, later new credit is what is left
-    /// there; a stream gets the window its reader needs, up to the first one.
+    /// read is counted in `value`, with that of other connections, and the credit of
+    /// each is its part of what is left there; with [`Self::stop_unread_after`] streams
+    /// nobody reads are stopped once little is left.
     pub fn unread_memory(&mut self, value: Option<Arc<UnreadMemory>>) -> &mut Self {
         self.unread_memory = value;
         self

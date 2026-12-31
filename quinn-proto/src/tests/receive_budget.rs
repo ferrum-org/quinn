@@ -646,6 +646,24 @@ fn streams_nobody_reads_are_stopped_heaviest_first_in_any_connection_for_want_of
 }
 
 #[test]
+fn a_connection_out_of_credit_goes_on_once_another_gives_memory_back() {
+    let _guard = subscribe();
+    let memory = unread_memory(8);
+    let (mut first, [first_client, _]) = sparing(&memory, 8 * STREAM);
+    let (mut pair, [client, _]) = sparing(&memory, STREAM);
+    for _ in 0..8 {
+        unread(&mut first, first_client);
+    }
+    unread(&mut pair, client);
+    let (waiting, got) = unread(&mut pair, client);
+    wait(&mut pair, 2);
+    assert_eq!(got + write(&mut pair, client, waiting, STREAM), 0);
+    drop(first);
+    wait(&mut pair, 1);
+    assert_eq!(write(&mut pair, client, waiting, STREAM), STREAM);
+}
+
+#[test]
 fn a_connection_that_is_over_holds_only_what_came_whole() {
     let _guard = subscribe();
     let memory = unread_memory(16);
