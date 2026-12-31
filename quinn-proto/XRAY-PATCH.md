@@ -1508,9 +1508,11 @@ credit promised. For a connection without an account (§47); off by default.
   something in the last `stop_unread_after`: an answer without a FIN may be all there, a
   keep-alive one is. The rest is dropped, and what of these is no longer read, once it is
   not read for as long; a reader gets what is left and then the connection's error. Once
-  the connections hold more than the memory, those that are over give way within 0.1 s:
-  the heaviest streams are dropped, whole or not, until all fits. For that `quinn`'s
-  driver goes on past `Drained` while `Connection::is_held_for_readers`, and a
+  the connections hold more than the memory, those that are over give way at once: the
+  heaviest streams are dropped, whole or not, until all fits. For that `quinn`'s driver
+  goes on past `Drained` while `Connection::hold_for_readers` says so. It sleeps until the
+  first stream is to be given up, or until data that comes to another connection wakes it
+  for want of memory (`Spared::hold`); the read that takes the last byte ends it. A
   `RecvStream` dropped after the connection gives its data back.
 
 What a peer was promised in the handshake is not taken back: streams that are read, but

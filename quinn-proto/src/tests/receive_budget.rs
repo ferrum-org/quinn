@@ -1,6 +1,9 @@
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicI64, AtomicU64, Ordering::SeqCst},
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::SeqCst},
+    },
+    task::{Wake, Waker},
 };
 
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -683,6 +686,15 @@ fn a_connection_out_of_credit_goes_on_once_another_gives_memory_back() {
     );
 }
 
+#[derive(Default)]
+struct IsWoken(AtomicBool);
+
+impl Wake for IsWoken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Relaxed);
+    }
+}
+
 fn close(pair: &mut Pair, server: ConnectionHandle) {
     let now = pair.time;
     (pair.server_conn_mut(server)).close(now, 0u32.into(), Bytes::new());
@@ -704,7 +716,10 @@ fn a_connection_that_is_over_holds_what_came_whole_and_what_was_read_lately() {
     assert_eq!(take(&mut pair, left), 0);
     assert_eq!([whole, late].map(|s| take(&mut pair, s)), [STREAM; 2]);
     assert_eq!(memory.left() as usize, 15 * STREAM);
-    wait(&mut pair, 4);
+    wait(&mut pair, 1);
+    let next = pair.server_conn_mut(server).poll_timeout();
+    assert!(next.is_some_and(|next| next > pair.time + Duration::from_secs(1)));
+    wait(&mut pair, 3);
     assert_eq!(memory.left() as usize, 16 * STREAM);
     assert_eq!(take(&mut pair, forgotten), 0);
 }
@@ -719,11 +734,16 @@ fn a_connection_that_is_over_gives_way_heaviest_first_once_others_fill_the_memor
     write(&mut over, client, small, STREAM / 2);
     let (large, _) = unread(&mut over, client);
     close(&mut over, server);
+    let is_woken = Arc::new(IsWoken::default());
+    let driver = Waker::from(is_woken.clone());
+    let mut hold = |now| (over.server_conn_mut(server)).hold_for_readers(now, Some(&driver));
+    let now = other.time;
+    assert!(hold(now));
     assert_eq!(unread_of(6, &mut other, other_client), 6 * STREAM);
-    wait(&mut over, 1);
-    assert_eq!(memory.left() as usize, STREAM / 2, "there was memory");
+    assert!(!is_woken.0.load(Relaxed), "there was memory");
     unread(&mut other, other_client);
-    wait(&mut over, 1);
+    assert!(is_woken.0.load(Relaxed));
+    assert!(hold(now));
     assert_eq!(memory.left() as usize, STREAM / 2);
     let [large, small] = [large, small].map(|s| take(&mut over, server, s, STREAM));
     assert_eq!([large, small], [0, STREAM / 2]);

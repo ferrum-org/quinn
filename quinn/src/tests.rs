@@ -1345,7 +1345,7 @@ unsafe fn drop_waker(data: *const ()) {
 #[tokio::test]
 async fn a_connection_that_is_lost_holds_what_came_only_while_it_is_read() {
     let _guard = subscribe();
-    const PART: usize = 10 << 10;
+    const PART: usize = 1 << 10;
     const PARTS: usize = 8;
     let after = Duration::from_millis(300);
     let memory = Arc::new(crate::UnreadMemory::new(1 << 20));
@@ -1361,22 +1361,32 @@ async fn a_connection_that_is_lost_holds_what_came_only_while_it_is_read() {
         server.accept().await.unwrap().await.unwrap()
     });
     let conn = conn.unwrap();
+    let users = Arc::strong_count(&memory);
     let mut streams = Vec::new();
-    for _ in 0..3 {
-        let mut send = accepted.open_uni().await.unwrap();
+    for _ in 0..4 {
+        let (mut request, answer) = conn.open_bi().await.unwrap();
+        request.write_all(b"?").await.unwrap();
+        let (mut send, _) = accepted.accept_bi().await.unwrap();
         send.write_all(&[7; PART * PARTS]).await.unwrap();
-        streams.push((conn.accept_uni().await.unwrap(), send));
+        streams.push((answer, send));
     }
     let held = || (most - memory.left()) as usize;
-    while held() < 3 * PART * PARTS {
+    for (_, send) in &mut streams[2..] {
+        send.finish().unwrap();
+        assert_eq!(send.stopped().await, Ok(None));
+    }
+    while held() < 4 * PART * PARTS {
         sleep(Duration::from_millis(5)).await;
     }
     accepted.close(0u32.into(), b"");
     conn.closed().await;
     drop(conn);
-    let [(mut read, _s1), (mut left, _s2), (dropped, _s3)] = streams.try_into().unwrap();
-    drop(dropped);
-    assert_eq!(held(), 2 * PART * PARTS);
+    let [
+        (mut read, _s1),
+        (mut left, _s2),
+        (dropped, _s3),
+        (mut whole, _s4),
+    ] = streams.try_into().unwrap();
     let mut part = [0; PART];
     for _ in 0..PARTS {
         read.read_exact(&mut part).await.unwrap();
@@ -1389,6 +1399,19 @@ async fn a_connection_that_is_lost_holds_what_came_only_while_it_is_read() {
         }),
     ));
     assert_eq!(read.read(&mut part).await, lost);
-    assert_eq!(held(), 0);
+    assert_eq!(held(), 2 * PART * PARTS);
+    drop(dropped);
+    assert_eq!(held(), PART * PARTS);
     assert_eq!(left.read(&mut part).await, lost);
+    sleep(2 * after).await;
+    let rest = whole.read_to_end(PART * PARTS).await;
+    assert_eq!(rest.map(|rest| rest.len()), Ok(PART * PARTS));
+    drop((read, left, whole));
+    let freed = async {
+        while Arc::strong_count(&memory) == users {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let freed = tokio::time::timeout(Duration::from_secs(5), freed).await;
+    freed.expect("the connection is still driven");
 }

@@ -561,7 +561,7 @@ impl Drop for RecvStream {
         // clean up any previously registered wakers
         conn.blocked_readers.remove(&self.stream);
 
-        let is_over = conn.error.is_some() && !conn.inner.is_held_for_readers();
+        let is_over = conn.error.is_some() && !conn.inner.holds_unread();
         if is_over || (self.is_0rtt && conn.check_0rtt().is_err()) {
             return;
         }

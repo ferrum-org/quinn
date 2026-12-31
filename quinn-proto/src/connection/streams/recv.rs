@@ -6,7 +6,7 @@ use tracing::debug;
 
 use super::budget::{Earned, Lender, Loan};
 use super::state::get_or_insert_recv;
-use super::{ClosedStream, Retransmits, ShouldTransmit, StreamId, StreamsState};
+use super::{ClosedStream, Retransmits, ShouldTransmit, Spared, StreamId, StreamsState};
 use crate::connection::assembler::{Assembler, Chunk, IllegalOrderedRead};
 use crate::connection::streams::state::StreamRecv;
 use crate::{Duration, Instant, TIMER_GRANULARITY, TransportError, VarInt, frame};
@@ -332,14 +332,20 @@ impl Recv {
     /// XRAY-PATCH 66: whether a connection that is over holds it for its reader: it came
     /// whole, or some of it was read in the last `after`.
     pub(super) fn outlives_connection(&self, now: Instant, after: Duration) -> bool {
-        let is_read = (self.unread_since).is_some_and(|since| now < since + after);
-        !self.final_offset_unknown() || is_read
+        !self.final_offset_unknown() || self.left_at(after).is_some_and(|at| now < at)
+    }
+
+    /// XRAY-PATCH 66: when a stream that did not come whole is given up unless it is read.
+    pub(super) fn left_at(&self, after: Duration) -> Option<Instant> {
+        let since = (self.unread_since).filter(|_| self.final_offset_unknown());
+        since.map(|since| since + after)
     }
 
     /// XRAY-PATCH 66: drops what is unread.
     pub(super) fn drop_unread(&mut self) {
         self.assembler.clear();
         self.end = self.assembler.bytes_read();
+        self.unread_since = None;
     }
 
     /// XRAY-PATCH 66: the bytes held times how long none was read.
@@ -676,6 +682,8 @@ impl<'a> Chunks<'a> {
         }
         self.pending.max_data |= max_data.0;
         should_transmit |= max_data.0;
+        // XRAY-PATCH 66: the driver goes on for what is unread alone.
+        should_transmit |= (self.streams.spares.as_ref()).is_some_and(Spared::is_done);
         ShouldTransmit(should_transmit)
     }
 }

@@ -6,6 +6,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     ops::Range,
     sync::Arc,
+    task::Waker,
 };
 
 use bytes::{Bytes, BytesMut};
@@ -106,8 +107,6 @@ use timer::{Timer, TimerTable};
 
 /// XRAY-PATCH 66
 const LOOKS_FOR_MEMORY_EVERY: Duration = Duration::from_secs(1);
-/// XRAY-PATCH 66: a connection that is over looks whether others need its memory.
-const GIVES_WAY_WITHIN: Duration = Duration::from_millis(100);
 
 /// Protocol state and logic for a single QUIC connection
 ///
@@ -1531,7 +1530,9 @@ impl Connection {
                 Timer::Pacing => trace!("pacing timer expired"),
                 Timer::MtuProbe => trace!("MTU probe due"),
                 Timer::PathWatch => self.on_path_watch_timeout(now),
-                Timer::Unread if self.state.is_closed() => self.hold_for_readers(now),
+                Timer::Unread if self.state.is_closed() => {
+                    self.hold_for_readers(now, None);
+                }
                 Timer::Unread => self.stop_unread(now),
                 Timer::PushNewCid => {
                     // Update `retire_prior_to` field in NEW_CONNECTION_ID frame
@@ -1663,10 +1664,21 @@ impl Connection {
         self.state.is_drained()
     }
 
-    /// XRAY-PATCH 66: the connection is over and holds data its application still reads.
-    /// Until this is false [`Self::handle_timeout`] is to be called, drained or not.
-    pub fn is_held_for_readers(&self) -> bool {
-        self.state.is_closed() && self.timers.get(Timer::Unread).is_some()
+    /// XRAY-PATCH 66: a connection that is over holds what its application may still read;
+    /// returns whether there is any. If so, [`Self::handle_timeout`] is to be called on, drained
+    /// or not, and this again once `driver` is woken: other connections need the memory.
+    pub fn hold_for_readers(&mut self, now: Instant, driver: Option<&Waker>) -> bool {
+        let after = self.config.stop_unread_after.unwrap_or_default();
+        match self.streams.hold_for_readers(now, after, driver) {
+            Some(left_at) => self.timers.set(Timer::Unread, left_at),
+            None => self.timers.stop(Timer::Unread),
+        }
+        self.holds_unread()
+    }
+
+    /// XRAY-PATCH 66: whether the connection counts data nobody has read yet.
+    pub fn holds_unread(&self) -> bool {
+        (self.streams.spares.as_ref()).is_some_and(|spared| spared.holds_any())
     }
 
     /// For clients, if the peer accepted the 0-RTT data packets
@@ -4355,14 +4367,7 @@ impl Connection {
         for &timer in &Timer::VALUES {
             self.timers.stop(timer);
         }
-        self.hold_for_readers(now);
-    }
-
-    fn hold_for_readers(&mut self, now: Instant) {
-        let after = self.config.stop_unread_after.unwrap_or_default();
-        if self.streams.hold_for_readers(now, after) {
-            self.timers.set(Timer::Unread, now + GIVES_WAY_WITHIN);
-        }
+        self.hold_for_readers(now, None);
     }
 
     fn set_close_timer(&mut self, now: Instant) {

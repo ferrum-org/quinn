@@ -3,6 +3,7 @@ use std::{
     convert::TryFrom,
     mem,
     sync::Arc,
+    task::Waker,
 };
 
 use bytes::BufMut;
@@ -1346,13 +1347,15 @@ impl StreamsState {
     }
 
     /// XRAY-PATCH 66: a connection that is over holds the streams that came whole and those
-    /// read in the last `after`, the heaviest only while there is memory; returns whether
-    /// it holds any.
-    pub(crate) fn hold_for_readers(&mut self, now: Instant, after: Duration) -> bool {
-        if self.spares.is_none() {
-            return false;
-        }
-        self.ask_readers(now);
+    /// read in the last `after`, the heaviest only while there is memory, which `driver` is
+    /// woken for; returns when the first of the latter is to be dropped.
+    pub(crate) fn hold_for_readers(
+        &mut self,
+        now: Instant,
+        after: Duration,
+        driver: Option<&Waker>,
+    ) -> Option<Instant> {
+        self.spares.as_ref()?;
         for rs in self.open_recvs() {
             if !rs.outlives_connection(now, after) {
                 rs.drop_unread();
@@ -1360,11 +1363,11 @@ impl StreamsState {
         }
         loop {
             let held = self.open_recvs().map(|rs| rs.held()).sum();
-            let is_over = (self.spares.as_mut()).is_some_and(|spared| spared.leave(held));
+            let is_over = (self.spares.as_mut()).is_some_and(|spared| spared.leave(held, driver));
             let heaviest = self.open_recvs().max_by_key(|rs| rs.weight(now));
             match heaviest.filter(|_| held > 0 && is_over) {
                 Some(rs) => rs.drop_unread(),
-                None => return held > 0,
+                None => return self.open_recvs().filter_map(|rs| rs.left_at(after)).min(),
             }
         }
     }
