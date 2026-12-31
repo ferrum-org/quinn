@@ -1,124 +1,114 @@
 //! XRAY-PATCH 66: memory for unread data, shared by the connections of a client that
 //! can hold little.
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-/// What a connection keeps getting back of what is read, however little memory is left.
-const LEAST_CREDIT: u64 = 1 << 20;
+use slab::Slab;
+
+/// With less left, streams nobody reads are stopped; up to so much credit a connection
+/// gets back what is read, however little is left.
+const SPARE: u64 = 4 << 20;
 
 /// What connections hold unread, and how much they may.
 #[derive(Debug)]
 pub struct UnreadMemory {
     most: u64,
-    window: AtomicU64,
-    held: AtomicU64,
-    awaited: AtomicU64,
-    connections: AtomicU64,
+    shared: Mutex<Shared>,
+}
+
+#[derive(Debug)]
+struct Shared {
+    held: u64,
+    /// The weight of the stream each connection would stop first.
+    heaviest: Slab<u128>,
 }
 
 impl UnreadMemory {
-    /// Memory for `most` bytes and the first windows of two streams.
+    /// Memory for `most` bytes.
     pub const fn new(most: u64) -> Self {
+        let shared = Shared {
+            held: 0,
+            heaviest: Slab::new(),
+        };
         Self {
             most,
-            window: AtomicU64::new(0),
-            held: AtomicU64::new(0),
-            awaited: AtomicU64::new(0),
-            connections: AtomicU64::new(0),
+            shared: Mutex::new(shared),
         }
     }
 
     /// The bytes it has left.
     pub fn left(&self) -> u64 {
-        (self.most + 2 * self.window.load(Relaxed)).saturating_sub(self.held.load(Relaxed))
+        self.most.saturating_sub(self.lock().held)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 /// The part of one connection.
 #[derive(Debug)]
 pub(crate) struct Spared {
-    pub(super) memory: Arc<UnreadMemory>,
+    memory: Arc<UnreadMemory>,
     held: u64,
-    awaited: u64,
+    /// None once the connection is over.
+    place: Option<usize>,
 }
 
 impl Spared {
-    pub(crate) fn new(memory: Arc<UnreadMemory>, window: u64) -> Self {
-        memory.window.fetch_max(window, Relaxed);
-        memory.connections.fetch_add(1, Relaxed);
+    pub(crate) fn new(memory: Arc<UnreadMemory>) -> Self {
+        let place = Some(memory.lock().heaviest.insert(0));
         Self {
             memory,
             held: 0,
-            awaited: 0,
+            place,
         }
     }
 
     pub(super) fn hold(&mut self, bytes: u64) {
         self.held += bytes;
-        self.memory.held.fetch_add(bytes, Relaxed);
+        self.memory.lock().held += bytes;
     }
 
-    pub(crate) fn holds(&self, bytes: u64) -> bool {
-        self.held > bytes
+    pub(crate) fn holds_any(&self) -> bool {
+        self.held > 0
     }
 
-    /// Tells what may still come to streams with much unread.
-    pub(super) fn awaits(&mut self, bytes: u64) {
-        self.memory.awaited.fetch_add(bytes, Relaxed);
-        self.memory.awaited.fetch_sub(self.awaited, Relaxed);
-        self.awaited = bytes;
+    pub(super) fn is_short(&self) -> bool {
+        self.memory.left() < SPARE
     }
 
-    /// Whether some of that is to come here and would leave too little memory for others.
-    pub(super) fn is_crowded(&self) -> bool {
-        let for_others = self.memory.most / 4;
-        self.awaited > 0 && self.memory.awaited.load(Relaxed) + for_others > self.memory.left()
-    }
-
-    /// Whether the next stream is better off in another connection: this one is crowded,
-    /// or holds more than a stream and one more nobody reads would find no memory.
-    pub(super) fn is_full(&self) -> bool {
-        let window = self.memory.window.load(Relaxed);
-        self.is_crowded() || (self.held > window && self.memory.left() < window)
+    /// Tells the others the `weight` of its stream; returns whether theirs weigh less.
+    pub(super) fn is_heaviest(&self, weight: u128) -> bool {
+        let mut shared = self.memory.lock();
+        if let Some(place) = self.place {
+            shared.heaviest[place] = weight;
+        }
+        shared.heaviest.iter().all(|(_, &other)| other <= weight)
     }
 
     /// The credit of a connection with `left` of it, once `read` bytes are no longer held.
     pub(super) fn credit(&mut self, read: u64, left: u64, window: u64) -> u64 {
         self.held -= read;
-        self.memory.held.fetch_sub(read, Relaxed);
-        let part = match self.is_crowded() {
-            false => self.memory.left() / self.memory.connections.load(Relaxed).max(1),
-            true => 0,
-        };
-        (left + read).min(LEAST_CREDIT).max(part.min(window))
+        let mut shared = self.memory.lock();
+        shared.held -= read;
+        let connections = shared.heaviest.len().max(1) as u64;
+        let part = self.memory.most.saturating_sub(shared.held) / connections;
+        (left + read).min(SPARE).max(part.min(window))
+    }
+
+    /// The connection is over and holds `held` bytes more.
+    pub(super) fn leave(&mut self, held: u64) {
+        let mut shared = self.memory.lock();
+        shared.held -= self.held - held;
+        self.held = held;
+        if let Some(place) = self.place.take() {
+            shared.heaviest.remove(place);
+        }
     }
 }
 
 impl Drop for Spared {
     fn drop(&mut self) {
-        self.awaits(0);
-        self.memory.held.fetch_sub(self.held, Relaxed);
-        self.memory.connections.fetch_sub(1, Relaxed);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn connections_share_the_memory_left_until_one_is_gone() {
-        const WINDOW: u64 = 100;
-        let memory = Arc::new(UnreadMemory::new(4));
-        let mut one = Spared::new(memory.clone(), 1);
-        assert_eq!(one.credit(0, 0, WINDOW), 6);
-        let mut other = Spared::new(memory.clone(), 1);
-        assert_eq!(one.credit(0, 0, WINDOW), 3);
-        one.awaits(1);
-        other.hold(1);
-        other.awaits(5);
-        assert_eq!(one.credit(0, 0, WINDOW), 0);
-        drop(other);
-        assert_eq!(one.credit(0, 0, WINDOW), 6);
+        self.leave(0);
     }
 }

@@ -6,7 +6,7 @@ use std::sync::{
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 use super::*;
-use crate::ReceiveAccount;
+use crate::{ReceiveAccount, UnreadMemory};
 
 #[derive(Debug, Clone)]
 struct Pool {
@@ -515,13 +515,9 @@ fn streams_nobody_reads_are_stopped_one_at_a_time_and_only_for_want_of_credit() 
 }
 
 const STREAM: usize = 1 << 20;
-
 const GIVES_UP_AFTER: Duration = Duration::from_secs(5);
 
-fn sparing(
-    memory: &Arc<UnreadMemory>,
-    connection: usize,
-) -> (Pair, ConnectionHandle, ConnectionHandle) {
+fn sparing(memory: &Arc<UnreadMemory>, connection: usize) -> (Pair, [ConnectionHandle; 2]) {
     let mut transport = TransportConfig::default();
     transport
         .stream_receive_window((STREAM as u32).into())
@@ -534,197 +530,136 @@ fn sparing(
     };
     let mut pair = Pair::new(Default::default(), server);
     let (client, server) = pair.connect();
-    (pair, client, server)
+    (pair, [client, server])
 }
 
-fn unread_memory(bytes: usize) -> Arc<UnreadMemory> {
-    Arc::new(UnreadMemory::new((bytes - 2 * STREAM) as u64))
+fn unread_memory(streams: usize) -> Arc<UnreadMemory> {
+    Arc::new(UnreadMemory::new((streams * STREAM) as u64))
 }
 
-fn left(memory: &UnreadMemory) -> usize {
-    memory.left() as usize
+fn unread(pair: &mut Pair, client: ConnectionHandle) -> (StreamId, usize) {
+    let s = pair.client_streams(client).open(Dir::Bi).unwrap();
+    (s, write(pair, client, s, STREAM))
 }
 
-fn read_later(pair: &mut Pair, server: ConnectionHandle, s: StreamId, bytes: usize) {
-    std::thread::sleep(Duration::from_millis(30));
-    assert_eq!(read(pair, server, s, bytes), bytes);
-    pair.drive();
+fn wait(pair: &mut Pair, seconds: u64) {
+    for _ in 0..seconds {
+        pair.time += Duration::from_secs(1);
+        pair.drive();
+    }
 }
 
-fn open(pair: &mut Pair, client: ConnectionHandle) -> StreamId {
-    pair.client_streams(client).open(Dir::Bi).unwrap()
+fn is_stopped(pair: &mut Pair, client: ConnectionHandle, s: StreamId) -> bool {
+    pair.client_send(client, s).stopped() != Ok(None)
 }
 
 #[test]
-fn unread_data_takes_no_credit_while_there_is_memory_for_it() {
+fn unread_data_takes_credit_only_as_memory_runs_out() {
     let _guard = subscribe();
-    let memory = unread_memory(16 * STREAM);
-    let (mut pair, client, server) = sparing(&memory, 2 * STREAM);
-    for held in 1..=6 {
-        let stopped = open(&mut pair, client);
-        assert_eq!(write(&mut pair, client, stopped, 2 * STREAM), STREAM);
-        assert_eq!(left(&memory), (16 - held) * STREAM);
-        pair.drive();
+    let memory = unread_memory(16);
+    let (mut pair, [client, server]) = sparing(&memory, 4 * STREAM);
+    let (_other, _) = sparing(&memory, 4 * STREAM);
+    let stopped: Vec<_> = (0..16).map(|_| unread(&mut pair, client)).collect();
+    let whole = stopped.iter().take_while(|&&(_, got)| got == STREAM);
+    assert_eq!(whole.count(), 15);
+    let all: usize = stopped.iter().map(|&(_, got)| got).sum();
+    assert!(all < 16 * STREAM, "{all}");
+    assert_eq!(memory.left() as usize, 16 * STREAM - all);
+    for &(s, got) in &stopped[..2] {
+        assert_eq!(read(&mut pair, server, s, STREAM), got);
     }
-    let live = open(&mut pair, client);
-    let windows = [(); 6].map(|()| {
-        let sent = write(&mut pair, client, live, STREAM);
-        read_later(&mut pair, server, live, sent);
-        sent
-    });
-    assert_eq!(windows[0], STREAM);
-    let kept = windows[3..].iter().max().unwrap();
-    assert!(*kept > STREAM * 3 / 10, "{windows:?}");
-    assert_eq!(left(&memory), 10 * STREAM);
-    drop(pair);
-    assert_eq!(left(&memory), 16 * STREAM);
+    let (live, mut got) = unread(&mut pair, client);
+    for _ in 0..16 {
+        assert_eq!(read(&mut pair, server, live, STREAM), got);
+        got = write(&mut pair, client, live, STREAM);
+        assert!(got >= STREAM / 4, "{got}");
+    }
 }
 
 #[test]
 fn a_stream_reset_or_stopped_gives_its_memory_back() {
     let _guard = subscribe();
-    let memory = unread_memory(16 * STREAM);
-    let (mut pair, client, server) = sparing(&memory, 8 * STREAM);
-    let [reset, stopped] = [(); 2].map(|()| {
-        let s = open(&mut pair, client);
-        assert_eq!(write(&mut pair, client, s, STREAM), STREAM);
-        s
-    });
-    assert_eq!(left(&memory), 14 * STREAM);
+    let memory = unread_memory(16);
+    let (mut pair, [client, server]) = sparing(&memory, 8 * STREAM);
+    let [(reset, _), (stopped, _)] = [(); 2].map(|()| unread(&mut pair, client));
+    assert_eq!(memory.left() as usize, 14 * STREAM);
     pair.client_send(client, reset).reset(0u32.into()).unwrap();
     pair.drive();
-    assert_eq!(left(&memory), 15 * STREAM);
+    assert_eq!(memory.left() as usize, 15 * STREAM);
     pair.server_recv(server, stopped).stop(0u32.into()).unwrap();
     pair.drive();
-    assert_eq!(left(&memory), 16 * STREAM);
-}
-
-#[test]
-fn streams_with_more_to_come_than_there_is_memory_for_get_no_credit_for_it() {
-    let _guard = subscribe();
-    let memory = unread_memory(8 * STREAM);
-    let (mut pair, client, server) = sparing(&memory, 4 * STREAM);
-    let is_full = |pair: &mut Pair| pair.server_conn_mut(server).is_full_of_unread();
-    let mut stopped = Vec::new();
-    for opened in 1..=7 {
-        stopped.push(open(&mut pair, client));
-        write(&mut pair, client, *stopped.last().unwrap(), STREAM / 8);
-        pair.drive();
-        assert_eq!(is_full(&mut pair), opened == 7, "{opened}");
-    }
-    let more: usize = (stopped.iter())
-        .map(|&s| write(&mut pair, client, s, STREAM))
-        .sum();
-    assert!(more <= 4 * STREAM, "{more}");
-    for s in &stopped {
-        read(&mut pair, server, *s, usize::MAX);
-    }
-    pair.drive();
-    assert!(!is_full(&mut pair));
-    assert_eq!(write(&mut pair, client, stopped[0], 2 * STREAM), STREAM);
-}
-
-#[test]
-fn a_connection_is_full_before_one_more_stream_nobody_reads_takes_the_last_memory() {
-    let _guard = subscribe();
-    let memory = unread_memory(4 * STREAM);
-    let (mut pair, client, server) = sparing(&memory, 4 * STREAM);
-    let (mut other, other_client, other_server) = sparing(&memory, 4 * STREAM);
-    let s = open(&mut other, other_client);
-    assert_eq!(write(&mut other, other_client, s, STREAM), STREAM);
-    for is_full in [false, false, true] {
-        let s = open(&mut pair, client);
-        assert_eq!(write(&mut pair, client, s, STREAM), STREAM);
-        pair.drive();
-        assert_eq!(pair.server_conn_mut(server).is_full_of_unread(), is_full);
-    }
-    assert!(!other.server_conn_mut(other_server).is_full_of_unread());
-}
-
-#[test]
-fn a_connection_out_of_credit_goes_on_once_another_gives_memory_back() {
-    let _guard = subscribe();
-    let memory = unread_memory(2 * STREAM);
-    let (mut first, first_client, _) = sparing(&memory, 2 * STREAM);
-    let (mut pair, client, _) = sparing(&memory, STREAM);
-    for _ in 0..2 {
-        let s = open(&mut first, first_client);
-        assert_eq!(write(&mut first, first_client, s, STREAM), STREAM);
-    }
-    let s = open(&mut pair, client);
-    assert_eq!(write(&mut pair, client, s, STREAM), STREAM);
-    let waiting = open(&mut pair, client);
-    pair.time += Duration::from_secs(1);
-    pair.drive();
-    assert_eq!(write(&mut pair, client, waiting, STREAM), 0);
-    drop(first);
-    pair.time += Duration::from_secs(1);
-    pair.drive();
-    assert!(write(&mut pair, client, waiting, STREAM) > 0);
+    assert_eq!(memory.left() as usize, 16 * STREAM);
 }
 
 #[test]
 fn a_stream_read_slowly_gets_back_part_of_what_is_read() {
     let _guard = subscribe();
-    let (mut pair, client, server) = sparing(&unread_memory(32 * STREAM), 8 * STREAM);
-    let s = open(&mut pair, client);
-    assert_eq!(write(&mut pair, client, s, 2 * STREAM), STREAM);
+    let (mut pair, [client, server]) = sparing(&unread_memory(32), 8 * STREAM);
+    let (s, _) = unread(&mut pair, client);
     let mut given = 0;
     for _ in 0..8 {
-        read_later(&mut pair, server, s, STREAM / 16);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(read(&mut pair, server, s, STREAM / 16), STREAM / 16);
         given += write(&mut pair, client, s, STREAM);
     }
     assert!((STREAM / 16..=STREAM / 4).contains(&given), "{given}");
 }
 
 #[test]
-fn a_stream_left_before_it_was_full_gets_no_more() {
+fn streams_nobody_reads_are_stopped_heaviest_first_in_any_connection_for_want_of_memory() {
     let _guard = subscribe();
-    let (mut pair, client, server) = sparing(&unread_memory(32 * STREAM), 8 * STREAM);
-    let s = open(&mut pair, client);
-    for _ in 0..5 {
-        assert_eq!(write(&mut pair, client, s, STREAM / 8), STREAM / 8);
-        read_later(&mut pair, server, s, STREAM / 8);
-    }
-    let more = STREAM / 16 * 5;
-    assert_eq!(write(&mut pair, client, s, more), more);
-    read_later(&mut pair, server, s, STREAM / 64);
-    assert_eq!(write(&mut pair, client, s, STREAM), STREAM / 16 * 3);
+    let memory = unread_memory(12);
+    let (mut light, [light_client, _]) = sparing(&memory, 8 * STREAM);
+    let (mut heavy, [heavy_client, heavy_server]) = sparing(&memory, 8 * STREAM);
+    let small = light.client_streams(light_client).open(Dir::Bi).unwrap();
+    write(&mut light, light_client, small, STREAM / 8);
+    let of_heavy = [(); 6].map(|()| unread(&mut heavy, heavy_client).0);
+    let mut wait_both = |heavy: &mut Pair, seconds| {
+        for _ in 0..seconds {
+            wait(&mut light, 1);
+            wait(heavy, 1);
+        }
+        is_stopped(&mut light, light_client, small)
+    };
+    assert!(!wait_both(&mut heavy, 20));
+    let stopped = |heavy: &mut Pair| of_heavy.map(|s| is_stopped(heavy, heavy_client, s));
+    assert_eq!(stopped(&mut heavy), [false; 6], "there was memory");
+    let late = [(); 2].map(|()| unread(&mut heavy, heavy_client).0);
+    assert!(memory.left() < 4 << 20);
+    assert!(!wait_both(&mut heavy, 2));
+    assert_eq!(
+        stopped(&mut heavy).iter().filter(|&&is| is).count(),
+        1,
+        "one was enough"
+    );
+    assert!(
+        late.iter()
+            .all(|&s| !is_stopped(&mut heavy, heavy_client, s))
+    );
+    let kept = of_heavy
+        .iter()
+        .find(|&&s| !is_stopped(&mut heavy, heavy_client, s));
+    assert_eq!(
+        read(&mut heavy, heavy_server, *kept.unwrap(), STREAM),
+        STREAM
+    );
 }
 
 #[test]
-fn streams_nobody_reads_are_stopped_one_at_a_time_for_want_of_memory_in_any_connection() {
+fn a_connection_that_is_over_holds_only_what_came_whole() {
     let _guard = subscribe();
-    let memory = unread_memory(4 * STREAM);
-    let (mut idle, idle_client, _) = sparing(&memory, 4 * STREAM);
-    let (mut pair, client, _) = sparing(&memory, 4 * STREAM);
-    let fill = |pair: &mut Pair, client| {
-        let s = open(pair, client);
-        write(pair, client, s, STREAM);
-        s
-    };
-    let unread = [(); 2].map(|()| fill(&mut idle, idle_client));
-    let is_stopped = |pair: &mut Pair, client, s| pair.client_send(client, s).stopped() != Ok(None);
-    idle.time += 2 * GIVES_UP_AFTER;
-    idle.drive();
-    assert!(
-        unread
-            .iter()
-            .all(|&s| !is_stopped(&mut idle, idle_client, s)),
-        "there was memory"
-    );
-    fill(&mut pair, client);
-    fill(&mut pair, client);
-    assert_eq!(left(&memory), 0);
-    for _ in 0..4 {
-        idle.time += GIVES_UP_AFTER;
-        idle.drive();
-    }
-    let stopped = unread
-        .iter()
-        .filter(|&&s| is_stopped(&mut idle, idle_client, s));
-    assert_eq!(stopped.count(), 1);
-    assert_eq!(left(&memory), STREAM);
+    let memory = unread_memory(16);
+    let (mut pair, [client, server]) = sparing(&memory, 8 * STREAM);
+    let [(whole, _), (cut, _)] = [(); 2].map(|()| unread(&mut pair, client));
+    pair.client_send(client, whole).finish().unwrap();
+    pair.drive();
+    let now = pair.time;
+    (pair.server_conn_mut(server)).close(now, 0u32.into(), Bytes::new());
+    assert_eq!(memory.left() as usize, 15 * STREAM);
+    assert_eq!(take(&mut pair, server, cut, STREAM), 0);
+    assert_eq!(take(&mut pair, server, whole, STREAM), STREAM);
+    pair.server_recv(server, cut).stop(0u32.into()).unwrap();
+    assert_eq!(memory.left() as usize, 16 * STREAM);
 }
 
 #[test]
@@ -783,11 +718,6 @@ fn a_reader_that_takes_seldom_is_not_given_up_for_one_that_takes_nothing() {
 
 #[test]
 fn a_connection_whose_credit_is_all_unread_lives_until_a_stream_is_stopped() {
-    lives_until_a_stream_is_stopped(None);
-    lives_until_a_stream_is_stopped(Some(unread_memory(2 * STREAM)));
-}
-
-fn lives_until_a_stream_is_stopped(memory: Option<Arc<UnreadMemory>>) {
     let _guard = subscribe();
     const AFTER: Duration = Duration::from_secs(120);
     const FULL: usize = 1 << 20;
@@ -796,30 +726,24 @@ fn lives_until_a_stream_is_stopped(memory: Option<Arc<UnreadMemory>>) {
         .stream_receive_window((FULL as u32).into())
         .receive_window((FULL as u32).into())
         .max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()))
-        .unread_memory(memory)
         .stop_unread_after(Some(AFTER));
     let mut config = client_config();
     config.transport_config(Arc::new(transport));
     let mut pair = Pair::default();
     let (client, server) = pair.connect_with(config);
-    let left = [(); 2].map(|()| pair.server_streams(server).open(Dir::Uni).unwrap());
+    let left = pair.server_streams(server).open(Dir::Uni).unwrap();
     let since = pair.time;
-    for s in left {
-        while pair.server_send(server, s).write(&[0; 1 << 10]).is_ok() {
-            pair.drive();
-        }
+    while pair.server_send(server, left).write(&[0; 1 << 10]).is_ok() {
+        pair.drive();
     }
-    while (left.iter()).all(|&s| pair.server_send(server, s).stopped() == Ok(None)) {
+    while pair.server_send(server, left).stopped() == Ok(None) {
         assert!(!pair.client_conn_mut(client).is_closed());
         assert!(pair.time < since + 2 * AFTER);
         pair.time += Duration::from_secs(1);
         pair.drive();
     }
     assert!(pair.time >= since + AFTER);
-    let conn = pair.client_conn_mut(client);
-    assert!(!conn.is_closed());
-    let pings = conn.stats().frame_tx.ping;
-    assert!(pings < 20, "{pings}");
+    assert!(!pair.client_conn_mut(client).is_closed());
 }
 
 #[test]

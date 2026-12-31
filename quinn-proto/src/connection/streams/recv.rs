@@ -314,30 +314,29 @@ impl Recv {
             .has_stood_since(self.assembler.bytes_read(), then)
     }
 
-    /// XRAY-PATCH 66: a window of what is read in a few round trips, `first` at the most,
-    /// but a quarter of what is read is always given back; returns whether to announce it.
+    /// XRAY-PATCH 66: a window of what is read in a few round trips, `first` at the most;
+    /// returns whether to announce it.
     pub(super) fn spare_window(&mut self, first: u64, now: Instant, rtt: Duration) -> bool {
         let read = self.assembler.bytes_read();
         self.window = self.tuning.pace(read, self.window, first, now, rtt);
-        let more = self.announced_max(self.least_spared(first)) - self.sent_max_stream_data;
+        let more = self.spared_max(first) - self.sent_max_stream_data;
         self.can_send_flow_control() && more >= (self.window / 8).max(LEAST_SPARED)
     }
 
-    /// XRAY-PATCH 66: how much more the peer may send on the stream.
-    pub(super) fn may_come(&self) -> u64 {
-        match self.can_send_flow_control() {
-            true => self.sent_max_stream_data.saturating_sub(self.end),
-            false => 0,
-        }
+    /// XRAY-PATCH 66: a quarter of what is read is given back however slow the reader is.
+    pub(super) fn spared_max(&self, first: u64) -> u64 {
+        let read = self.assembler.bytes_read();
+        self.announced_max(0).max(first + read / 4)
     }
 
-    pub(super) fn least_spared(&self, first: u64) -> u64 {
-        let read = self.assembler.bytes_read();
-        let is_full = self.may_come() < LEAST_SPARED;
-        match is_full && self.held() > self.window {
-            true => (first + read / 4).saturating_sub(read),
-            false => 0,
+    /// XRAY-PATCH 66: drops what is unread of a stream whose end will never come;
+    /// returns what it still holds.
+    pub(super) fn drop_unfinished(&mut self) -> u64 {
+        if self.final_offset_unknown() {
+            self.assembler.clear();
+            self.end = self.assembler.bytes_read();
         }
+        self.held()
     }
 
     pub(super) fn held(&self) -> u64 {

@@ -701,11 +701,10 @@ impl StreamsState {
             }
             retransmits.get_or_create().max_stream_data.insert(id);
 
-            let least = match self.spares.is_some() {
-                true => rs.least_spared(self.stream_receive_window),
-                false => self.stream_receive_window,
+            let max = match self.spares.is_some() {
+                true => rs.spared_max(self.stream_receive_window),
+                false => rs.announced_max(self.stream_receive_window),
             };
-            let max = rs.announced_max(least);
             rs.record_sent_max_stream_data(max);
 
             trace!(stream = %id, max = max, "MAX_STREAM_DATA");
@@ -1216,10 +1215,8 @@ impl StreamsState {
     /// suppress sending further updates until the window increases significantly
     /// again.
     pub(crate) fn add_read_credits(&mut self, credits: u64) -> ShouldTransmit {
-        let awaited = self.awaited();
         if let Some(spared) = &mut self.spares {
             let left = self.local_max_data.saturating_sub(self.data_recvd);
-            spared.awaits(awaited);
             let credit = spared.credit(credits, left, self.receive_window);
             self.local_max_data = self.local_max_data.max(self.data_recvd + credit);
         } else if credits > self.receive_window_shrink_debt {
@@ -1333,24 +1330,29 @@ impl StreamsState {
     /// XRAY-PATCH 67: whether unread data leaves the peer little to send any other.
     pub(crate) fn is_short_of_credit(&self) -> bool {
         match &self.spares {
-            Some(spared) => spared.memory.left() < self.receive_window / 8,
+            Some(spared) => spared.is_short(),
             None => self.local_max_data.saturating_sub(self.data_recvd) < self.receive_window / 8,
         }
     }
 
-    pub(crate) fn is_full_of_unread(&self) -> bool {
-        self.spares.as_ref().is_some_and(Spared::is_full)
+    /// XRAY-PATCH 67: the stream to stop to make room, unless (XRAY-PATCH 66) one of
+    /// another connection has held more for longer.
+    pub(crate) fn next_to_stop(&mut self, now: Instant, after: Duration) -> Option<StreamId> {
+        let heaviest = self.longest_unread(now, after).ok();
+        let weight = heaviest.map_or(0, |(_, weight)| weight);
+        let is_first = (self.spares.as_ref()).is_none_or(|spared| spared.is_heaviest(weight));
+        let (id, _) = heaviest.filter(|_| is_first && self.is_short_of_credit())?;
+        Some(id)
     }
 
-    /// XRAY-PATCH 66: what the streams with much unread may still get.
-    fn awaited(&self) -> u64 {
-        let much = self.stream_receive_window / 16;
-        if !(self.spares.as_ref()).is_some_and(|spared| spared.holds(much)) {
-            return 0;
-        }
-        let open = self.recv.values().flatten();
-        let unread = (open.filter_map(StreamRecv::as_open_recv)).filter(|rs| rs.held() > much);
-        unread.map(Recv::may_come).sum()
+    /// XRAY-PATCH 66: a connection that is over holds only the streams that came whole.
+    pub(crate) fn drop_unfinished(&mut self) {
+        let Some(spared) = &mut self.spares else {
+            return;
+        };
+        let open = self.recv.values_mut().flatten();
+        let open = open.filter_map(StreamRecv::as_open_recv_mut);
+        spared.leave(open.map(Recv::drop_unfinished).sum());
     }
 
     pub(crate) fn ask_readers(&mut self, now: Instant) {
@@ -1378,7 +1380,7 @@ impl StreamsState {
         &self,
         now: Instant,
         after: Duration,
-    ) -> Result<StreamId, Option<Instant>> {
+    ) -> Result<(StreamId, u128), Option<Instant>> {
         let unread = || {
             self.recv.iter().filter_map(|(&id, rs)| {
                 let rs = rs.as_ref()?.as_open_recv()?;
@@ -1388,8 +1390,8 @@ impl StreamsState {
         };
         unread()
             .filter(|&(.., until)| until <= now)
-            .max_by_key(|&(_, held, since, _)| u128::from(held) * (now - since).as_millis())
-            .map(|(id, ..)| id)
+            .map(|(id, held, since, _)| (id, u128::from(held) * (now - since).as_millis()))
+            .max_by_key(|&(_, weight)| weight)
             .ok_or_else(|| unread().map(|(.., until)| until).min())
     }
 
@@ -1454,8 +1456,7 @@ impl StreamsState {
     /// XRAY-PATCH: auto-tunes the connection window (bytes read so far are
     /// `local_max_data - receive_window`).
     pub(super) fn tune_receive_window(&mut self) {
-        // XRAY-PATCH 66: a larger window would be credit there may be no memory for.
-        if self.max_receive_window <= self.receive_window || self.spares.is_some() {
+        if self.max_receive_window <= self.receive_window {
             return;
         }
         let read = self.local_max_data.saturating_sub(self.receive_window);
@@ -1559,7 +1560,6 @@ pub(super) fn get_or_insert_recv(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::UnreadMemory;
     use crate::{
         ReadableError, RecvStream, SendStream, TransportErrorCode, WriteError,
         connection::State as ConnState, connection::Streams,
@@ -1575,22 +1575,6 @@ mod tests {
             (1024 * 1024u32).into(),
             (1024 * 1024u32).into(),
         )
-    }
-
-    #[test]
-    fn a_connection_that_counts_unread_memory_keeps_its_window() {
-        for memory in [None, Some(Arc::new(UnreadMemory::new(1 << 20)))] {
-            let mut client = make(Side::Client);
-            let window = client.receive_window;
-            client.max_receive_window = 16 * window;
-            client.rtt = Duration::from_secs(1);
-            client.spares = memory.map(|memory| Spared::new(memory, window));
-            for _ in 0..4 {
-                client.local_max_data += window;
-                client.tune_receive_window();
-            }
-            assert_eq!(client.receive_window == window, client.spares.is_some());
-        }
     }
 
     #[test]
