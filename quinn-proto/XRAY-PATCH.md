@@ -1496,6 +1496,7 @@ waits for nothing. For a connection without an account (§47); off by default.
   window past all that came, so data nobody reads stops no other stream. Of the memory
   left each connection gets an equal part, so the credit shrinks as it fills. What is
   read gives back up to 1 MiB of credit however full it is: streams that are read go on.
+  The connection's window is not tuned.
 - **A crowded connection.** Three streams whose readers stopped may still get 6 MiB each
   with Chrome's transport parameters, 12 MiB with Firefox's. Once all that such streams
   of all connections may still get would leave little memory (a quarter of its size), new
@@ -1528,7 +1529,8 @@ Tests, in `tests::receive_budget`:
 `a_stream_left_before_it_was_full_gets_no_more`,
 `streams_nobody_reads_are_stopped_one_at_a_time_for_want_of_memory_in_any_connection`,
 `a_connection_whose_credit_is_all_unread_lives_until_a_stream_is_stopped`; in
-`connection::streams::spared`: `connections_share_the_memory_left_until_one_is_gone`.
+`connection::streams::spared`: `connections_share_the_memory_left_until_one_is_gone`; in `connection::streams::state`:
+`a_connection_that_counts_unread_memory_keeps_its_window`.
 
 ## 67. Unread streams do not keep the last of the connection's credit
 

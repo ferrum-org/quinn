@@ -1454,7 +1454,8 @@ impl StreamsState {
     /// XRAY-PATCH: auto-tunes the connection window (bytes read so far are
     /// `local_max_data - receive_window`).
     pub(super) fn tune_receive_window(&mut self) {
-        if self.max_receive_window <= self.receive_window {
+        // XRAY-PATCH 66: a larger window would be credit there may be no memory for.
+        if self.max_receive_window <= self.receive_window || self.spares.is_some() {
             return;
         }
         let read = self.local_max_data.saturating_sub(self.receive_window);
@@ -1558,6 +1559,7 @@ pub(super) fn get_or_insert_recv(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::UnreadMemory;
     use crate::{
         ReadableError, RecvStream, SendStream, TransportErrorCode, WriteError,
         connection::State as ConnState, connection::Streams,
@@ -1573,6 +1575,22 @@ mod tests {
             (1024 * 1024u32).into(),
             (1024 * 1024u32).into(),
         )
+    }
+
+    #[test]
+    fn a_connection_that_counts_unread_memory_keeps_its_window() {
+        for memory in [None, Some(Arc::new(UnreadMemory::new(1 << 20)))] {
+            let mut client = make(Side::Client);
+            let window = client.receive_window;
+            client.max_receive_window = 16 * window;
+            client.rtt = Duration::from_secs(1);
+            client.spares = memory.map(|memory| Spared::new(memory, window));
+            for _ in 0..4 {
+                client.local_max_data += window;
+                client.tune_receive_window();
+            }
+            assert_eq!(client.receive_window == window, client.spares.is_some());
+        }
     }
 
     #[test]
