@@ -106,6 +106,8 @@ use timer::{Timer, TimerTable};
 
 /// XRAY-PATCH 66
 const LOOKS_FOR_MEMORY_EVERY: Duration = Duration::from_secs(1);
+/// XRAY-PATCH 66: a connection that is over looks whether others need its memory.
+const GIVES_WAY_WITHIN: Duration = Duration::from_millis(100);
 
 /// Protocol state and logic for a single QUIC connection
 ///
@@ -1496,7 +1498,7 @@ impl Connection {
                     _ => {
                         let silence = self.idle_timeout.unwrap_or_default();
                         self.drop_left_uploads(now, silence);
-                        self.kill(ConnectionError::TimedOut)
+                        self.kill(now, ConnectionError::TimedOut)
                     }
                 },
                 Timer::KeepAlive => {
@@ -1529,6 +1531,7 @@ impl Connection {
                 Timer::Pacing => trace!("pacing timer expired"),
                 Timer::MtuProbe => trace!("MTU probe due"),
                 Timer::PathWatch => self.on_path_watch_timeout(now),
+                Timer::Unread if self.state.is_closed() => self.hold_for_readers(now),
                 Timer::Unread => self.stop_unread(now),
                 Timer::PushNewCid => {
                     // Update `retire_prior_to` field in NEW_CONNECTION_ID frame
@@ -1574,7 +1577,7 @@ impl Connection {
     fn close_inner(&mut self, now: Instant, reason: Close) {
         let was_closed = self.state.is_closed();
         if !was_closed {
-            self.close_common();
+            self.close_common(now);
             self.set_close_timer(now);
             self.close = true;
             self.state = State::Closed(state::Closed { reason });
@@ -1658,6 +1661,12 @@ impl Connection {
     /// packets from the peer. All drained connections have been closed.
     pub fn is_drained(&self) -> bool {
         self.state.is_drained()
+    }
+
+    /// XRAY-PATCH 66: the connection is over and holds data its application still reads.
+    /// Until this is false [`Self::handle_timeout`] is to be called, drained or not.
+    pub fn is_held_for_readers(&self) -> bool {
+        self.state.is_closed() && self.timers.get(Timer::Unread).is_some()
     }
 
     /// For clients, if the peer accepted the 0-RTT data packets
@@ -3076,7 +3085,7 @@ impl Connection {
         }
 
         if !was_closed && self.state.is_closed() {
-            self.close_common();
+            self.close_common(now);
             if !self.state.is_drained() {
                 self.set_close_timer(now);
             }
@@ -4341,12 +4350,19 @@ impl Connection {
         stats.frame_tx.acks += 1;
     }
 
-    fn close_common(&mut self) {
+    fn close_common(&mut self, now: Instant) {
         trace!("connection closed");
         for &timer in &Timer::VALUES {
             self.timers.stop(timer);
         }
-        self.streams.drop_unfinished();
+        self.hold_for_readers(now);
+    }
+
+    fn hold_for_readers(&mut self, now: Instant) {
+        let after = self.config.stop_unread_after.unwrap_or_default();
+        if self.streams.hold_for_readers(now, after) {
+            self.timers.set(Timer::Unread, now + GIVES_WAY_WITHIN);
+        }
     }
 
     fn set_close_timer(&mut self, now: Instant) {
@@ -4611,8 +4627,8 @@ impl Connection {
     }
 
     /// Terminate the connection instantly, without sending a close packet
-    fn kill(&mut self, reason: ConnectionError) {
-        self.close_common();
+    fn kill(&mut self, now: Instant, reason: ConnectionError) {
+        self.close_common(now);
         self.error = Some(reason);
         self.state = State::Drained;
         self.endpoint_events.push_back(EndpointEventInner::Drained);

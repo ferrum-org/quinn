@@ -263,6 +263,9 @@ impl Future for ConnectionDriver {
         let conn = &mut *self.conn.state.lock("poll");
         let _guard = self.span.enter();
 
+        if conn.inner.is_drained() {
+            return conn.poll_readers(cx);
+        }
         if let Err(e) = conn.process_conn_events(&self.conn.shared, cx) {
             conn.terminate(e, &self.conn.shared);
             return Poll::Ready(Ok(()));
@@ -299,7 +302,7 @@ impl Future for ConnectionDriver {
         if conn.error.is_none() {
             unreachable!("drained connections always have an error");
         }
-        Poll::Ready(Ok(()))
+        conn.poll_readers(cx)
     }
 }
 
@@ -1326,6 +1329,16 @@ impl State {
                 }
             }
         }
+    }
+
+    /// XRAY-PATCH 66: what a drained connection holds for its readers is dropped in time.
+    fn poll_readers(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+        while self.inner.is_held_for_readers() {
+            if !self.drive_timer(cx) {
+                return Poll::Pending;
+            }
+        }
+        Poll::Ready(Ok(()))
     }
 
     fn drive_timer(&mut self, cx: &mut Context<'_>) -> bool {

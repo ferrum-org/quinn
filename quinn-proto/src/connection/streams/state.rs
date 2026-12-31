@@ -1345,19 +1345,37 @@ impl StreamsState {
         Some(id)
     }
 
-    /// XRAY-PATCH 66: a connection that is over holds only the streams that came whole.
-    pub(crate) fn drop_unfinished(&mut self) {
-        let Some(spared) = &mut self.spares else {
-            return;
-        };
-        let open = self.recv.values_mut().flatten();
-        let open = open.filter_map(StreamRecv::as_open_recv_mut);
-        spared.leave(open.map(Recv::drop_unfinished).sum());
+    /// XRAY-PATCH 66: a connection that is over holds the streams that came whole and those
+    /// read in the last `after`, the heaviest only while there is memory; returns whether
+    /// it holds any.
+    pub(crate) fn hold_for_readers(&mut self, now: Instant, after: Duration) -> bool {
+        if self.spares.is_none() {
+            return false;
+        }
+        self.ask_readers(now);
+        for rs in self.open_recvs() {
+            if !rs.outlives_connection(now, after) {
+                rs.drop_unread();
+            }
+        }
+        loop {
+            let held = self.open_recvs().map(|rs| rs.held()).sum();
+            let is_over = (self.spares.as_mut()).is_some_and(|spared| spared.leave(held));
+            let heaviest = self.open_recvs().max_by_key(|rs| rs.weight(now));
+            match heaviest.filter(|_| held > 0 && is_over) {
+                Some(rs) => rs.drop_unread(),
+                None => return held > 0,
+            }
+        }
+    }
+
+    fn open_recvs(&mut self) -> impl Iterator<Item = &mut Recv> {
+        let recvs = self.recv.values_mut().flatten();
+        recvs.filter_map(StreamRecv::as_open_recv_mut)
     }
 
     pub(crate) fn ask_readers(&mut self, now: Instant) {
-        let open = self.recv.values_mut().flatten();
-        for rs in open.filter_map(StreamRecv::as_open_recv_mut) {
+        for rs in self.open_recvs() {
             rs.ask_reader(now);
         }
     }

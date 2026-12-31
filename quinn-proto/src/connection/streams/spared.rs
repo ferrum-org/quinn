@@ -96,14 +96,16 @@ impl Spared {
         (left + read).min(SPARE).max(part.min(window))
     }
 
-    /// The connection is over and holds `held` bytes more.
-    pub(super) fn leave(&mut self, held: u64) {
+    /// The connection is over and holds `held` bytes more; returns whether that is more
+    /// than there is memory for.
+    pub(super) fn leave(&mut self, held: u64) -> bool {
         let mut shared = self.memory.lock();
         shared.held -= self.held - held;
         self.held = held;
         if let Some(place) = self.place.take() {
             shared.heaviest.remove(place);
         }
+        shared.held > self.memory.most
     }
 }
 

@@ -683,21 +683,50 @@ fn a_connection_out_of_credit_goes_on_once_another_gives_memory_back() {
     );
 }
 
+fn close(pair: &mut Pair, server: ConnectionHandle) {
+    let now = pair.time;
+    (pair.server_conn_mut(server)).close(now, 0u32.into(), Bytes::new());
+}
+
 #[test]
-fn a_connection_that_is_over_holds_only_what_came_whole() {
+fn a_connection_that_is_over_holds_what_came_whole_and_what_was_read_lately() {
     let _guard = subscribe();
     let memory = unread_memory(16);
     let (mut pair, [client, server]) = sparing(&memory, 8 * STREAM);
-    let [(whole, _), (cut, _)] = [(); 2].map(|()| unread(&mut pair, client));
+    let [(whole, _), (left, _)] = [(); 2].map(|()| unread(&mut pair, client));
     pair.client_send(client, whole).finish().unwrap();
-    pair.drive();
-    let now = pair.time;
-    (pair.server_conn_mut(server)).close(now, 0u32.into(), Bytes::new());
+    wait(&mut pair, 3);
+    let [(late, _), (forgotten, _)] = [(); 2].map(|()| unread(&mut pair, client));
+    wait(&mut pair, 2);
+    close(&mut pair, server);
+    assert_eq!(memory.left() as usize, 13 * STREAM);
+    let mut take = |pair: &mut Pair, s| take(pair, server, s, STREAM);
+    assert_eq!(take(&mut pair, left), 0);
+    assert_eq!([whole, late].map(|s| take(&mut pair, s)), [STREAM; 2]);
     assert_eq!(memory.left() as usize, 15 * STREAM);
-    assert_eq!(take(&mut pair, server, cut, STREAM), 0);
-    assert_eq!(take(&mut pair, server, whole, STREAM), STREAM);
-    pair.server_recv(server, cut).stop(0u32.into()).unwrap();
+    wait(&mut pair, 4);
     assert_eq!(memory.left() as usize, 16 * STREAM);
+    assert_eq!(take(&mut pair, forgotten), 0);
+}
+
+#[test]
+fn a_connection_that_is_over_gives_way_heaviest_first_once_others_fill_the_memory() {
+    let _guard = subscribe();
+    let memory = unread_memory(8);
+    let (mut over, [client, server]) = sparing(&memory, 8 * STREAM);
+    let (mut other, [other_client, _]) = sparing(&memory, 7 * STREAM);
+    let small = over.client_streams(client).open(Dir::Bi).unwrap();
+    write(&mut over, client, small, STREAM / 2);
+    let (large, _) = unread(&mut over, client);
+    close(&mut over, server);
+    assert_eq!(unread_of(6, &mut other, other_client), 6 * STREAM);
+    wait(&mut over, 1);
+    assert_eq!(memory.left() as usize, STREAM / 2, "there was memory");
+    unread(&mut other, other_client);
+    wait(&mut over, 1);
+    assert_eq!(memory.left() as usize, STREAM / 2);
+    let [large, small] = [large, small].map(|s| take(&mut over, server, s, STREAM));
+    assert_eq!([large, small], [0, STREAM / 2]);
 }
 
 #[test]

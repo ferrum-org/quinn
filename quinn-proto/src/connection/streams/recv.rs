@@ -329,14 +329,24 @@ impl Recv {
         self.announced_max(0).max(first + read / 4)
     }
 
-    /// XRAY-PATCH 66: drops what is unread of a stream whose end will never come;
-    /// returns what it still holds.
-    pub(super) fn drop_unfinished(&mut self) -> u64 {
-        if self.final_offset_unknown() {
-            self.assembler.clear();
-            self.end = self.assembler.bytes_read();
-        }
-        self.held()
+    /// XRAY-PATCH 66: whether a connection that is over holds it for its reader: it came
+    /// whole, or some of it was read in the last `after`.
+    pub(super) fn outlives_connection(&self, now: Instant, after: Duration) -> bool {
+        let is_read = (self.unread_since).is_some_and(|since| now < since + after);
+        !self.final_offset_unknown() || is_read
+    }
+
+    /// XRAY-PATCH 66: drops what is unread.
+    pub(super) fn drop_unread(&mut self) {
+        self.assembler.clear();
+        self.end = self.assembler.bytes_read();
+    }
+
+    /// XRAY-PATCH 66: the bytes held times how long none was read.
+    pub(super) fn weight(&self, now: Instant) -> u128 {
+        let unread_for =
+            (self.unread_since).map_or(0, |since| now.saturating_duration_since(since).as_millis());
+        u128::from(self.held()) * (1 + unread_for)
     }
 
     pub(super) fn held(&self) -> u64 {

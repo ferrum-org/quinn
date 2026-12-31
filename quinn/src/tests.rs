@@ -1341,3 +1341,54 @@ unsafe fn wake_by_ref_waker(data: *const ()) {
 unsafe fn drop_waker(data: *const ()) {
     drop(Arc::<WakeCounter>::from_raw(data as *const WakeCounter));
 }
+
+#[tokio::test]
+async fn a_connection_that_is_lost_holds_what_came_only_while_it_is_read() {
+    let _guard = subscribe();
+    const PART: usize = 10 << 10;
+    const PARTS: usize = 8;
+    let after = Duration::from_millis(300);
+    let memory = Arc::new(crate::UnreadMemory::new(1 << 20));
+    let most = memory.left();
+    let mut transport = TransportConfig::default();
+    transport
+        .stop_unread_after(Some(after))
+        .unread_memory(Some(memory.clone()));
+    let factory = EndpointFactory::new();
+    let (server, client) = (factory.endpoint(), factory.endpoint_with_config(transport));
+    let connecting = client.connect(server.local_addr().unwrap(), "localhost");
+    let (conn, accepted) = join!(connecting.unwrap(), async {
+        server.accept().await.unwrap().await.unwrap()
+    });
+    let conn = conn.unwrap();
+    let mut streams = Vec::new();
+    for _ in 0..3 {
+        let mut send = accepted.open_uni().await.unwrap();
+        send.write_all(&[7; PART * PARTS]).await.unwrap();
+        streams.push((conn.accept_uni().await.unwrap(), send));
+    }
+    let held = || (most - memory.left()) as usize;
+    while held() < 3 * PART * PARTS {
+        sleep(Duration::from_millis(5)).await;
+    }
+    accepted.close(0u32.into(), b"");
+    conn.closed().await;
+    drop(conn);
+    let [(mut read, _s1), (mut left, _s2), (dropped, _s3)] = streams.try_into().unwrap();
+    drop(dropped);
+    assert_eq!(held(), 2 * PART * PARTS);
+    let mut part = [0; PART];
+    for _ in 0..PARTS {
+        read.read_exact(&mut part).await.unwrap();
+        sleep(after / 4).await;
+    }
+    let lost = Err(crate::ReadError::ConnectionLost(
+        crate::ConnectionError::ApplicationClosed(crate::ApplicationClose {
+            error_code: 0u32.into(),
+            reason: Bytes::new(),
+        }),
+    ));
+    assert_eq!(read.read(&mut part).await, lost);
+    assert_eq!(held(), 0);
+    assert_eq!(left.read(&mut part).await, lost);
+}

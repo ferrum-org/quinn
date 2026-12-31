@@ -1485,7 +1485,8 @@ fair share, and one in ten to a common queue.
 ## 66. Memory for what a client that can hold little has not read
 
 `UnreadMemory` and `TransportConfig::unread_memory` (`connection/streams/spared.rs`,
-`connection/streams/state.rs`, `connection/streams/recv.rs`, `connection/mod.rs`).
+`connection/streams/state.rs`, `connection/streams/recv.rs`, `connection/mod.rs`;
+`quinn`: `connection.rs`, `recv_stream.rs`).
 An application that can hold only so much, an iOS extension for one, gives its
 connections one `UnreadMemory`. It counts the bytes that came and are not read, not the
 credit promised. For a connection without an account (§47); off by default.
@@ -1502,9 +1503,15 @@ credit promised. For a connection without an account (§47); off by default.
   trips, 256 KiB at least and the first window at most. A quarter of what is read is
   given back in any case, 32 KiB at a time: a server closes a stream that gets nothing
   for its `send_timeout`, 60 s in nginx.
-- **A connection that is over** counts no more. What is unread of a stream whose end did
-  not come is dropped, its reader gets the connection's error at once; a stream that came
-  whole can be read, and counts until it is.
+- **A connection that is over** has no part of the memory left, but what it holds counts
+  until it is read. It holds the streams that came whole and those whose reader took
+  something in the last `stop_unread_after`: an answer without a FIN may be all there, a
+  keep-alive one is. The rest is dropped, and what of these is no longer read, once it is
+  not read for as long; a reader gets what is left and then the connection's error. Once
+  the connections hold more than the memory, those that are over give way within 0.1 s:
+  the heaviest streams are dropped, whole or not, until all fits. For that `quinn`'s
+  driver goes on past `Drained` while `Connection::is_held_for_readers`, and a
+  `RecvStream` dropped after the connection gives its data back.
 
 What a peer was promised in the handshake is not taken back: streams that are read, but
 slowly, hold up to a first window each, and a peer that serves its oldest stream first
@@ -1516,7 +1523,9 @@ Tests, in `tests::receive_budget`:
 `a_stream_read_slowly_gets_back_part_of_what_is_read`,
 `streams_nobody_reads_are_stopped_heaviest_first_in_any_connection_for_want_of_memory`,
 `a_connection_out_of_credit_goes_on_once_another_gives_memory_back`,
-`a_connection_that_is_over_holds_only_what_came_whole`.
+`a_connection_that_is_over_holds_what_came_whole_and_what_was_read_lately`,
+`a_connection_that_is_over_gives_way_heaviest_first_once_others_fill_the_memory`; in `quinn`
+`a_connection_that_is_lost_holds_what_came_only_while_it_is_read`.
 
 ## 67. Unread streams do not keep the last of the connection's credit
 

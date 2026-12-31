@@ -72,6 +72,7 @@ impl PacketBuilder {
             } else if sent_with_keys > confidentiality_limit {
                 // Confidentiality limited violated and there's nothing we can do
                 conn.kill(
+                    now,
                     TransportError::AEAD_LIMIT_REACHED("confidentiality limit reached").into(),
                 );
                 return None;
@@ -175,6 +176,7 @@ impl PacketBuilder {
             buffer.truncate(partial_encode.start);
             // Both Retry and cached address validation tokens originate from the peer.
             conn.kill(
+                now,
                 TransportError::PROTOCOL_VIOLATION(
                     "Initial token leaves insufficient packet space",
                 )
