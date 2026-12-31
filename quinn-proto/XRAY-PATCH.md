@@ -1527,7 +1527,8 @@ Tests, in `tests::receive_budget`:
 `a_stream_read_slowly_gets_back_part_of_what_is_read`,
 `a_stream_left_before_it_was_full_gets_no_more`,
 `streams_nobody_reads_are_stopped_one_at_a_time_for_want_of_memory_in_any_connection`,
-`a_connection_whose_credit_is_all_unread_lives_until_a_stream_is_stopped`.
+`a_connection_whose_credit_is_all_unread_lives_until_a_stream_is_stopped`; in
+`connection::streams::spared`: `connections_share_the_memory_left_until_one_is_gone`.
 
 ## 67. Unread streams do not keep the last of the connection's credit
 

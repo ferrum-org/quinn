@@ -567,11 +567,14 @@ fn unread_data_takes_no_credit_while_there_is_memory_for_it() {
         pair.drive();
     }
     let live = open(&mut pair, client);
-    for _ in 0..4 {
-        assert_eq!(write(&mut pair, client, live, STREAM), STREAM);
-        assert_eq!(read(&mut pair, server, live, usize::MAX), STREAM);
-        pair.drive();
-    }
+    let windows = [(); 6].map(|()| {
+        let sent = write(&mut pair, client, live, STREAM);
+        read_later(&mut pair, server, live, sent);
+        sent
+    });
+    assert_eq!(windows[0], STREAM);
+    let kept = windows[3..].iter().max().unwrap();
+    assert!(*kept > STREAM * 3 / 10, "{windows:?}");
     assert_eq!(left(&memory), 10 * STREAM);
     drop(pair);
     assert_eq!(left(&memory), 16 * STREAM);
@@ -631,7 +634,7 @@ fn a_connection_is_full_before_one_more_stream_nobody_reads_takes_the_last_memor
     assert_eq!(write(&mut other, other_client, s, STREAM), STREAM);
     for is_full in [false, false, true] {
         let s = open(&mut pair, client);
-        assert_eq!(write(&mut pair, client, s, STREAM * 7 / 8), STREAM * 7 / 8);
+        assert_eq!(write(&mut pair, client, s, STREAM), STREAM);
         pair.drive();
         assert_eq!(pair.server_conn_mut(server).is_full_of_unread(), is_full);
     }
@@ -813,7 +816,10 @@ fn lives_until_a_stream_is_stopped(memory: Option<Arc<UnreadMemory>>) {
         pair.drive();
     }
     assert!(pair.time >= since + AFTER);
-    assert!(!pair.client_conn_mut(client).is_closed());
+    let conn = pair.client_conn_mut(client);
+    assert!(!conn.is_closed());
+    let pings = conn.stats().frame_tx.ping;
+    assert!(pings < 20, "{pings}");
 }
 
 #[test]

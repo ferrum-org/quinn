@@ -101,3 +101,24 @@ impl Drop for Spared {
         self.memory.connections.fetch_sub(1, Relaxed);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connections_share_the_memory_left_until_one_is_gone() {
+        const WINDOW: u64 = 100;
+        let memory = Arc::new(UnreadMemory::new(4));
+        let mut one = Spared::new(memory.clone(), 1);
+        assert_eq!(one.credit(0, 0, WINDOW), 6);
+        let mut other = Spared::new(memory.clone(), 1);
+        assert_eq!(one.credit(0, 0, WINDOW), 3);
+        one.awaits(1);
+        other.hold(1);
+        other.awaits(5);
+        assert_eq!(one.credit(0, 0, WINDOW), 0);
+        drop(other);
+        assert_eq!(one.credit(0, 0, WINDOW), 6);
+    }
+}
