@@ -700,7 +700,7 @@ fn a_connection_that_is_over_holds_what_came_whole_and_what_was_read_lately() {
     wait(&mut pair, 2);
     close(&mut pair, server);
     assert_eq!(memory.left() as usize, 13 * STREAM);
-    let mut take = |pair: &mut Pair, s| take(pair, server, s, STREAM);
+    let take = |pair: &mut Pair, s| take(pair, server, s, STREAM);
     assert_eq!(take(&mut pair, left), 0);
     assert_eq!([whole, late].map(|s| take(&mut pair, s)), [STREAM; 2]);
     assert_eq!(memory.left() as usize, 15 * STREAM);
