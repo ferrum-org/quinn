@@ -31,8 +31,8 @@ mod state;
 pub use state::StreamsState;
 
 mod spared;
-pub(crate) use spared::Spared;
 pub use spared::UnreadMemory;
+pub(crate) use spared::{Spared, Unread};
 
 /// XRAY-PATCH: how much a stream may hold past the send window.
 const IDLE_STREAM_WRITE: u64 = 16 * 1024;

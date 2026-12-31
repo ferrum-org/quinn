@@ -700,32 +700,152 @@ fn close(pair: &mut Pair, server: ConnectionHandle) {
     (pair.server_conn_mut(server)).close(now, 0u32.into(), Bytes::new());
 }
 
-#[test]
-fn a_connection_that_is_over_holds_what_came_whole_and_what_was_read_lately() {
-    let _guard = subscribe();
-    let memory = unread_memory(16);
-    let (mut pair, [client, server]) = sparing(&memory, 8 * STREAM);
-    let [(whole, _), (left, _)] = [(); 2].map(|()| unread(&mut pair, client));
-    pair.client_send(client, whole).finish().unwrap();
-    wait(&mut pair, 3);
-    let [(late, _), (forgotten, _)] = [(); 2].map(|()| unread(&mut pair, client));
-    wait(&mut pair, 2);
-    close(&mut pair, server);
-    assert_eq!(memory.left() as usize, 13 * STREAM);
-    let take = |pair: &mut Pair, s| take(pair, server, s, STREAM);
-    assert_eq!(take(&mut pair, left), 0);
-    assert_eq!([whole, late].map(|s| take(&mut pair, s)), [STREAM; 2]);
-    assert_eq!(memory.left() as usize, 15 * STREAM);
-    wait(&mut pair, 1);
-    let next = pair.server_conn_mut(server).poll_timeout();
-    assert!(next.is_some_and(|next| next > pair.time + Duration::from_secs(1)));
-    wait(&mut pair, 3);
-    assert_eq!(memory.left() as usize, 16 * STREAM);
-    assert_eq!(take(&mut pair, forgotten), 0);
+fn is_over_for(pair: &mut Pair, server: ConnectionHandle, now: Instant) -> Option<Instant> {
+    let over = pair.server_conn_mut(server);
+    while over.poll_timeout().is_some_and(|due| due <= now) {
+        over.handle_timeout(now);
+    }
+    assert!(over.is_drained());
+    over.poll_timeout()
+}
+
+fn is_cut_off(pair: &mut Pair, server: ConnectionHandle, s: StreamId) -> bool {
+    pair.server_recv(server, s).read(true).is_err()
 }
 
 #[test]
-fn a_connection_that_is_over_gives_way_heaviest_first_once_others_fill_the_memory() {
+fn a_connection_that_is_over_holds_all_that_came_and_sleeps_while_there_is_memory() {
+    let _guard = subscribe();
+    let memory = unread_memory(16);
+    let (mut pair, [client, server]) = sparing(&memory, 8 * STREAM);
+    let [(whole, _), (kept, _)] = [(); 2].map(|()| unread(&mut pair, client));
+    pair.client_send(client, whole).finish().unwrap();
+    wait(&mut pair, 6);
+    close(&mut pair, server);
+    let now = pair.time + Duration::from_secs(3600);
+    assert_eq!(is_over_for(&mut pair, server, now), None);
+    assert_eq!(memory.left() as usize, 14 * STREAM);
+    let mut has_ended = |s, most| {
+        let mut recv = pair.server_recv(server, s);
+        let mut chunks = recv.read(true).unwrap();
+        let mut left = most;
+        while let Ok(Some(chunk)) = chunks.next(left) {
+            left -= chunk.bytes.len();
+            if left == 0 {
+                break;
+            }
+        }
+        chunks.finalize().should_transmit()
+    };
+    assert!(!has_ended(whole, 1000), "the driver sleeps on");
+    assert!(!has_ended(whole, STREAM));
+    assert!(has_ended(kept, STREAM));
+    assert_eq!(memory.left() as usize, 16 * STREAM);
+    assert!(!(pair.server_conn_mut(server)).hold_for_readers(now, None));
+}
+
+#[test]
+fn a_connection_that_is_over_stops_what_is_not_read_heaviest_first_for_want_of_memory() {
+    let _guard = subscribe();
+    let memory = unread_memory(12);
+    let (mut over, [client, server]) = sparing(&memory, 8 * STREAM);
+    let (mut other, [other_client, _]) = sparing(&memory, 8 * STREAM);
+    let small = over.client_streams(client).open(Dir::Bi).unwrap();
+    write(&mut over, client, small, STREAM / 2);
+    let (large, _) = unread(&mut over, client);
+    close(&mut over, server);
+    let is_woken = Arc::new(IsWoken::default());
+    let driver = Waker::from(is_woken.clone());
+    let died = over.time;
+    let hold = |over: &mut Pair, now| {
+        assert!((over.server_conn_mut(server)).hold_for_readers(now, Some(&driver)));
+    };
+    hold(&mut over, died);
+    assert_eq!(unread_of(6, &mut other, other_client), 6 * STREAM);
+    assert!(!is_woken.0.load(Relaxed), "there was memory");
+    unread(&mut other, other_client);
+    assert!(is_woken.0.swap(false, Relaxed));
+    hold(&mut over, died);
+    let due = is_over_for(&mut over, server, died + GIVES_UP_AFTER / 2).unwrap();
+    assert!(due <= died + GIVES_UP_AFTER);
+    let little = other.client_streams(other_client).open(Dir::Bi).unwrap();
+    write(&mut other, other_client, little, STREAM / 4);
+    assert!(!is_woken.0.load(Relaxed), "it waits for its time");
+    let now = died + 2 * GIVES_UP_AFTER;
+    is_over_for(&mut over, server, now);
+    assert_eq!(memory.left() as usize, 17 * STREAM / 4);
+    assert!(is_cut_off(&mut over, server, large));
+    assert_eq!(take(&mut over, server, small, STREAM / 4), STREAM / 4);
+}
+
+#[test]
+fn a_connection_that_is_over_gives_up_what_came_past_a_gap_for_want_of_memory() {
+    let _guard = subscribe();
+    let memory = unread_memory(4);
+    let (mut pair, [client, server]) = sparing(&memory, 8 * STREAM);
+    let s = pair.client_streams(client).open(Dir::Bi).unwrap();
+    pair.client_send(client, s).write(&[7; 8000]).unwrap();
+    pair.drive_client();
+    pair.server.inbound.pop_front();
+    pair.drive_server();
+    assert!((memory.left() as usize) < 4 * STREAM);
+    assert_eq!(take(&mut pair, server, s, 1), 0);
+    close(&mut pair, server);
+    let now = pair.time + 2 * GIVES_UP_AFTER;
+    is_over_for(&mut pair, server, now);
+    assert_eq!(memory.left() as usize, 4 * STREAM);
+}
+
+fn light_and_heavy(apart: u64) -> (Arc<UnreadMemory>, [(Pair, ConnectionHandle); 2], StreamId) {
+    let memory = unread_memory(8);
+    let (mut light, [light_client, light_server]) = sparing(&memory, 8 * STREAM);
+    let (mut heavy, [heavy_client, heavy_server]) = sparing(&memory, 8 * STREAM);
+    let small = light.client_streams(light_client).open(Dir::Bi).unwrap();
+    write(&mut light, light_client, small, STREAM / 8);
+    close(&mut light, light_server);
+    wait(&mut heavy, apart);
+    unread_of(4, &mut heavy, heavy_client);
+    let now = heavy.time;
+    (light.server_conn_mut(light_server)).hold_for_readers(now, None);
+    close(&mut heavy, heavy_server);
+    (
+        memory,
+        [(light, light_server), (heavy, heavy_server)],
+        small,
+    )
+}
+
+#[test]
+fn a_connection_that_is_over_leaves_the_memory_to_a_heavier_one() {
+    let _guard = subscribe();
+    let (memory, mut both, small) = light_and_heavy(0);
+    let now = both[1].0.time + 2 * GIVES_UP_AFTER;
+    let mut looks = |now| {
+        let [light, heavy] = &mut both;
+        [light, heavy].map(|(pair, server)| is_over_for(pair, *server, now))
+    };
+    for tick in 0..3 {
+        looks(now + tick * Duration::from_secs(1));
+    }
+    assert_eq!(memory.left() as usize, 39 * STREAM / 8);
+    assert_eq!(looks(now + Duration::from_secs(3600)), [None; 2]);
+    let (light, server) = &mut both[0];
+    assert_eq!(take(light, *server, small, STREAM), STREAM / 8);
+}
+
+#[test]
+fn a_connection_that_is_over_does_not_wait_for_a_heavier_one_read_lately() {
+    let _guard = subscribe();
+    let (memory, mut both, small) = light_and_heavy(6);
+    let now = both[1].0.time + Duration::from_secs(2);
+    let (light, server) = &mut both[0];
+    is_over_for(light, *server, now);
+    assert_eq!(memory.left() as usize, 4 * STREAM);
+    assert!(is_cut_off(light, *server, small));
+}
+
+#[test]
+fn connections_that_are_over_stay_within_the_memory_however_lately_they_were_read() {
     let _guard = subscribe();
     let memory = unread_memory(8);
     let (mut over, [client, server]) = sparing(&memory, 8 * STREAM);
@@ -736,17 +856,17 @@ fn a_connection_that_is_over_gives_way_heaviest_first_once_others_fill_the_memor
     close(&mut over, server);
     let is_woken = Arc::new(IsWoken::default());
     let driver = Waker::from(is_woken.clone());
-    let mut hold = |now| (over.server_conn_mut(server)).hold_for_readers(now, Some(&driver));
     let now = other.time;
-    assert!(hold(now));
+    let mut hold = |now| (over.server_conn_mut(server)).hold_for_readers(now, Some(&driver));
     assert_eq!(unread_of(6, &mut other, other_client), 6 * STREAM);
-    assert!(!is_woken.0.load(Relaxed), "there was memory");
+    assert!(hold(now));
+    assert!(!is_woken.0.swap(false, Relaxed), "there was memory");
     unread(&mut other, other_client);
     assert!(is_woken.0.load(Relaxed));
     assert!(hold(now));
     assert_eq!(memory.left() as usize, STREAM / 2);
-    let [large, small] = [large, small].map(|s| take(&mut over, server, s, STREAM));
-    assert_eq!([large, small], [0, STREAM / 2]);
+    assert!(is_cut_off(&mut over, server, large));
+    assert_eq!(take(&mut over, server, small, STREAM), STREAM / 2);
 }
 
 #[test]

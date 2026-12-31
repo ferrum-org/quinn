@@ -1342,76 +1342,95 @@ unsafe fn drop_waker(data: *const ()) {
     drop(Arc::<WakeCounter>::from_raw(data as *const WakeCounter));
 }
 
-#[tokio::test]
-async fn a_connection_that_is_lost_holds_what_came_only_while_it_is_read() {
-    let _guard = subscribe();
-    const PART: usize = 1 << 10;
-    const PARTS: usize = 8;
-    let after = Duration::from_millis(300);
-    let memory = Arc::new(crate::UnreadMemory::new(1 << 20));
-    let most = memory.left();
+const UNREAD_AFTER: Duration = Duration::from_millis(300);
+
+fn sparing(memory: &Arc<crate::UnreadMemory>) -> (Endpoint, Endpoint) {
     let mut transport = TransportConfig::default();
     transport
-        .stop_unread_after(Some(after))
+        .stop_unread_after(Some(UNREAD_AFTER))
         .unread_memory(Some(memory.clone()));
     let factory = EndpointFactory::new();
-    let (server, client) = (factory.endpoint(), factory.endpoint_with_config(transport));
+    (factory.endpoint(), factory.endpoint_with_config(transport))
+}
+
+async fn connected(server: &Endpoint, client: &Endpoint) -> (crate::Connection, crate::Connection) {
     let connecting = client.connect(server.local_addr().unwrap(), "localhost");
     let (conn, accepted) = join!(connecting.unwrap(), async {
         server.accept().await.unwrap().await.unwrap()
     });
-    let conn = conn.unwrap();
-    let users = Arc::strong_count(&memory);
-    let mut streams = Vec::new();
-    for _ in 0..4 {
-        let (mut request, answer) = conn.open_bi().await.unwrap();
-        request.write_all(b"?").await.unwrap();
-        let (mut send, _) = accepted.accept_bi().await.unwrap();
-        send.write_all(&[7; PART * PARTS]).await.unwrap();
-        streams.push((answer, send));
-    }
-    let held = || (most - memory.left()) as usize;
-    for (_, send) in &mut streams[2..] {
-        send.finish().unwrap();
-        assert_eq!(send.stopped().await, Ok(None));
-    }
-    while held() < 4 * PART * PARTS {
-        sleep(Duration::from_millis(5)).await;
-    }
-    accepted.close(0u32.into(), b"");
-    conn.closed().await;
-    drop(conn);
-    let [
-        (mut read, _s1),
-        (mut left, _s2),
-        (dropped, _s3),
-        (mut whole, _s4),
-    ] = streams.try_into().unwrap();
-    let mut part = [0; PART];
-    for _ in 0..PARTS {
-        read.read_exact(&mut part).await.unwrap();
-        sleep(after / 4).await;
-    }
-    let lost = Err(crate::ReadError::ConnectionLost(
-        crate::ConnectionError::ApplicationClosed(crate::ApplicationClose {
-            error_code: 0u32.into(),
-            reason: Bytes::new(),
-        }),
-    ));
-    assert_eq!(read.read(&mut part).await, lost);
-    assert_eq!(held(), 2 * PART * PARTS);
-    drop(dropped);
-    assert_eq!(held(), PART * PARTS);
-    assert_eq!(left.read(&mut part).await, lost);
-    sleep(2 * after).await;
-    let rest = whole.read_to_end(PART * PARTS).await;
-    assert_eq!(rest.map(|rest| rest.len()), Ok(PART * PARTS));
-    drop((read, left, whole));
-    let freed = async {
-        while Arc::strong_count(&memory) == users {
+    (conn.unwrap(), accepted)
+}
+
+async fn answered(
+    (conn, accepted): &(crate::Connection, crate::Connection),
+    bytes: usize,
+) -> (crate::RecvStream, crate::SendStream) {
+    let (mut request, answer) = conn.open_bi().await.unwrap();
+    request.write_all(b"?").await.unwrap();
+    let (mut send, _) = accepted.accept_bi().await.unwrap();
+    send.write_all(&vec![7; bytes]).await.unwrap();
+    (answer, send)
+}
+
+async fn until(is_so: impl Fn() -> bool, or: &str) {
+    let so = async {
+        while !is_so() {
             sleep(Duration::from_millis(5)).await;
         }
     };
-    let freed = tokio::time::timeout(Duration::from_secs(5), freed).await;
-    freed.expect("the connection is still driven");
+    (tokio::time::timeout(Duration::from_secs(5), so).await).expect(or);
+}
+
+#[tokio::test]
+async fn a_connection_that_is_lost_holds_what_came_for_its_readers() {
+    let _guard = subscribe();
+    const ANSWER: usize = 8 << 10;
+    let memory = Arc::new(crate::UnreadMemory::new(8 << 20));
+    let most = memory.left();
+    let (server, client) = sparing(&memory);
+    let ends = connected(&server, &client).await;
+    let users = Arc::strong_count(&memory);
+    let (mut kept, _s1) = answered(&ends, ANSWER).await;
+    let (dropped, _s2) = answered(&ends, ANSWER).await;
+    let (mut whole, mut s3) = answered(&ends, ANSWER).await;
+    s3.finish().unwrap();
+    assert_eq!(s3.stopped().await, Ok(None));
+    let held = || (most - memory.left()) as usize;
+    until(|| held() == 3 * ANSWER, "not all came").await;
+    ends.1.close(0u32.into(), b"");
+    ends.0.closed().await;
+    drop(ends);
+    drop(dropped);
+    assert_eq!(held(), 2 * ANSWER);
+    sleep(4 * UNREAD_AFTER).await;
+    let mut all = [0; ANSWER];
+    kept.read_exact(&mut all).await.unwrap();
+    let lost = kept.read(&mut all).await;
+    assert!(matches!(lost, Err(crate::ReadError::ConnectionLost(_))));
+    let rest = whole.read_to_end(ANSWER).await;
+    assert_eq!(rest.map(|rest| rest.len()), Ok(ANSWER));
+    drop((kept, whole));
+    let is_over = || Arc::strong_count(&memory) < users;
+    until(is_over, "the connection is still driven").await;
+}
+
+#[tokio::test]
+async fn a_connection_that_is_lost_stops_what_nobody_reads_once_another_needs_the_memory() {
+    let _guard = subscribe();
+    const LARGE: usize = 1 << 20;
+    let memory = Arc::new(crate::UnreadMemory::new(5 << 20));
+    let (server, client) = sparing(&memory);
+    let ends = connected(&server, &client).await;
+    let (mut left, _s1) = answered(&ends, LARGE).await;
+    until(|| memory.left() == 4 << 20, "not all came").await;
+    ends.1.close(0u32.into(), b"");
+    ends.0.closed().await;
+    sleep(4 * UNREAD_AFTER).await;
+    assert_eq!(memory.left(), 4 << 20, "there was memory");
+    let next = connected(&server, &client).await;
+    let (_unread, _s2) = answered(&next, LARGE / 2).await;
+    let is_stopped = || memory.left() as usize == 5 * LARGE - LARGE / 2;
+    until(is_stopped, "the lost connection keeps the memory").await;
+    let cut = left.read(&mut [0; 1]).await;
+    assert_eq!(cut, Err(crate::ReadError::ClosedStream));
 }

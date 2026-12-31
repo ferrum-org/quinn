@@ -13,7 +13,7 @@ use tracing::{debug, error, trace};
 use super::budget::{Lender, ReceiveAccount};
 use super::{
     PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit, Spared, StreamEvent,
-    StreamHalf, ThinRetransmits, WindowTuning,
+    StreamHalf, ThinRetransmits, Unread, WindowTuning,
 };
 use crate::{
     Dir, Duration, Instant, MAX_STREAM_COUNT, Side, StreamId, TransportError, VarInt,
@@ -1340,36 +1340,24 @@ impl StreamsState {
     /// another connection has held more for longer.
     pub(crate) fn next_to_stop(&mut self, now: Instant, after: Duration) -> Option<StreamId> {
         let heaviest = self.longest_unread(now, after).ok();
-        let weight = heaviest.map_or(0, |(_, weight)| weight);
-        let is_first = (self.spares.as_ref()).is_none_or(|spared| spared.is_heaviest(weight));
+        let unread = heaviest.map(|(_, unread)| unread);
+        let is_first =
+            (self.spares.as_ref()).is_none_or(|spared| spared.is_heaviest(unread, after, now));
         let (id, _) = heaviest.filter(|_| is_first && self.is_short_of_credit())?;
         Some(id)
     }
 
-    /// XRAY-PATCH 66: a connection that is over holds the streams that came whole and those
-    /// read in the last `after`, the heaviest only while there is memory, which `driver` is
-    /// woken for; returns when the first of the latter is to be dropped.
-    pub(crate) fn hold_for_readers(
-        &mut self,
-        now: Instant,
-        after: Duration,
-        driver: Option<&Waker>,
-    ) -> Option<Instant> {
+    /// XRAY-PATCH 66: the connection is over; returns the stream to stop at once if all
+    /// hold more than there is memory for, which `driver` is woken for.
+    pub(crate) fn leave(&mut self, now: Instant, driver: Option<&Waker>) -> Option<StreamId> {
         self.spares.as_ref()?;
         for rs in self.open_recvs() {
-            if !rs.outlives_connection(now, after) {
-                rs.drop_unread();
-            }
+            rs.unread_since.get_or_insert(now);
         }
-        loop {
-            let held = self.open_recvs().map(|rs| rs.held()).sum();
-            let is_over = (self.spares.as_mut()).is_some_and(|spared| spared.leave(held, driver));
-            let heaviest = self.open_recvs().max_by_key(|rs| rs.weight(now));
-            match heaviest.filter(|_| held > 0 && is_over) {
-                Some(rs) => rs.drop_unread(),
-                None => return self.open_recvs().filter_map(|rs| rs.left_at(after)).min(),
-            }
-        }
+        let heaviest = self.longest_unread(now, Duration::ZERO).ok();
+        let spared = self.spares.as_mut()?;
+        let is_full = spared.leave(heaviest.map(|(_, unread)| unread), driver);
+        heaviest.filter(|_| is_full).map(|(id, _)| id)
     }
 
     fn open_recvs(&mut self) -> impl Iterator<Item = &mut Recv> {
@@ -1401,19 +1389,17 @@ impl StreamsState {
         &self,
         now: Instant,
         after: Duration,
-    ) -> Result<(StreamId, u128), Option<Instant>> {
+    ) -> Result<(StreamId, Unread), Option<Instant>> {
         let unread = || {
             self.recv.iter().filter_map(|(&id, rs)| {
                 let rs = rs.as_ref()?.as_open_recv()?;
-                let since = rs.unread_since.filter(|_| rs.held() > 0)?;
-                Some((id, rs.held(), since, since + after))
+                Some((id, rs.unread()?))
             })
         };
         unread()
-            .filter(|&(.., until)| until <= now)
-            .map(|(id, held, since, _)| (id, u128::from(held) * (now - since).as_millis()))
-            .max_by_key(|&(_, weight)| weight)
-            .ok_or_else(|| unread().map(|(.., until)| until).min())
+            .filter(|(_, unread)| unread.is_left_for(after, now))
+            .max_by_key(|(_, unread)| unread.weight(now))
+            .ok_or_else(|| unread().map(|(_, unread)| unread.since + after).min())
     }
 
     /// XRAY-PATCH 47: whether the memory of the application has no room for `frame`,

@@ -1504,16 +1504,17 @@ credit promised. For a connection without an account (§47); off by default.
   given back in any case, 32 KiB at a time: a server closes a stream that gets nothing
   for its `send_timeout`, 60 s in nginx.
 - **A connection that is over** has no part of the memory left, but what it holds counts
-  until it is read. It holds the streams that came whole and those whose reader took
-  something in the last `stop_unread_after`: an answer without a FIN may be all there, a
-  keep-alive one is. The rest is dropped, and what of these is no longer read, once it is
-  not read for as long; a reader gets what is left and then the connection's error. Once
-  the connections hold more than the memory, those that are over give way at once: the
-  heaviest streams are dropped, whole or not, until all fits. For that `quinn`'s driver
-  goes on past `Drained` while `Connection::hold_for_readers` says so. It sleeps until the
-  first stream is to be given up, or until data that comes to another connection wakes it
-  for want of memory (`Spared::hold`); the read that takes the last byte ends it. A
-  `RecvStream` dropped after the connection gives its data back.
+  until it is read, however long that takes, and goes by the same rule: an answer without a
+  FIN may be all there, a keep-alive one is, so none is given up for its age. With less than
+  4 MiB left its streams are weighed with those of the others, looked at once a second, and
+  stopped; the reader of a stopped one gets `ClosedStream`, any other what is left and then
+  the connection's error. What came past a gap nobody can read is weighed from the end of the
+  connection on. Should connections hold more than the memory, those that are over stop their
+  heaviest streams at once, read lately or not: the credit of new connections may take it past
+  the limit. For all that `quinn`'s driver goes on past `Drained` while
+  `Connection::hold_for_readers` says so. While there is memory it sleeps, with no timer, until
+  data that comes to another connection leaves less than 4 MiB (`Spared::hold`); the read that
+  takes the last byte ends it. A `RecvStream` dropped after the connection gives its data back.
 
 What a peer was promised in the handshake is not taken back: streams that are read, but
 slowly, hold up to a first window each, and a peer that serves its oldest stream first
@@ -1525,9 +1526,14 @@ Tests, in `tests::receive_budget`:
 `a_stream_read_slowly_gets_back_part_of_what_is_read`,
 `streams_nobody_reads_are_stopped_heaviest_first_in_any_connection_for_want_of_memory`,
 `a_connection_out_of_credit_goes_on_once_another_gives_memory_back`,
-`a_connection_that_is_over_holds_what_came_whole_and_what_was_read_lately`,
-`a_connection_that_is_over_gives_way_heaviest_first_once_others_fill_the_memory`; in `quinn`
-`a_connection_that_is_lost_holds_what_came_only_while_it_is_read`.
+`a_connection_that_is_over_holds_all_that_came_and_sleeps_while_there_is_memory`,
+`a_connection_that_is_over_stops_what_is_not_read_heaviest_first_for_want_of_memory`,
+`a_connection_that_is_over_gives_up_what_came_past_a_gap_for_want_of_memory`,
+`a_connection_that_is_over_leaves_the_memory_to_a_heavier_one`,
+`a_connection_that_is_over_does_not_wait_for_a_heavier_one_read_lately`,
+`connections_that_are_over_stay_within_the_memory_however_lately_they_were_read`; in `quinn`
+`a_connection_that_is_lost_holds_what_came_for_its_readers`,
+`a_connection_that_is_lost_stops_what_nobody_reads_once_another_needs_the_memory`.
 
 ## 67. Unread streams do not keep the last of the connection's credit
 

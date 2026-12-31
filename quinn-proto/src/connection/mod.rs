@@ -1530,9 +1530,6 @@ impl Connection {
                 Timer::Pacing => trace!("pacing timer expired"),
                 Timer::MtuProbe => trace!("MTU probe due"),
                 Timer::PathWatch => self.on_path_watch_timeout(now),
-                Timer::Unread if self.state.is_closed() => {
-                    self.hold_for_readers(now, None);
-                }
                 Timer::Unread => self.stop_unread(now),
                 Timer::PushNewCid => {
                     // Update `retire_prior_to` field in NEW_CONNECTION_ID frame
@@ -1668,10 +1665,13 @@ impl Connection {
     /// returns whether there is any. If so, [`Self::handle_timeout`] is to be called on, drained
     /// or not, and this again once `driver` is woken: other connections need the memory.
     pub fn hold_for_readers(&mut self, now: Instant, driver: Option<&Waker>) -> bool {
-        let after = self.config.stop_unread_after.unwrap_or_default();
-        match self.streams.hold_for_readers(now, after, driver) {
-            Some(left_at) => self.timers.set(Timer::Unread, left_at),
-            None => self.timers.stop(Timer::Unread),
+        while let Some(id) = self.streams.leave(now, driver) {
+            let _ = self.recv_stream(id).stop(0u32.into());
+        }
+        if !self.streams.is_short_of_credit() {
+            self.timers.stop(Timer::Unread);
+        } else if self.timers.get(Timer::Unread).is_none() {
+            self.look_at_readers(now);
         }
         self.holds_unread()
     }
@@ -1868,7 +1868,10 @@ impl Connection {
         } else if self.side.is_client() && self.streams.is_short_of_credit() {
             self.ping();
         }
-        self.watch_unread(now);
+        match self.state.is_closed() {
+            true => _ = self.hold_for_readers(now, None),
+            false => self.watch_unread(now),
+        }
     }
 
     fn drop_left_uploads(&mut self, now: Instant, left_for: Duration) {
