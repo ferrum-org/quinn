@@ -1665,6 +1665,9 @@ impl Connection {
     /// returns whether there is any. If so, [`Self::handle_timeout`] is to be called on, drained
     /// or not, and this again once `driver` is woken: other connections need the memory.
     pub fn hold_for_readers(&mut self, now: Instant, driver: Option<&Waker>) -> bool {
+        if self.streams.spares.is_some() {
+            self.drop_unaccepted();
+        }
         while let Some(id) = self.streams.leave(now, driver) {
             let _ = self.recv_stream(id).stop(0u32.into());
         }
@@ -1674,6 +1677,14 @@ impl Connection {
             self.look_at_readers(now);
         }
         self.holds_unread()
+    }
+
+    fn drop_unaccepted(&mut self) {
+        for dir in Dir::iter() {
+            while let Some(id) = self.streams().accept(dir) {
+                let _ = self.recv_stream(id).stop(0u32.into());
+            }
+        }
     }
 
     /// XRAY-PATCH 66: whether the connection counts data nobody has read yet.

@@ -1400,9 +1400,10 @@ async fn a_connection_that_is_lost_holds_what_came_for_its_readers() {
     ends.1.close(0u32.into(), b"");
     ends.0.closed().await;
     drop(ends);
+    sleep(4 * UNREAD_AFTER).await;
     drop(dropped);
     assert_eq!(held(), 2 * ANSWER);
-    sleep(4 * UNREAD_AFTER).await;
+    sleep(UNREAD_AFTER).await;
     let mut all = [0; ANSWER];
     kept.read_exact(&mut all).await.unwrap();
     let lost = kept.read(&mut all).await;
@@ -1411,6 +1412,28 @@ async fn a_connection_that_is_lost_holds_what_came_for_its_readers() {
     assert_eq!(rest.map(|rest| rest.len()), Ok(ANSWER));
     drop((kept, whole));
     let is_over = || Arc::strong_count(&memory) < users;
+    until(is_over, "the connection is still driven").await;
+}
+
+#[tokio::test]
+async fn a_connection_that_is_lost_gives_back_what_came_on_streams_nobody_accepted() {
+    let _guard = subscribe();
+    const SENT: usize = 64 << 10;
+    let memory = Arc::new(crate::UnreadMemory::new(8 << 20));
+    let most = memory.left();
+    let (server, client) = sparing(&memory);
+    let users = Arc::strong_count(&memory);
+    let ends = connected(&server, &client).await;
+    let mut uni = ends.1.open_uni().await.unwrap();
+    uni.write_all(&[7; SENT]).await.unwrap();
+    let (mut bi, _) = ends.1.open_bi().await.unwrap();
+    bi.write_all(&[7; SENT]).await.unwrap();
+    until(|| most - memory.left() == 2 * SENT as u64, "not all came").await;
+    ends.1.close(0u32.into(), b"");
+    ends.0.closed().await;
+    assert_eq!(memory.left(), most);
+    drop(ends);
+    let is_over = || Arc::strong_count(&memory) <= users;
     until(is_over, "the connection is still driven").await;
 }
 

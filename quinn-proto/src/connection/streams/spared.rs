@@ -184,5 +184,8 @@ mod tests {
         assert_eq!(goes_on.credit(0, 0, u64::MAX), 4 * SPARE);
         assert!(!over.leave(None, None));
         assert_eq!(goes_on.credit(0, 0, u64::MAX), 8 * SPARE);
+        drop(over);
+        let _next = Spared::new(memory.clone());
+        assert_eq!(goes_on.credit(0, 0, u64::MAX), 4 * SPARE);
     }
 }

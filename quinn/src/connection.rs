@@ -280,10 +280,6 @@ impl Future for ConnectionDriver {
 
         // If a timer expires, there might be more to transmit. When we transmit something, we
         // might need to reset a timer. Hence, we must loop until neither happens.
-        if conn.inner.is_closed() {
-            let now = conn.runtime.now();
-            conn.inner.hold_for_readers(now, Some(cx.waker()));
-        }
         keep_going |= conn.drive_timer(cx);
         if conn.inner.take_moved() {
             conn.use_new_socket();

@@ -1508,7 +1508,9 @@ credit promised. For a connection without an account (§47); off by default.
   FIN may be all there, a keep-alive one is, so none is given up for its age. With less than
   4 MiB left its streams are weighed with those of the others, looked at once a second, and
   stopped; the reader of a stopped one gets `ClosedStream`, any other what is left and then
-  the connection's error. What came past a gap nobody can read is weighed from the end of the
+  the connection's error. Streams the application has not accepted by the end of the connection
+  are dropped with it: nobody would read them, and the driver and its socket would stay. What
+  came past a gap nobody can read is weighed from the end of the
   connection on. Should connections hold more than the memory, those that are over stop their
   heaviest streams at once, read lately or not: the credit of new connections may take it past
   the limit. For all that `quinn`'s driver goes on past `Drained` while
@@ -1529,10 +1531,12 @@ Tests, in `tests::receive_budget`:
 `a_connection_that_is_over_holds_all_that_came_and_sleeps_while_there_is_memory`,
 `a_connection_that_is_over_stops_what_is_not_read_heaviest_first_for_want_of_memory`,
 `a_connection_that_is_over_gives_up_what_came_past_a_gap_for_want_of_memory`,
+`a_connection_that_is_over_stops_as_many_streams_at_once_as_others_need`,
 `a_connection_that_is_over_leaves_the_memory_to_a_heavier_one`,
 `a_connection_that_is_over_does_not_wait_for_a_heavier_one_read_lately`,
 `connections_that_are_over_stay_within_the_memory_however_lately_they_were_read`; in `quinn`
 `a_connection_that_is_lost_holds_what_came_for_its_readers`,
+`a_connection_that_is_lost_gives_back_what_came_on_streams_nobody_accepted`,
 `a_connection_that_is_lost_stops_what_nobody_reads_once_another_needs_the_memory`.
 
 ## 67. Unread streams do not keep the last of the connection's credit

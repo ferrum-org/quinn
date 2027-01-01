@@ -697,6 +697,7 @@ impl Wake for IsWoken {
 
 fn close(pair: &mut Pair, server: ConnectionHandle) {
     let now = pair.time;
+    while pair.server_streams(server).accept(Dir::Bi).is_some() {}
     (pair.server_conn_mut(server)).close(now, 0u32.into(), Bytes::new());
 }
 
@@ -842,6 +843,24 @@ fn a_connection_that_is_over_does_not_wait_for_a_heavier_one_read_lately() {
     is_over_for(light, *server, now);
     assert_eq!(memory.left() as usize, 4 * STREAM);
     assert!(is_cut_off(light, *server, small));
+}
+
+#[test]
+fn a_connection_that_is_over_stops_as_many_streams_at_once_as_others_need() {
+    let _guard = subscribe();
+    let memory = unread_memory(8);
+    let (mut over, [client, server]) = sparing(&memory, 8 * STREAM);
+    let (mut other, [other_client, _]) = sparing(&memory, 7 * STREAM);
+    for _ in 0..4 {
+        let s = over.client_streams(client).open(Dir::Bi).unwrap();
+        write(&mut over, client, s, STREAM / 8 * 3);
+    }
+    close(&mut over, server);
+    assert_eq!(unread_of(7, &mut other, other_client), 7 * STREAM);
+    assert_eq!(memory.left(), 0);
+    let now = other.time;
+    assert!((over.server_conn_mut(server)).hold_for_readers(now, None));
+    assert_eq!(memory.left() as usize, STREAM / 4);
 }
 
 #[test]
