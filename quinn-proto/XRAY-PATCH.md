@@ -1518,6 +1518,11 @@ credit promised. For a connection without an account (§47); off by default.
   data that comes to another connection leaves less than 4 MiB (`Spared::hold`); the read that
   takes the last byte ends it. A `RecvStream` dropped after the connection gives its data back.
 
+- **Memory shared with others.** `UnreadMemory::hold_beside` counts what others than its
+  connections hold, ferrum's HTTP/2 ones, as if a connection held it: it leaves less credit,
+  has streams nobody reads stopped, and wakes connections that are over. It returns how much
+  the others may hold before that.
+
 What a peer was promised in the handshake is not taken back: streams that are read, but
 slowly, hold up to a first window each, and a peer that serves its oldest stream first
 sends a new one nothing until all of them have it.
@@ -1537,7 +1542,9 @@ Tests, in `tests::receive_budget`:
 `connections_that_are_over_stay_within_the_memory_however_lately_they_were_read`; in `quinn`
 `a_connection_that_is_lost_holds_what_came_for_its_readers`,
 `a_connection_that_is_lost_gives_back_what_came_on_streams_nobody_accepted`,
-`a_connection_that_is_lost_stops_what_nobody_reads_once_another_needs_the_memory`.
+`a_connection_that_is_lost_stops_what_nobody_reads_once_another_needs_the_memory`;
+in `connection::streams::spared`
+`what_others_hold_leaves_less_credit_and_wakes_a_connection_that_is_over`.
 
 ## 67. Unread streams do not keep the last of the connection's credit
 
