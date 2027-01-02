@@ -797,6 +797,37 @@ fn a_connection_that_is_over_gives_up_what_came_past_a_gap_for_want_of_memory() 
     assert_eq!(memory.left() as usize, 4 * STREAM);
 }
 
+#[test]
+fn what_others_take_has_a_stream_nobody_reads_stopped_while_connected_and_after() {
+    let _guard = subscribe();
+    let others = Arc::new(AtomicU64::new(0));
+    let taken = others.clone();
+    let most = (16 * STREAM) as u64;
+    let memory = Arc::new(UnreadMemory::with_others(most, move || taken.load(Relaxed)));
+    let (mut pair, [client, server]) = sparing(&memory, 8 * STREAM);
+    let [left, kept] = [(); 2].map(|()| {
+        let (s, _) = unread(&mut pair, client);
+        wait(&mut pair, 1);
+        s
+    });
+    wait(&mut pair, 20);
+    assert!(!is_stopped(&mut pair, client, left), "there was memory");
+    others.store((11 * STREAM) as u64, Relaxed);
+    assert_eq!(memory.left() as usize, 3 * STREAM);
+    wait(&mut pair, 2);
+    assert!(is_stopped(&mut pair, client, left));
+    assert!(!is_stopped(&mut pair, client, kept), "one was enough");
+    close(&mut pair, server);
+    let now = pair.time + Duration::from_secs(60);
+    is_over_for(&mut pair, server, now);
+    assert_eq!(memory.left() as usize, 4 * STREAM);
+    others.store((12 * STREAM) as u64, Relaxed);
+    is_over_for(&mut pair, server, now + Duration::from_secs(1));
+    assert!(is_cut_off(&mut pair, server, kept));
+    others.store(most, Relaxed);
+    assert_eq!(memory.left(), 0);
+}
+
 fn light_and_heavy(apart: u64) -> (Arc<UnreadMemory>, [(Pair, ConnectionHandle); 2], StreamId) {
     let memory = unread_memory(8);
     let (mut light, [light_client, light_server]) = sparing(&memory, 8 * STREAM);

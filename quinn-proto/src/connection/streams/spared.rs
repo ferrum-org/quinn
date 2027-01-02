@@ -14,38 +14,29 @@ use crate::{Duration, Instant};
 const SPARE: u64 = 4 << 20;
 
 /// What connections hold unread, and how much they may.
-#[derive(Debug)]
 pub struct UnreadMemory {
     most: u64,
+    /// What others than its connections take of it.
+    beside: Option<Box<dyn Fn() -> u64 + Send + Sync>>,
     shared: Mutex<Shared>,
+}
+
+impl std::fmt::Debug for UnreadMemory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnreadMemory")
+            .field("most", &self.most)
+            .field("shared", &self.shared)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
 struct Shared {
     held: u64,
-    /// What others than its connections hold.
-    beside: u64,
     /// The stream each connection would stop first.
     heaviest: Slab<Option<Unread>>,
     /// The drivers of connections that are over, to be woken once more than this is held.
     over: Slab<Option<(u64, Waker)>>,
-}
-
-impl Shared {
-    /// What is held by its connections and beside them.
-    fn all(&self) -> u64 {
-        self.held + self.beside
-    }
-
-    /// Wakes those of `over` that are due.
-    fn wake_over(&mut self) {
-        let all = self.all();
-        for (_, over) in &mut self.over {
-            if let Some((_, driver)) = over.take_if(|(until, _)| all > *until) {
-                driver.wake();
-            }
-        }
-    }
 }
 
 impl UnreadMemory {
@@ -53,31 +44,32 @@ impl UnreadMemory {
     pub const fn new(most: u64) -> Self {
         let shared = Shared {
             held: 0,
-            beside: 0,
             heaviest: Slab::new(),
             over: Slab::new(),
         };
         Self {
             most,
+            beside: None,
             shared: Mutex::new(shared),
+        }
+    }
+
+    /// The same, of which others than its connections take what `beside` says.
+    pub fn with_others(most: u64, beside: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
+        Self {
+            beside: Some(Box::new(beside)),
+            ..Self::new(most)
         }
     }
 
     /// The bytes it has left.
     pub fn left(&self) -> u64 {
-        self.most.saturating_sub(self.lock().all())
+        self.left_past(self.lock().held)
     }
 
-    /// Others than its connections hold `bytes` of it. Returns how much they may before
-    /// streams nobody reads are stopped.
-    pub fn hold_beside(&self, bytes: u64) -> u64 {
-        let mut shared = self.lock();
-        let has_grown = bytes > shared.beside;
-        shared.beside = bytes;
-        if has_grown {
-            shared.wake_over();
-        }
-        self.most.saturating_sub(SPARE + shared.held)
+    fn left_past(&self, held: u64) -> u64 {
+        let beside = self.beside.as_ref().map_or(0, |beside| beside());
+        self.most.saturating_sub(held.saturating_add(beside))
     }
 
     fn lock(&self) -> MutexGuard<'_, Shared> {
@@ -128,11 +120,21 @@ impl Spared {
         self.held += bytes;
         let mut shared = self.memory.lock();
         shared.held += bytes;
-        shared.wake_over();
+        let held = shared.held;
+        for (_, over) in &mut shared.over {
+            if let Some((_, driver)) = over.take_if(|(until, _)| held > *until) {
+                driver.wake();
+            }
+        }
     }
 
     pub(crate) fn holds_any(&self) -> bool {
         self.held > 0
+    }
+
+    /// Whether the memory left changes unseen by its connections.
+    pub(crate) fn has_others(&self) -> bool {
+        self.memory.beside.is_some()
     }
 
     pub(super) fn is_short(&self) -> bool {
@@ -163,7 +165,7 @@ impl Spared {
         let mut shared = self.memory.lock();
         shared.held -= read;
         let connections = (shared.heaviest.len() - shared.over.len()).max(1) as u64;
-        let part = self.memory.most.saturating_sub(shared.all()) / connections;
+        let part = self.memory.left_past(shared.held) / connections;
         (left + read).min(SPARE).max(part.min(window))
     }
 
@@ -182,10 +184,10 @@ impl Spared {
         let over = *(self.over).get_or_insert_with(|| shared.over.insert(None));
         if let Some(driver) = driver {
             let enough = most.saturating_sub(SPARE);
-            let until = if shared.all() > enough { most } else { enough };
+            let until = if shared.held > enough { most } else { enough };
             shared.over[over] = Some((until, driver.clone()));
         }
-        shared.all() > most
+        shared.held > most
     }
 }
 
@@ -202,9 +204,6 @@ impl Drop for Spared {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    use std::task::Wake;
-
     use super::*;
 
     #[test]
@@ -217,27 +216,5 @@ mod tests {
         drop(over);
         let _next = Spared::new(memory.clone());
         assert_eq!(goes_on.credit(0, 0, u64::MAX), 4 * SPARE);
-    }
-
-    #[test]
-    fn what_others_hold_leaves_less_credit_and_wakes_a_connection_that_is_over() {
-        struct Woken(AtomicBool);
-        impl Wake for Woken {
-            fn wake(self: Arc<Self>) {
-                self.0.store(true, Relaxed);
-            }
-        }
-        let memory = Arc::new(UnreadMemory::new(8 * SPARE));
-        let [mut goes_on, mut over] = [(); 2].map(|()| Spared::new(memory.clone()));
-        let woken = Arc::new(Woken(AtomicBool::new(false)));
-        over.hold(2 * SPARE);
-        assert!(!over.leave(None, Some(&woken.clone().into())));
-        assert_eq!(memory.hold_beside(4 * SPARE), 5 * SPARE);
-        assert_eq!(goes_on.credit(0, 0, u64::MAX), 2 * SPARE);
-        assert!(!goes_on.is_short() && !woken.0.load(Relaxed));
-        memory.hold_beside(6 * SPARE);
-        assert!(goes_on.is_short() && woken.0.load(Relaxed));
-        memory.hold_beside(0);
-        assert_eq!(goes_on.credit(0, 0, u64::MAX), 6 * SPARE);
     }
 }

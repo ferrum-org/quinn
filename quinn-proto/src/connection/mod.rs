@@ -1671,7 +1671,8 @@ impl Connection {
         while let Some(id) = self.streams.leave(now, driver) {
             let _ = self.recv_stream(id).stop(0u32.into());
         }
-        if !self.streams.is_short_of_credit() {
+        let has_others = (self.streams.spares.as_ref()).is_some_and(|spared| spared.has_others());
+        if !self.streams.is_short_of_credit() && !(has_others && self.holds_unread()) {
             self.timers.stop(Timer::Unread);
         } else if self.timers.get(Timer::Unread).is_none() {
             self.look_at_readers(now);

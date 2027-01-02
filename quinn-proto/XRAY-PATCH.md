@@ -1518,10 +1518,11 @@ credit promised. For a connection without an account (§47); off by default.
   data that comes to another connection leaves less than 4 MiB (`Spared::hold`); the read that
   takes the last byte ends it. A `RecvStream` dropped after the connection gives its data back.
 
-- **Memory shared with others.** `UnreadMemory::hold_beside` counts what others than its
-  connections hold, ferrum's HTTP/2 ones, as if a connection held it: it leaves less credit,
-  has streams nobody reads stopped, and wakes connections that are over. It returns how much
-  the others may hold before that.
+- **Others than its connections.** `UnreadMemory::with_others` is told by a function what
+  others take of the memory, in ferrum what HTTP/2 holds unread. It leaves less credit and
+  has streams nobody reads stopped sooner; what is stopped at once is still only what is
+  past the whole memory. Nobody tells a connection when that changes, so one that is over
+  looks once a second, not only once there is little left.
 
 What a peer was promised in the handshake is not taken back: streams that are read, but
 slowly, hold up to a first window each, and a peer that serves its oldest stream first
@@ -1539,12 +1540,11 @@ Tests, in `tests::receive_budget`:
 `a_connection_that_is_over_stops_as_many_streams_at_once_as_others_need`,
 `a_connection_that_is_over_leaves_the_memory_to_a_heavier_one`,
 `a_connection_that_is_over_does_not_wait_for_a_heavier_one_read_lately`,
-`connections_that_are_over_stay_within_the_memory_however_lately_they_were_read`; in `quinn`
+`connections_that_are_over_stay_within_the_memory_however_lately_they_were_read`,
+`what_others_take_has_a_stream_nobody_reads_stopped_while_connected_and_after`; in `quinn`
 `a_connection_that_is_lost_holds_what_came_for_its_readers`,
 `a_connection_that_is_lost_gives_back_what_came_on_streams_nobody_accepted`,
-`a_connection_that_is_lost_stops_what_nobody_reads_once_another_needs_the_memory`;
-in `connection::streams::spared`
-`what_others_hold_leaves_less_credit_and_wakes_a_connection_that_is_over`.
+`a_connection_that_is_lost_stops_what_nobody_reads_once_another_needs_the_memory`.
 
 ## 67. Unread streams do not keep the last of the connection's credit
 
